@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1
-use crate::{entry::SIGIL, Entry, Op, Script, SeqNo, Version};
+use crate::{entry::SIGIL, error::EntryError, Entry, Op, Script, SeqNo, Version};
 use core::fmt;
 use multi_cid::Cid;
-use multi_util::Varbytes;
+use multi_util::EncodedVarbytes;
 use multi_vlad::Vlad;
 use once_cell::sync::OnceCell;
 use serde::{
@@ -64,7 +64,13 @@ impl<'de> Deserialize<'de> for Entry {
                                 return Err(Error::duplicate_field("version"));
                             }
                             let v: u64 = map.next_value()?;
-                            version = Some(Version::new(v));
+                            // reject unsupported versions exactly as the binary
+                            // decode path does
+                            let parsed = Version::new(v);
+                            if !parsed.is_supported() {
+                                return Err(Error::custom(EntryError::InvalidVersion(v as usize)));
+                            }
+                            version = Some(parsed);
                         }
                         Field::Vlad => {
                             if vlad.is_some() {
@@ -119,10 +125,12 @@ impl<'de> Deserialize<'de> for Entry {
                             if proofs.is_some() {
                                 return Err(Error::duplicate_field("proofs"));
                             }
-                            let p: BTreeMap<String, Varbytes> = map.next_value()?;
+                            // named proofs serialize as base-encoded strings,
+                            // the same shape as Value::Data
+                            let p: BTreeMap<String, EncodedVarbytes> = map.next_value()?;
                             proofs = Some(
                                 p.into_iter()
-                                    .map(|(k, v)| (k, v.to_inner()))
+                                    .map(|(k, v)| (k, v.to_inner().to_inner()))
                                     .collect::<BTreeMap<String, Vec<u8>>>(),
                             );
                         }

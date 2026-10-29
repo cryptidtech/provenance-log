@@ -204,6 +204,61 @@ fn test_log_serialization_roundtrip() {
 }
 
 #[test]
+fn test_log_json_deserialization_rejects_an_unsupported_version() {
+    // the human-readable log decode mirrors the binary decode: a log whose
+    // version field carries a version this library does not support
+    // rejects with the named invalid-version error
+    let key = create_test_key("log_version_guard");
+    let vlad = create_test_vlad(&key);
+
+    let first_lock = load_script(&Key::default(), "first.wast");
+    let lock = load_script(&Key::default(), "lock.wast");
+    let unlock = load_script(&Key::default(), "unlock.wast");
+
+    let entry = entry::Builder::default()
+        .with_version(Version::LEGACY)
+        .with_vlad(&vlad)
+        .with_seqno(SeqNo::FIRST)
+        .add_lock(&lock)
+        .with_unlock(&unlock)
+        .add_op(&get_key_update_op("/vlad/key", &key))
+        .try_build(|e| {
+            let events: Vec<u8> = e.clone().into();
+            let sv = ViewBuilder::new(&key).sign().build().unwrap();
+            let ms = sv.sign(&events, false, None).unwrap();
+            Ok(std::collections::BTreeMap::from([(
+                "primary".to_string(),
+                Vec::<u8>::from(ms),
+            )]))
+        })
+        .unwrap();
+
+    let original = log::Builder::new()
+        .with_vlad(&vlad)
+        .with_first_lock(&first_lock)
+        .append_entry(&entry)
+        .try_build()
+        .unwrap();
+
+    // the current version roundtrips through the human-readable form
+    let json = serde_json::to_value(&original).unwrap();
+    let text = serde_json::to_string(&original).unwrap();
+    let roundtripped: Log = serde_json::from_str(&text).unwrap();
+    assert_eq!(roundtripped.version, original.version);
+
+    // an unsupported version rejects with the named error
+    let mut future = json;
+    future["version"] = serde_json::json!(99u64);
+    let error = serde_json::from_str::<Log>(&future.to_string()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Invalid provenance log version 99"),
+        "the unsupported version names the invalid-version error: {error}"
+    );
+}
+
+#[test]
 fn test_log_serialization_with_multiple_entries() {
     let key1 = create_test_key("multi1");
     let key2 = create_test_key("multi2");

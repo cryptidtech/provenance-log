@@ -11,7 +11,7 @@ use multi_vlad::Vlad;
 use once_cell::sync::OnceCell;
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     convert::From,
 };
 use wacc::ScriptKind;
@@ -572,6 +572,36 @@ impl Entry {
             }
             ctx
         }
+    }
+
+    /// Collect the key paths this entry's operations affect, deduplicated and
+    /// in sorted order.
+    ///
+    /// Every op contributes its path: [`Op::Update`] creates or overwrites the
+    /// value stored at the path, [`Op::Delete`] removes it, and [`Op::Noop`]
+    /// touches the path so the lock script machinery evaluates the policy that
+    /// governs it. The acceptance gate of the provenance-log specification
+    /// requires one authorization evidence for each affected key path.
+    pub fn affected_paths(&self) -> BTreeSet<Key> {
+        self.ops.iter().map(Op::path).collect()
+    }
+
+    /// Collect the key paths this entry publishes, deduplicated and in sorted
+    /// order.
+    ///
+    /// Only [`Op::Update`] publishes a key: it stores a value at the path, and
+    /// the stored value is the published key. [`Op::Delete`] removes a value
+    /// and publishes nothing, and [`Op::Noop`] touches a path without storing
+    /// one. The acceptance gate of the provenance-log specification requires
+    /// one key-publication evidence for each published key.
+    pub fn published_keys(&self) -> BTreeSet<Key> {
+        self.ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Update(path, _) => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// go through the lock script from the previous entry and sort them in order of execution for
@@ -1186,6 +1216,71 @@ mod tests {
         let vlad_bytes: Vec<u8> = vlad.clone().into();
         assert_eq!(entry.proofs.get("primary").unwrap(), &vlad_bytes);
         assert_eq!(format!("{}", entry.context()), "/".to_string());
+    }
+
+    #[test]
+    fn test_affected_paths() {
+        let vlad = Vlad::default();
+        let script = Script::default();
+        let entry = Builder::default()
+            .with_vlad(&vlad)
+            .with_unlock(&script)
+            .add_op(&Op::Noop(Key::try_from("/forks/").unwrap()))
+            .add_op(&Op::Update(
+                Key::try_from("/foo/bar").unwrap(),
+                Value::default(),
+            ))
+            // a repeated path must appear only once
+            .add_op(&Op::Update(
+                Key::try_from("/foo/bar").unwrap(),
+                Value::Str("again".into()),
+            ))
+            .add_op(&Op::Delete(Key::try_from("/baz").unwrap()))
+            .try_build(|_| Ok(BTreeMap::new()))
+            .unwrap();
+
+        let affected: Vec<String> = entry
+            .affected_paths()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(affected, vec!["/baz", "/foo/bar", "/forks/"]);
+    }
+
+    #[test]
+    fn test_published_keys() {
+        let vlad = Vlad::default();
+        let script = Script::default();
+        let entry = Builder::default()
+            .with_vlad(&vlad)
+            .with_unlock(&script)
+            .add_op(&Op::Noop(Key::try_from("/forks/").unwrap()))
+            .add_op(&Op::Update(
+                Key::try_from("/foo/bar").unwrap(),
+                Value::default(),
+            ))
+            // a repeated path must appear only once
+            .add_op(&Op::Update(
+                Key::try_from("/foo/bar").unwrap(),
+                Value::Str("again".into()),
+            ))
+            .add_op(&Op::Delete(Key::try_from("/baz").unwrap()))
+            .try_build(|_| Ok(BTreeMap::new()))
+            .unwrap();
+
+        let published: Vec<String> = entry
+            .published_keys()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(published, vec!["/foo/bar"]);
+    }
+
+    #[test]
+    fn test_no_ops_affect_nothing() {
+        let entry = Entry::default();
+        assert!(entry.affected_paths().is_empty());
+        assert!(entry.published_keys().is_empty());
     }
 }
 

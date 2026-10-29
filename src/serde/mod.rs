@@ -5,7 +5,7 @@ mod ser;
 
 #[cfg(test)]
 mod tests {
-    use crate::{entry, Key, Op, Script, Value};
+    use crate::{entry, log, Entry, Key, Log, Op, Script, Value};
     use multi_cid::cid;
     use multi_codec::Codec;
     use multi_hash::mh;
@@ -454,8 +454,9 @@ mod tests {
         assert_eq!(s, multi_cbor::from_slice(b.as_slice()).unwrap());
     }
 
-    #[test]
-    fn test_preimage_entry_serde_compact() {
+    /// Build a preimage test entry: the named proof is the VLAD bytes used
+    /// as the preimage for `Script::Cid` verification
+    fn preimage_entry() -> Entry {
         // Create a signing key for the VLAD
         let signing_key = EncodedMultikey::try_from(
             "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
@@ -480,7 +481,7 @@ mod tests {
 
         let script = Script::Cid(Key::default(), cid);
         let op = Op::Update("/move".try_into().unwrap(), Value::Str("zig!".into()));
-        let entry = entry::Builder::default()
+        entry::Builder::default()
             .with_vlad(&vlad)
             .add_lock(&script)
             .with_unlock(&script)
@@ -489,20 +490,90 @@ mod tests {
                 let vlad_bytes: Vec<u8> = e.vlad.clone().into();
                 Ok(BTreeMap::from([("primary".to_string(), vlad_bytes)]))
             })
+            .unwrap()
+    }
+
+    #[test]
+    fn test_entry_named_proofs_json_roundtrip() {
+        let entry = preimage_entry();
+
+        // Verify the human-readable serde roundtrip of the named proofs,
+        // whose values serialize as base-encoded strings
+        let s = serde_json::to_string(&entry).unwrap();
+        let roundtripped: Entry = serde_json::from_str(s.as_str()).unwrap();
+        assert_eq!(entry, roundtripped);
+        assert_eq!(
+            entry.proofs.get("primary"),
+            roundtripped.proofs.get("primary")
+        );
+    }
+
+    #[test]
+    fn test_entry_json_unsupported_version_rejected() {
+        let entry = preimage_entry();
+        let mut json = serde_json::to_value(&entry).unwrap();
+        json["version"] = serde_json::json!(99u64);
+
+        // the human-readable path must reject unsupported versions exactly as
+        // the binary decode path does
+        assert!(serde_json::from_value::<Entry>(json).is_err());
+    }
+
+    #[test]
+    fn test_entry_binary_serde_roundtrip() {
+        let entry = preimage_entry();
+
+        // Verify the binary serde path still roundtrips through the wire
+        // encoding
+        let b = multi_cbor::to_vec(&entry).unwrap();
+        let roundtripped: Entry = multi_cbor::from_slice(b.as_slice()).unwrap();
+        assert_eq!(entry, roundtripped);
+    }
+
+    #[test]
+    fn test_log_json_roundtrip() {
+        let entry = preimage_entry();
+        let log = log::Builder::new()
+            .with_vlad(&entry.vlad())
+            .with_first_lock(&Script::default())
+            .append_entry(&entry)
+            .try_build()
             .unwrap();
 
-        /*
-        let v: Vec<u8> = entry.clone().into();
-        print!("BLAH: ");
-        for b in &v {
-            print!("0x{:02x}, ", b);
-        }
-        println!("");
-        */
+        // Verify the human-readable serde roundtrip of the complete log,
+        // including its entries
+        let s = serde_json::to_string(&log).unwrap();
+        let roundtripped: Log = serde_json::from_str(s.as_str()).unwrap();
 
-        // Verify compact serde roundtrip (serialize then deserialize)
-        let serialized: Vec<u8> = entry.clone().into();
-        let deserialized = crate::Entry::try_from(serialized.as_slice()).unwrap();
-        assert_eq!(entry, deserialized);
+        assert_eq!(log.version, roundtripped.version);
+        assert_eq!(log.head, roundtripped.head);
+        assert_eq!(log.foot, roundtripped.foot);
+        assert_eq!(roundtripped.entries.len(), 1);
+
+        // the cached entry CIDs are carried by neither serialization: prove
+        // the roundtrip through the complete wire encodings instead
+        let expected: Vec<u8> = log.clone().into();
+        let actual: Vec<u8> = roundtripped.into();
+        assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn test_log_binary_serde_roundtrip() {
+        let entry = preimage_entry();
+        let log = log::Builder::new()
+            .with_vlad(&entry.vlad())
+            .with_first_lock(&Script::default())
+            .append_entry(&entry)
+            .try_build()
+            .unwrap();
+
+        // Verify the binary serde path roundtrips the log through its wire
+        // encoding
+        let b = multi_cbor::to_vec(&log).unwrap();
+        let roundtripped: Log = multi_cbor::from_slice(b.as_slice()).unwrap();
+
+        let expected: Vec<u8> = log.clone().into();
+        let actual: Vec<u8> = roundtripped.into();
+        assert_eq!(expected, actual);
     }
 }

@@ -14,11 +14,9 @@ use std::path::PathBuf;
 const TEST_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
 fn load_script(path: &Key, file_name: &str) -> Script {
+    // the crate's own examples directory carries the WAT fixtures
     let mut pb = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    pb.push("../..");
-    pb.push("examples");
-    pb.push("provenance-log");
-    pb.push("wast");
+    pb.push("examples/provenance-log/wast");
     pb.push(file_name);
     provenance_log::script::Builder::from_code_file(&pb)
         .with_path(path)
@@ -68,22 +66,33 @@ fn create_test_log() -> Log {
 }
 
 fn bench_entry_creation(c: &mut Criterion) {
-    c.bench_function("entry creation", |b| {
-        let ephemeral = EncodedMultikey::try_from(
-            "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-        )
+    let ephemeral = EncodedMultikey::try_from(
+        "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
+    )
+    .unwrap();
+
+    let vlad = vlad::Builder::default()
+        .with_signing_key(&ephemeral)
+        .with_message(TEST_WASM)
+        .try_build()
         .unwrap();
 
-        let vlad = vlad::Builder::default()
-            .with_signing_key(&ephemeral)
-            .with_message(TEST_WASM)
-            .try_build()
-            .unwrap();
+    // version 1 demands core-module scripts, which the WAT fixtures carry,
+    // and every entry needs its unlock script, so build the same entry
+    // shape create_test_entry does
+    let lock = load_script(&Key::default(), "lock.wast");
+    let unlock = load_script(&Key::default(), "unlock.wast");
+    let op = Op::Update("/test".try_into().unwrap(), Value::Str("value".into()));
 
+    c.bench_function("entry creation", |b| {
         b.iter(|| {
             entry::Builder::default()
+                .with_version(black_box(Version::LEGACY))
                 .with_vlad(black_box(&vlad))
                 .with_seqno(black_box(SeqNo::FIRST))
+                .add_lock(black_box(&lock))
+                .with_unlock(black_box(&unlock))
+                .add_op(black_box(&op))
                 .try_build(|_| Ok(std::collections::BTreeMap::new()))
                 .unwrap()
         });

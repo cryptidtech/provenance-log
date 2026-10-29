@@ -38,20 +38,28 @@
 //! - For more details on security configuration, see `wacc::SecurityLimits`
 //!
 use crate::{
+    engine::{DeclarationBook, EvidenceEngine},
     entry::{self, carried_script_violation, required_script_kind},
     error::LogError,
+    pairs::OneTimePairs,
+    proposal::{gate, EvidenceTargets, ProposalInputs},
     Entry, Error, Kvp, Script, Stk, Version,
 };
 use core::fmt;
 use multi_base::Base;
 use multi_cid::Cid;
 use multi_codec::Codec;
+use multi_proof::Declaration;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, Null, TryDecodeFrom};
 use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varuint};
 use multi_vlad::Vlad;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use wacc::ports::{EvidenceOutcome, UpdatePosition};
 use wacc::ScriptKind;
-use wacc::{prelude::StoreLimitsBuilder, types::ContextPath, vm};
+use wacc::{
+    ports::EvidenceCheck, prelude::StoreLimitsBuilder, types::ContextPath, vm, SecurityLimits,
+};
 use wasmtime::AsContextMut;
 
 /// the multicodec provenance log codec
@@ -148,7 +156,7 @@ pub type Entries = BTreeMap<Cid, Entry>;
 /// # Thread Safety
 ///
 /// `Log` is `Send + Sync` as all fields are thread-safe.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct Log {
     /// The version of this log format
     pub version: Version,
@@ -162,7 +170,32 @@ pub struct Log {
     pub head: Cid,
     /// Entry objects are stored in a hashmap indexed by their Cid
     pub entries: Entries,
+    /// The declaration book that files the lock scripts' declarations the
+    /// runs resolve; the acceptance gate resolves each root lock script
+    /// against the root declaration pattern here
+    pub declares: DeclarationBook,
+    /// The committed one-time-key consumption record of the log, in the
+    /// canonical guard export form; the acceptance gate seeds its reuse
+    /// checks with this record, and the consumption an admitted proposal's
+    /// verified containers produced merges into it
+    pub consumed_one_time: Vec<u8>,
 }
+
+impl PartialEq for Log {
+    /// Equality compares the log's encoded content alone: the declaration
+    /// book and the one-time-state record are site metadata, and carrying
+    /// them in the comparison would break content equality
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.vlad == other.vlad
+            && self.first_lock == other.first_lock
+            && self.foot == other.foot
+            && self.head == other.head
+            && self.entries == other.entries
+    }
+}
+
+impl Eq for Log {}
 
 impl CodecInfo for Log {
     /// Return that we are a Log object
@@ -286,6 +319,8 @@ impl<'a> TryDecodeFrom<'a> for Log {
                 foot,
                 head,
                 entries,
+                declares: DeclarationBook::default(),
+                consumed_one_time: Vec::new(),
             },
             ptr,
         ))
@@ -380,6 +415,48 @@ impl<'a> Iterator for EntryIter<'a> {
     }
 }
 
+/// the evidence check of one lock script run: the engine's checks plus the
+/// consumption record the run's engine holds
+///
+/// The wrapper keeps the run's [`EvidenceEngine`] and shares a sink with
+/// the iterator. The engine exports its guard record into the sink on
+/// every backed verdict, so the sink holds the canonical record of every
+/// one-time state position the run's verified evidence consumed when the
+/// run ends. A run whose checks consume nothing keeps the empty record the
+/// wrapper exports when the run starts.
+struct ReportedEvidenceCheck {
+    /// the engine the lock run checks its declared evidence through
+    engine: EvidenceEngine,
+    /// the shared sink the run's guard exports land in
+    sink: Arc<Mutex<Vec<u8>>>,
+}
+
+impl ReportedEvidenceCheck {
+    /// the check of a lock script run over its engine and sink
+    fn new(engine: EvidenceEngine, sink: Arc<Mutex<Vec<u8>>>) -> Self {
+        // the sink starts with the empty guard record the engine holds,
+        // so a run whose checks never verify still exports a record the
+        // pair surface parses
+        let initial = engine.export_guard();
+        *sink.lock().unwrap_or_else(PoisonError::into_inner) = initial;
+        Self { engine, sink }
+    }
+}
+
+impl EvidenceCheck for ReportedEvidenceCheck {
+    fn check_evidence(&mut self, evidence: &[u8], position: &UpdatePosition) -> EvidenceOutcome {
+        let outcome = self.engine.check_evidence(evidence, position);
+        if outcome == EvidenceOutcome::Valid {
+            // a backed verdict is the consumption the engine's guard
+            // keeps: the export overwrites the sink, so the sink holds
+            // the full record the run has consumed so far
+            let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
+            *sink = self.engine.export_guard();
+        }
+        outcome
+    }
+}
+
 struct VerifyIter<'a> {
     /// each entry paired with its alleged Cid (the map key it is stored
     /// under). `next` confirms every entry against its alleged Cid before
@@ -397,6 +474,15 @@ struct VerifyIter<'a> {
     /// Enforces XMSS leaf-index monotonicity across this verification pass;
     /// installed for the lifetime of the iterator (thread-local, RAII).
     xmss_enforcement: vm::XmssEnforcement,
+    /// The log identifier of the verified log, which composes into every
+    /// entry's position record
+    vlad: &'a Vlad,
+    /// The genesis entry CID of the verified log, which composes into every
+    /// entry's position record
+    genesis_cid: &'a Cid,
+    /// The declaration book the lock runs resolve their declared evidence
+    /// slots from
+    declares: &'a DeclarationBook,
 }
 
 impl<'a> Iterator for VerifyIter<'a> {
@@ -404,6 +490,10 @@ impl<'a> Iterator for VerifyIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         //println!("iter::next({})", self.seqno);
+        // the per-entry one-time-state record resets: the report of this
+        // entry's dominant run must not carry the consumed positions of
+        // any earlier entry
+        self.kvp.reset_one_time();
         let (alleged_cid, entry) = self.entries.get(self.seqno)?;
         let entry = *entry;
 
@@ -563,6 +653,12 @@ impl<'a> Iterator for VerifyIter<'a> {
                 .expect("error should be Some as it was just set above")));
         }
 
+        // the pending entry's target records compose once per entry: the
+        // lock runs hold evidence engines over the canonical record and its
+        // per-path targets, and a record set that does not compose leaves
+        // those runs without an engine
+        let targets = EvidenceTargets::compose(entry, self.vlad, self.genesis_cid).ok();
+
         // 'unlock:
         // Extract pstack values after unlock to use in lock scripts
         log::warn!(
@@ -580,6 +676,8 @@ impl<'a> Iterator for VerifyIter<'a> {
                 pstack: Box::new(pstack),
                 rstack: Box::new(rstack),
                 check_count: 0.into(),
+                max_checks: SecurityLimits::PRODUCTION.max_checks,
+                evidence_check: None,
                 write_idx: 0,
                 context: ContextPath::new(entry.context().to_string()),
                 log: Vec::default(),
@@ -713,8 +811,41 @@ impl<'a> Iterator for VerifyIter<'a> {
         };
 
         // run each of the lock scripts
+        // the one-time-state consumption the dominant lock script run
+        // reports: each run exports the record of its own engine into its
+        // own sink, and only the winning run's export merges into the
+        // entry's report
+        let mut one_time_report = OneTimePairs::new();
         for lock in locks {
+            // the consumption sink of this lock run: the engine exports
+            // its guard record into the sink on every backed verdict, and
+            // a fresh sink per run keeps a failed run's consumption out
+            // of the entry's report
+            let consumption_sink = Arc::new(Mutex::new(Vec::new()));
             let lock_result = {
+                // the evidence engine of the lock run: the engine composes
+                // its own copy of the pending-entry canonical record and
+                // installs the per-path target records the sweep routes
+                // against, and it carries the declaration the book files
+                // for the lock script's bytes; an unfiled script runs
+                // against the empty declaration, and a record set that does
+                // not compose fails closed without an engine
+                let evidence_check = targets.clone().map(|targets| -> Box<dyn EvidenceCheck> {
+                    let declaration = self
+                        .declares
+                        .get(&Vec::from(lock.clone()))
+                        .cloned()
+                        .unwrap_or_else(Declaration::new);
+                    let engine = {
+                        let engine_targets = targets.engine_targets();
+                        EvidenceEngine::new(targets.canonical, declaration)
+                            .with_targets(engine_targets)
+                    };
+                    Box::new(ReportedEvidenceCheck::new(
+                        engine,
+                        Arc::clone(&consumption_sink),
+                    ))
+                });
                 // Create context with owned data
                 let lock_ctx = vm::Context {
                     current: Box::new(self.kvp.without_entry()),
@@ -722,6 +853,8 @@ impl<'a> Iterator for VerifyIter<'a> {
                     pstack: Box::new(Stk::from_values(pstack_values.clone())),
                     rstack: Box::new(Stk::default()),
                     check_count: 0.into(),
+                    max_checks: SecurityLimits::PRODUCTION.max_checks,
+                    evidence_check,
                     write_idx: 0,
                     context: ContextPath::new(entry.context().to_string()), // set the branch path for branch()
                     log: Vec::default(),
@@ -771,6 +904,40 @@ impl<'a> Iterator for VerifyIter<'a> {
                     vm::Value::Success(c) => {
                         count = c;
                         result = true;
+                        // the dominant run's consumption report: the sink
+                        // of a run whose evidence port is unwired stays a
+                        // bare empty sink, which reports no consumption;
+                        // the sink the wrapper exports always holds the
+                        // canonical record the engine keeps, and a record
+                        // that fails to parse fails the entry closed
+                        let exported = consumption_sink
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        if !exported.is_empty() {
+                            match OneTimePairs::parse(&exported) {
+                                Ok(pairs) => one_time_report = pairs,
+                                Err(error) => {
+                                    // set our index out of range
+                                    self.seqno = self.entries.len();
+                                    self.error = Some(
+                                        LogError::VerifyFailed {
+                                            msg: format!(
+                                                "the dominant lock run's one-time-state record \
+                                                 does not parse: {error}"
+                                            ),
+                                            seqno: Some(entry.seqno.as_u64()),
+                                            entry_cid: Some(entry.cid()),
+                                        }
+                                        .into(),
+                                    );
+                                    return Some(Err(self
+                                        .error
+                                        .take()
+                                        .expect("error should be Some as it was just set above")));
+                                }
+                            }
+                        }
                         break;
                     }
                     vm::Value::Failure(ref reason) => {
@@ -783,6 +950,9 @@ impl<'a> Iterator for VerifyIter<'a> {
         }
 
         if result {
+            // the dominant run's consumption merges into the entry's
+            // per-entry record: the pair data of the reported surface
+            self.kvp.merge_one_time(&one_time_report);
             // if the entry verifies, apply it's mutataions to the kvp
             // the 0th entry has already been applied at this point so no
             // need to do it here
@@ -868,11 +1038,53 @@ impl Log {
             lock_scripts: vec![self.first_lock.clone()],
             error: None,
             xmss_enforcement: vm::XmssEnforcement::install(),
+            vlad: &self.vlad,
+            genesis_cid: &self.foot,
+            declares: &self.declares,
         }
     }
 
     /// Try to add an entry to the p.log
+    ///
+    /// Before the appended entry joins the replay, the structural
+    /// acceptance gate runs over every current-version entry: a legacy
+    /// entry carries no structural proposal and rides the append path
+    /// without the gate. The governing lock scripts are the last entry's,
+    /// or the first lock while the log has no entries. A log whose last
+    /// entry is a legacy entry accepts the two genesis classes only — the
+    /// log-foot genesis under the VLAD first lock, and the fork-child
+    /// genesis under the parent governing script at the fork point — both
+    /// sequence-number-zero entries that keep the evidence duties and
+    /// install the multiproof-era scripts with the root pattern; every
+    /// proposal past that position rejects, and a fork under a new VLAD is
+    /// the only escape from the legacy script set. The one-time-state
+    /// record the gate reports commits only after the replay succeeds.
     pub fn try_append(&mut self, entry: &Entry) -> Result<(), Error> {
+        // the gate runs over a pending current-version entry and reports
+        // the merged one-time-state record of its verified containers
+        let outcome = if entry.version == Version::CURRENT {
+            let governing = match self.entries.values().max() {
+                Some(head) => head.locks.clone(),
+                None => vec![self.first_lock.clone()],
+            };
+            let log_is_legacy = self
+                .entries
+                .values()
+                .max()
+                .is_some_and(|head| head.version == Version::LEGACY);
+            Some(gate(
+                entry,
+                &ProposalInputs {
+                    governing_locks: &governing,
+                    log_is_legacy,
+                    consumed: &self.consumed_one_time,
+                    book: &self.declares,
+                    genesis_cid: &self.foot,
+                },
+            )?)
+        } else {
+            None
+        };
         let cid = entry.cid();
         let mut plog = self.clone();
         plog.entries.insert(cid.clone(), entry.clone());
@@ -889,6 +1101,11 @@ impl Log {
         }
         self.entries.insert(cid.clone(), entry.clone());
         self.head = cid;
+        // the admitted proposal's consumption commits with the entry: a
+        // failed replay leaves the site's record untouched
+        if let Some(outcome) = outcome {
+            self.consumed_one_time = outcome.consumed_one_time;
+        }
         // the log version derives from the entry versions: the maximum of the
         // carried entries; appending never lowers the version
         self.version = self
@@ -910,6 +1127,7 @@ pub struct Builder {
     foot: Option<Cid>,
     head: Option<Cid>,
     entries: Entries,
+    declares: DeclarationBook,
 }
 
 impl Builder {
@@ -948,6 +1166,12 @@ impl Builder {
     /// Set the passed in entries to the existin entries
     pub fn with_entries(mut self, entries: &Entries) -> Self {
         self.entries.append(&mut entries.clone());
+        self
+    }
+
+    /// File the lock scripts' declarations the runs resolve
+    pub fn with_declarations(mut self, declares: &DeclarationBook) -> Self {
+        self.declares = declares.clone();
         self
     }
 
@@ -1010,6 +1234,8 @@ impl Builder {
             foot,
             head,
             entries,
+            declares: self.declares.clone(),
+            consumed_one_time: Vec::new(),
         })
     }
 }
@@ -1764,6 +1990,7 @@ mod tests {
             foot: e1.cid(),
             head: e2.cid(),
             entries: BTreeMap::from([(e1.cid(), e1.clone()), (e2.cid(), e2.clone())]),
+            ..Default::default()
         };
 
         let results: Vec<_> = log.verify().collect();
@@ -1775,6 +2002,797 @@ mod tests {
             err.to_string().contains("prev link does not match"),
             "expected a prev-link error, got: {err}"
         );
+    }
+
+    #[test]
+    fn test_try_append_gates_a_current_entry_on_the_root_pattern() {
+        use crate::error::ProposalError;
+        use multi_key::mk;
+
+        let mut rng = rand_010::rng();
+        // stateless keys keep the one-time guard out of the picture
+        let ephemeral = mk::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
+            .unwrap()
+            .try_build()
+            .unwrap();
+        let primary = mk::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
+            .unwrap()
+            .try_build()
+            .unwrap();
+
+        let vlad = vlad::Builder::default()
+            .with_signing_key(&ephemeral)
+            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+            .try_build()
+            .unwrap();
+
+        let lock = load_script(&Key::default(), "lock.wast");
+        let unlock = load_script(&Key::default(), "unlock.wast");
+        let first = load_script(&Key::default(), "first.wast");
+
+        let e1 = entry::Builder::default()
+            .with_version(Version::LEGACY)
+            .with_vlad(&vlad)
+            .with_seqno(SeqNo::FIRST)
+            .add_lock(&lock)
+            .with_unlock(&unlock)
+            .add_op(&get_key_update_op("/vlad/key", &ephemeral))
+            .add_op(&get_key_update_op("/keys/primary", &primary))
+            .try_build(|e| {
+                let ev: Vec<u8> = e.clone().into();
+                let ms = ViewBuilder::new(&ephemeral)
+                    .sign()
+                    .build()
+                    .unwrap()
+                    .sign(&ev, false, None)
+                    .unwrap();
+                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
+            })
+            .unwrap();
+
+        let mut log = Builder::new()
+            .with_vlad(&vlad)
+            .with_first_lock(&first)
+            .append_entry(&e1)
+            .try_build()
+            .unwrap();
+
+        // a fork-child genesis under the parent governing lock at the fork
+        // point: the two-genesis-class rule admits it only with the root
+        // pattern duty, and the log's declaration book is unfilled, so the
+        // gate rejects the append before the replay runs, naming the root
+        // pattern duty
+        let e2 = entry::Builder::default()
+            .with_vlad(&vlad)
+            .with_seqno(SeqNo::FIRST)
+            .with_prev(&e1.cid())
+            .add_lock(&Script::default())
+            .with_unlock(&Script::Cid(
+                Key::try_from("/entry/unlock").unwrap(),
+                Cid::null(),
+            ))
+            .try_build(|_| Ok(BTreeMap::new()))
+            .unwrap();
+        assert!(matches!(
+            log.try_append(&e2),
+            Err(Error::Proposal(ProposalError::RootPattern { .. }))
+        ));
+        // the rejected proposal leaves the log untouched
+        assert!(!log.entries.contains_key(&e2.cid()));
+        assert_eq!(log.head, e1.cid());
+    }
+
+    #[test]
+    fn test_try_append_appends_a_legacy_entry_without_the_gate() {
+        use multi_key::mk;
+
+        let mut rng = rand_010::rng();
+        // stateless keys keep the one-time guard out of the picture
+        let ephemeral = mk::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
+            .unwrap()
+            .try_build()
+            .unwrap();
+        let primary = mk::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
+            .unwrap()
+            .try_build()
+            .unwrap();
+
+        let vlad = vlad::Builder::default()
+            .with_signing_key(&ephemeral)
+            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+            .try_build()
+            .unwrap();
+
+        let lock = load_script(&Key::default(), "lock.wast");
+        let unlock = load_script(&Key::default(), "unlock.wast");
+        let first = load_script(&Key::default(), "first.wast");
+
+        let e1 = entry::Builder::default()
+            .with_version(Version::LEGACY)
+            .with_vlad(&vlad)
+            .with_seqno(SeqNo::FIRST)
+            .add_lock(&lock)
+            .with_unlock(&unlock)
+            .add_op(&get_key_update_op("/vlad/key", &ephemeral))
+            .add_op(&get_key_update_op("/keys/primary", &primary))
+            .try_build(|e| {
+                let ev: Vec<u8> = e.clone().into();
+                let ms = ViewBuilder::new(&ephemeral)
+                    .sign()
+                    .build()
+                    .unwrap()
+                    .sign(&ev, false, None)
+                    .unwrap();
+                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
+            })
+            .unwrap();
+
+        let mut log = Builder::new()
+            .with_vlad(&vlad)
+            .with_first_lock(&first)
+            .append_entry(&e1)
+            .try_build()
+            .unwrap();
+
+        // a legacy entry carries no structural proposal: the append skips
+        // the gate and the replay admits the entry over an empty
+        // declaration book
+        let e2 = entry::Builder::default()
+            .with_version(Version::LEGACY)
+            .with_vlad(&vlad)
+            .with_seqno(SeqNo::new(1))
+            .add_lock(&lock)
+            .with_unlock(&unlock)
+            .with_prev(&e1.cid())
+            .add_op(&get_key_update_op("/keys/primary", &primary))
+            .try_build(|e| {
+                let ev: Vec<u8> = e.clone().into();
+                let ms = ViewBuilder::new(&primary)
+                    .sign()
+                    .build()
+                    .unwrap()
+                    .sign(&ev, false, None)
+                    .unwrap();
+                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
+            })
+            .unwrap();
+        log.try_append(&e2).unwrap();
+        assert_eq!(log.head, e2.cid());
+        assert!(log.entries.contains_key(&e2.cid()));
+        // no gate ran, so the one-time-state record the gate owns stays
+        // empty
+        assert_eq!(log.consumed_one_time, Vec::<u8>::new());
+    }
+
+    /// the unlock component of the multiproof-era replay tests
+    ///
+    /// A typed component that imports the `cryptid:wacc/host@1.0.0` `push`
+    /// operation and pushes the entry's primary proof onto the parameter
+    /// stack: the same duty the legacy core-module unlock script carries,
+    /// through a typed guest import and a component export.
+    const COMPONENT_UNLOCK_WAT: &str = r#"(component
+  (import "cryptid:wacc/host@1.0.0" (instance $host
+    (export "push" (func (param "key" string) (result bool)))
+  ))
+  (alias export $host "push" (func $host_push))
+
+  ;; canonical ABI backing: the memory the guests and the lowerings share
+  (core module $shim
+    (memory (export "memory") 1)
+  )
+  (core instance $shim_inst (instantiate $shim))
+  (alias core export $shim_inst "memory" (core memory $mem))
+
+  ;; guest: calls the lowered host import with the data-segment string
+  (core module $guest
+    (import "env" "memory" (memory 1))
+    (import "env" "push" (func $push (param i32 i32) (result i32)))
+    (data (i32.const 0) "/proofs/primary")
+    (func (export "run") (result i32)
+      (call $push (i32.const 0) (i32.const 15))
+    )
+  )
+  (core func $host_push_lowered (canon lower (func $host_push) (memory $mem)))
+  (core instance $guest_inst (instantiate $guest
+    (with "env" (instance
+      (export "memory" (memory $mem))
+      (export "push" (func $host_push_lowered))
+    ))
+  ))
+  (alias core export $guest_inst "run" (core func $run))
+  (type $exit (func (result s32)))
+  (func $entry (type $exit) (canon lift (core func $run)))
+  (export "for-great-justice" (func $entry))
+)"#;
+
+    /// the lock component of the multiproof-era replay tests
+    ///
+    /// A typed component that imports the `cryptid:wacc/host@1.0.0`
+    /// `check-signature` operation, verifies the pushed primary signature
+    /// of the entry against the key the ops published at `/keys/primary`
+    /// over the entry's proposed content, and reports the verdict through
+    /// the result stack: the same duty the legacy core-module lock script
+    /// carries, through a typed guest import and a component export.
+    const COMPONENT_LOCK_WAT: &str = r#"(component
+  (import "cryptid:wacc/host@1.0.0" (instance $host
+    (export "check-signature" (func (param "key" string) (param "msg" string) (result bool)))
+  ))
+  (alias export $host "check-signature" (func $host_check))
+
+  ;; canonical ABI backing: the memory the guests and the lowerings share
+  (core module $shim
+    (memory (export "memory") 1)
+  )
+  (core instance $shim_inst (instantiate $shim))
+  (alias core export $shim_inst "memory" (core memory $mem))
+
+  ;; guest: verifies the pushed signature over the two data-segment strings
+  (core module $guest
+    (import "env" "memory" (memory 1))
+    (import "env" "check_signature" (func $check (param i32 i32 i32 i32) (result i32)))
+    (data (i32.const 0) "/keys/primary/entry/")
+    (func (export "run") (result i32)
+      (call $check (i32.const 0) (i32.const 13) (i32.const 13) (i32.const 7))
+    )
+  )
+  (core func $host_check_lowered (canon lower (func $host_check) (memory $mem)))
+  (core instance $guest_inst (instantiate $guest
+    (with "env" (instance
+      (export "memory" (memory $mem))
+      (export "check_signature" (func $host_check_lowered))
+    ))
+  ))
+  (alias core export $guest_inst "run" (core func $run))
+  (type $exit (func (result s32)))
+  (func $entry (type $exit) (canon lift (core func $run)))
+  (export "move-every-zig" (func $entry))
+)"#;
+
+    /// the fixed ml-dsa-65 secret key of the multiproof-era replay tests
+    ///
+    /// The seed is a fixed fixture: ml-dsa expands the 32-byte seed
+    /// deterministically, so the keypair is the same in every build, and
+    /// the codec is post-quantum, so every check admits it. The codec is
+    /// reusable, so the key signs repeatedly and consumes no one-time
+    /// state.
+    fn ml_dsa_65_secret() -> Multikey {
+        multi_key::Builder::new(Codec::MlDsa65Priv)
+            .with_key_bytes(&[0x07u8; 32])
+            .try_build()
+            .unwrap()
+    }
+
+    /// a depth-one merkle-Lamport secret key of the multiproof-era replay
+    /// tests
+    ///
+    /// The key holds two one-time leaves, and the codec is post-quantum,
+    /// so every check admits it. A verified container consumes one leaf,
+    /// and the consumption merges into the run's one-time-state record.
+    fn lamport_merkle_secret() -> Multikey {
+        multi_key::Builder::new_from_random_bytes_with_depth(
+            Codec::LamportMerkleBlake3256Priv,
+            1,
+            &mut rand_010::rng(),
+        )
+        .unwrap()
+        .try_build()
+        .unwrap()
+    }
+
+    /// the genesis log of the multiproof-era replay tests
+    ///
+    /// The log carries no entries: its head and foot are the null CID, and
+    /// its declaration book files the component lock's declaration with
+    /// the root pattern, so the genesis entry's root lock script resolves.
+    fn component_genesis_log(lock: &Script, vlad: &Vlad) -> Log {
+        let mut book = DeclarationBook::new();
+        book.insert(&Vec::from(lock.clone()), Declaration::root_pattern());
+        Log {
+            version: Version::CURRENT,
+            vlad: vlad.clone(),
+            first_lock: lock.clone(),
+            foot: Cid::null(),
+            head: Cid::null(),
+            entries: Entries::new(),
+            declares: book,
+            consumed_one_time: Vec::new(),
+        }
+    }
+
+    /// the component scripts of the multiproof-era replay tests
+    ///
+    /// The entry's lock scripts and its unlock script are one root
+    /// component lock and one component unlock, so the log's first lock
+    /// and the entry carry the same component kind.
+    fn component_scripts() -> (Script, Script) {
+        (
+            Script::Code(Key::default(), COMPONENT_LOCK_WAT.to_string()),
+            Script::Code(Key::default(), COMPONENT_UNLOCK_WAT.to_string()),
+        )
+    }
+
+    #[test]
+    fn test_a_multiproof_genesis_appends_and_commits_its_consumption() {
+        // the multiproof-era genesis entry carries component scripts, its
+        // component lock installs the root pattern, and its verified
+        // evidence covers the entry's one affected key path with a stateful
+        // authorization container: the append replays clean through the
+        // typed host checks, and the consumption record the verified
+        // container produced commits with the entry
+        let primary = ml_dsa_65_secret();
+        let lamport = lamport_merkle_secret();
+        let (lock, unlock) = component_scripts();
+
+        let mut rng = rand_010::rng();
+        let ephemeral = multi_key::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
+            .unwrap()
+            .try_build()
+            .unwrap();
+        let vlad = vlad::Builder::default()
+            .with_signing_key(&ephemeral)
+            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+            .try_build()
+            .unwrap();
+
+        let entry = entry::Builder::default()
+            .with_version(Version::CURRENT)
+            .with_vlad(&vlad)
+            .with_seqno(SeqNo::FIRST)
+            .add_lock(&lock.clone())
+            .with_unlock(&unlock.clone())
+            .add_op(&get_key_update_op("/keys/primary", &primary))
+            .try_build(|e| {
+                let ev: Vec<u8> = e.clone().into();
+                let ms = ViewBuilder::new(&primary)
+                    .sign()
+                    .build()
+                    .unwrap()
+                    .sign(&ev, false, None)
+                    .unwrap();
+                let position = crate::proposal::fixture_position(e, &Cid::null());
+                let authorization = Vec::from(crate::proposal::context_authorization_pop(
+                    &lamport,
+                    "lamport-merkle-blake3-256-v1",
+                    &position,
+                    "/keys/primary",
+                ));
+                let publication = Vec::from(
+                    multi_proof::create_key_publication_pop(
+                        &primary,
+                        "ml-dsa-65-v1",
+                        b"/keys/primary",
+                        &position,
+                    )
+                    .unwrap()
+                    .proof,
+                );
+                Ok(BTreeMap::from([
+                    ("authorization".to_string(), authorization),
+                    ("primary".to_string(), Vec::<u8>::from(ms)),
+                    ("publication".to_string(), publication),
+                ]))
+            })
+            .unwrap();
+
+        let mut log = component_genesis_log(&lock, &vlad);
+        log.try_append(&entry).unwrap();
+        assert_eq!(log.head, entry.cid());
+        assert!(log.entries.contains_key(&entry.cid()));
+        // the stateful authorization container consumed one lamport leaf,
+        // so the committed record departs from the empty consumption record
+        assert_ne!(
+            log.consumed_one_time,
+            multi_proof::SignStateGuard::new().export()
+        );
+    }
+
+    #[test]
+    fn test_a_multiproof_genesis_with_stateless_evidence_commits_no_consumption() {
+        // the same genesis shape with every container on a stateless codec:
+        // the append replays clean through the typed host checks, and the
+        // committed record is the empty consumption record
+        let primary = ml_dsa_65_secret();
+        let second = multi_key::Builder::new(Codec::MlDsa65Priv)
+            .with_key_bytes(&[0x11u8; 32])
+            .try_build()
+            .unwrap();
+        let (lock, unlock) = component_scripts();
+
+        let mut rng = rand_010::rng();
+        let ephemeral = multi_key::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
+            .unwrap()
+            .try_build()
+            .unwrap();
+        let vlad = vlad::Builder::default()
+            .with_signing_key(&ephemeral)
+            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+            .try_build()
+            .unwrap();
+
+        let entry = entry::Builder::default()
+            .with_version(Version::CURRENT)
+            .with_vlad(&vlad)
+            .with_seqno(SeqNo::FIRST)
+            .add_lock(&lock.clone())
+            .with_unlock(&unlock.clone())
+            .add_op(&get_key_update_op("/keys/primary", &primary))
+            .try_build(|e| {
+                let ev: Vec<u8> = e.clone().into();
+                let ms = ViewBuilder::new(&primary)
+                    .sign()
+                    .build()
+                    .unwrap()
+                    .sign(&ev, false, None)
+                    .unwrap();
+                let position = crate::proposal::fixture_position(e, &Cid::null());
+                let authorization = Vec::from(crate::proposal::context_authorization_pop(
+                    &second,
+                    "ml-dsa-65-v1",
+                    &position,
+                    "/keys/primary",
+                ));
+                let publication = Vec::from(
+                    multi_proof::create_key_publication_pop(
+                        &primary,
+                        "ml-dsa-65-v1",
+                        b"/keys/primary",
+                        &position,
+                    )
+                    .unwrap()
+                    .proof,
+                );
+                Ok(BTreeMap::from([
+                    ("authorization".to_string(), authorization),
+                    ("primary".to_string(), Vec::<u8>::from(ms)),
+                    ("publication".to_string(), publication),
+                ]))
+            })
+            .unwrap();
+
+        let mut log = component_genesis_log(&lock, &vlad);
+        log.try_append(&entry).unwrap();
+        assert_eq!(log.head, entry.cid());
+        assert!(log.entries.contains_key(&entry.cid()));
+        assert_eq!(
+            log.consumed_one_time,
+            multi_proof::SignStateGuard::new().export()
+        );
+    }
+
+    #[test]
+    fn test_a_multiproof_genesis_with_a_foreign_prev_link_rejects_after_the_gate() {
+        // the entry is well-formed for the gate: its records compose, its
+        // verified evidence covers the affected path, and its lock
+        // installs the root pattern. The replay still rejects it: a
+        // genesis entry whose prev link departs from the log's seed CID
+        // fails the replay's prev guard, and the log keeps its null head,
+        // no entry, and an untouched record
+        let primary = ml_dsa_65_secret();
+        let lamport = lamport_merkle_secret();
+        let (lock, unlock) = component_scripts();
+
+        let mut rng = rand_010::rng();
+        let ephemeral = multi_key::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
+            .unwrap()
+            .try_build()
+            .unwrap();
+        let vlad = vlad::Builder::default()
+            .with_signing_key(&ephemeral)
+            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+            .try_build()
+            .unwrap();
+
+        // a computed but unrelated CID: the genesis prev link must stay at
+        // the log's seed CID, and any other link is a splice
+        let junk_prev = Entry::default().cid();
+
+        let entry = entry::Builder::default()
+            .with_version(Version::CURRENT)
+            .with_vlad(&vlad)
+            .with_seqno(SeqNo::FIRST)
+            .with_prev(&junk_prev)
+            .add_lock(&lock.clone())
+            .with_unlock(&unlock.clone())
+            .add_op(&get_key_update_op("/keys/primary", &primary))
+            .try_build(|e| {
+                let ev: Vec<u8> = e.clone().into();
+                let ms = ViewBuilder::new(&primary)
+                    .sign()
+                    .build()
+                    .unwrap()
+                    .sign(&ev, false, None)
+                    .unwrap();
+                let position = crate::proposal::fixture_position(e, &Cid::null());
+                let authorization = Vec::from(crate::proposal::context_authorization_pop(
+                    &lamport,
+                    "lamport-merkle-blake3-256-v1",
+                    &position,
+                    "/keys/primary",
+                ));
+                let publication = Vec::from(
+                    multi_proof::create_key_publication_pop(
+                        &primary,
+                        "ml-dsa-65-v1",
+                        b"/keys/primary",
+                        &position,
+                    )
+                    .unwrap()
+                    .proof,
+                );
+                Ok(BTreeMap::from([
+                    ("authorization".to_string(), authorization),
+                    ("primary".to_string(), Vec::<u8>::from(ms)),
+                    ("publication".to_string(), publication),
+                ]))
+            })
+            .unwrap();
+
+        let mut log = component_genesis_log(&lock, &vlad);
+        assert!(matches!(
+            log.try_append(&entry),
+            Err(Error::Log(LogError::VerifyFailed { .. }))
+        ));
+        assert!(log.entries.is_empty());
+        assert_eq!(log.head, Cid::null());
+        assert_eq!(log.consumed_one_time, Vec::<u8>::new());
+    }
+
+    /// the declaration the report tests admit evidence through
+    ///
+    /// One slot admitting the authorization kind over the single-signer
+    /// class, reusable codecs included, the same slot the engine tests
+    /// admit evidence through.
+    fn declared_authorization() -> Declaration {
+        Declaration::from_slots([multi_proof::Slot::admitting(
+            [multi_proof::ProofKind::Authorization.id()],
+            [multi_proof::SchemeClass::SingleSigner],
+            false,
+        )
+        .unwrap()])
+        .unwrap()
+    }
+
+    #[test]
+    fn test_the_reported_evidence_check_exports_the_run_consumption() {
+        // a stateful authorization container verifies through the
+        // wrapper's engine, and the wrapper's sink holds the canonical
+        // record of the consumed position: the pair data the winner rules
+        // order rivals with, and the later consumed position of the
+        // declared key is the tier-5 datum the reported surface serves
+        let lamport = lamport_merkle_secret();
+        let lamport_public = ViewBuilder::new(&lamport)
+            .conv()
+            .build()
+            .unwrap()
+            .to_public_key()
+            .unwrap();
+        // the guard records the declared key's data bytes, the key material
+        // the stateful verify consumed through
+        let key_bytes = ViewBuilder::new(&lamport_public)
+            .data()
+            .build()
+            .unwrap()
+            .key_bytes()
+            .unwrap()
+            .to_vec();
+        let entry = entry::Builder::default()
+            .with_version(Version::CURRENT)
+            .with_vlad(&Vlad::default())
+            .with_seqno(SeqNo::FIRST)
+            .add_lock(&Script::default())
+            .with_unlock(&Script::default())
+            .add_op(&Op::Update(
+                "/unit/published".try_into().unwrap(),
+                Value::Data(Vec::from(lamport_public.clone())),
+            ))
+            .try_build(|_| Ok(BTreeMap::new()))
+            .unwrap();
+
+        let targets = EvidenceTargets::compose(&entry, &Vlad::default(), &Cid::null()).unwrap();
+        let position = crate::proposal::fixture_position(&entry, &Cid::null());
+        let pop = Vec::from(crate::proposal::context_authorization_pop(
+            &lamport,
+            "lamport-merkle-blake3-256-v1",
+            &position,
+            "/unit/published",
+        ));
+
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let mut wrapper = ReportedEvidenceCheck::new(
+            EvidenceEngine::new(targets.canonical.clone(), declared_authorization()),
+            Arc::clone(&sink),
+        );
+        assert_eq!(
+            wrapper.check_evidence(&pop, &targets.canonical),
+            EvidenceOutcome::Valid
+        );
+        // the sink carries the run's guard export: the declared key
+        // consumed one leaf
+        let report = OneTimePairs::parse(&sink.lock().expect("unpoisoned sink").clone())
+            .expect("the exported record parses");
+        assert_eq!(report.pairs().count(), 1);
+        assert_eq!(report.latest(&key_bytes), Some(0));
+
+        // a second run's fresh sink keeps the earlier run's consumption
+        // out: a failed check consumes no one-time state, and the sink
+        // holds the record as the run's engine keeps it, empty
+        let failed_sink = Arc::new(Mutex::new(Vec::new()));
+        let mut second = ReportedEvidenceCheck::new(
+            EvidenceEngine::new(targets.canonical.clone(), declared_authorization()),
+            Arc::clone(&failed_sink),
+        );
+        let outcome = second.check_evidence(b"", &targets.canonical);
+        assert!(matches!(outcome, EvidenceOutcome::Failed(_)));
+        let failed_report =
+            OneTimePairs::parse(&failed_sink.lock().expect("unpoisoned sink").clone())
+                .expect("the exported record parses");
+        assert!(failed_report.is_empty());
+    }
+
+    #[test]
+    fn test_the_verify_report_keeps_one_entrys_consumption_alone() {
+        // the stateful authorization container of the genesis entry
+        // commits its consumption into the gate's record at append, and
+        // every verification report carries the per-entry record alone:
+        // no lock-run guest drives a backed evidence check, so no run
+        // reports consumption, each entry's report starts from the reset
+        // state, and the committed record never leaks into a reported item
+        let primary = ml_dsa_65_secret();
+        let lamport = lamport_merkle_secret();
+        let (lock, unlock) = component_scripts();
+
+        let mut rng = rand_010::rng();
+        let ephemeral = multi_key::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
+            .unwrap()
+            .try_build()
+            .unwrap();
+        let vlad = vlad::Builder::default()
+            .with_signing_key(&ephemeral)
+            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+            .try_build()
+            .unwrap();
+
+        let entry = entry::Builder::default()
+            .with_version(Version::CURRENT)
+            .with_vlad(&vlad)
+            .with_seqno(SeqNo::FIRST)
+            .add_lock(&lock.clone())
+            .with_unlock(&unlock.clone())
+            .add_op(&get_key_update_op("/keys/primary", &primary))
+            .try_build(|e| {
+                let ev: Vec<u8> = e.clone().into();
+                let ms = ViewBuilder::new(&primary)
+                    .sign()
+                    .build()
+                    .unwrap()
+                    .sign(&ev, false, None)
+                    .unwrap();
+                let position = crate::proposal::fixture_position(e, &Cid::null());
+                let authorization = Vec::from(crate::proposal::context_authorization_pop(
+                    &lamport,
+                    "lamport-merkle-blake3-256-v1",
+                    &position,
+                    "/keys/primary",
+                ));
+                let publication = Vec::from(
+                    multi_proof::create_key_publication_pop(
+                        &primary,
+                        "ml-dsa-65-v1",
+                        b"/keys/primary",
+                        &position,
+                    )
+                    .unwrap()
+                    .proof,
+                );
+                Ok(BTreeMap::from([
+                    ("authorization".to_string(), authorization),
+                    ("primary".to_string(), Vec::<u8>::from(ms)),
+                    ("publication".to_string(), publication),
+                ]))
+            })
+            .unwrap();
+
+        let mut log = component_genesis_log(&lock, &vlad);
+        log.try_append(&entry).unwrap();
+        assert_ne!(
+            log.consumed_one_time,
+            multi_proof::SignStateGuard::new().export()
+        );
+
+        for item in log.verify() {
+            let (_, _, kvp) = item.unwrap();
+            // the per-entry report carries no committed consumption
+            assert!(kvp.consumed_one_time().is_empty());
+        }
+
+        // the committed record parses into the pair surface: the declared
+        // key consumed the later one-time state position 0
+        let lamport_public = ViewBuilder::new(&lamport)
+            .conv()
+            .build()
+            .unwrap()
+            .to_public_key()
+            .unwrap();
+        let key_bytes = ViewBuilder::new(&lamport_public)
+            .data()
+            .build()
+            .unwrap()
+            .key_bytes()
+            .unwrap();
+        let pairs =
+            OneTimePairs::parse(&log.consumed_one_time).expect("the committed record parses");
+        assert_eq!(pairs.pairs().count(), 1);
+        assert_eq!(pairs.latest(&key_bytes), Some(0));
+    }
+
+    #[test]
+    fn test_an_engineless_run_reports_no_one_time_consumption() {
+        // a legacy entry whose two update ops on one path store distinct
+        // values composes no record set: the lock run runs engineless, and
+        // a lock script that succeeds there still verifies. The bare sink
+        // of the engineless dominant run is no consumption, not a record
+        // that fails to parse: the entry verifies and reports its empty
+        // per-entry consumption record
+        let ephemeral = multi_key::Builder::new_from_random_bytes_with_depth(
+            Codec::LamportMerkleBlake3256Priv,
+            1,
+            &mut rand_010::rng(),
+        )
+        .unwrap()
+        .try_build()
+        .unwrap();
+        let key = EncodedMultikey::try_from(
+            "fba2480260874657374206b6579010120d784f92e18bdba433b8b0f6cbf140bc9629ff607a59997357b40d22c3883a3b8"
+        )
+        .unwrap();
+
+        let (vlad, advanced) = vlad::Builder::default()
+            .with_signing_key(&ephemeral)
+            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+            .try_build_advance()
+            .unwrap();
+
+        let lock = load_script(&Key::default(), "lock.wast");
+        let unlock = load_script(&Key::default(), "unlock.wast");
+        let first = load_script(&Key::default(), "first.wast");
+        let vlad_key_op = get_key_update_op("/vlad/key", &advanced);
+        let pubkey_op = get_key_update_op("/keys/primary", &key);
+
+        let entry = entry::Builder::default()
+            .with_version(Version::LEGACY)
+            .with_vlad(&vlad)
+            .add_lock(&lock)
+            .with_unlock(&unlock)
+            // the conflicting second material on one path: the entry's
+            // record set does not compose, so the lock runs run engineless
+            .add_op(&Op::Update(
+                "/keys/primary".try_into().unwrap(),
+                Value::Str("a conflicting second material".to_string()),
+            ))
+            .add_op(&vlad_key_op)
+            .add_op(&pubkey_op)
+            .try_build(|e| {
+                let ev: Vec<u8> = e.clone().into();
+                let sv = ViewBuilder::new(&advanced).sign().build().unwrap();
+                let (ms, _) = sv.sign_advance(&ev, false, None).unwrap();
+                Ok(BTreeMap::from([(
+                    "primary".to_string(),
+                    Vec::<u8>::from(ms),
+                )]))
+            })
+            .unwrap();
+
+        let log = Builder::new()
+            .with_vlad(&vlad)
+            .with_first_lock(&first)
+            .append_entry(&entry)
+            .try_build()
+            .unwrap();
+
+        for item in log.verify() {
+            let (_, _, kvp) = item.expect("the engineless entry verifies");
+            assert!(kvp.consumed_one_time().is_empty());
+        }
     }
 }
 

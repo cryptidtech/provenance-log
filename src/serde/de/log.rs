@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1
 use crate::{
+    engine::DeclarationBook,
+    error::LogError,
     log::{Entries, SIGIL},
     Entry, Log, Script, Version,
 };
@@ -20,7 +22,7 @@ impl<'de> Deserialize<'de> for Log {
         const FIELDS: &[&str] = &["version", "vlad", "first_lock", "foot", "head", "entries"];
 
         #[derive(Deserialize)]
-        #[serde(field_identifier, rename_all = "lowercase")]
+        #[serde(field_identifier, rename_all = "snake_case")]
         enum Field {
             Version,
             Vlad,
@@ -56,7 +58,13 @@ impl<'de> Deserialize<'de> for Log {
                                 return Err(Error::duplicate_field("version"));
                             }
                             let v: u64 = map.next_value()?;
-                            version = Some(Version::new(v));
+                            // reject unsupported versions exactly as the
+                            // binary decode path does
+                            let parsed = Version::new(v);
+                            if !parsed.is_supported() {
+                                return Err(Error::custom(LogError::InvalidVersion(v as usize)));
+                            }
+                            version = Some(parsed);
                         }
                         Field::Vlad => {
                             if vlad.is_some() {
@@ -116,6 +124,8 @@ impl<'de> Deserialize<'de> for Log {
                     foot,
                     head,
                     entries,
+                    declares: DeclarationBook::default(),
+                    consumed_one_time: Vec::new(),
                 })
             }
         }

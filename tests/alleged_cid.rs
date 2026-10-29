@@ -136,6 +136,7 @@ fn log_with_keys(first: &Script, vlad: &Vlad, key1: Cid, e1: &Entry, key2: Cid, 
         foot: key1.clone(),
         head: key2.clone(),
         entries: BTreeMap::from([(key1, e1.clone()), (key2, e2.clone())]),
+        ..Default::default()
     }
 }
 

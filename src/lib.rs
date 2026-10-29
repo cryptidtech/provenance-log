@@ -137,6 +137,9 @@ pub mod limits {
     pub const MAX_KEY_PATH_DEPTH: usize = 32;
 }
 
+/// The wacc evidence check engine
+pub mod engine;
+
 /// Provenance log entry related functions
 pub mod entry;
 pub use entry::{EncodedEntry, Entry};
@@ -163,7 +166,11 @@ pub use op::{Op, OpId};
 
 /// The virtual key-value pair store
 pub mod pairs;
-pub use pairs::Kvp;
+pub use pairs::{Kvp, OneTimePairs};
+
+/// The structural acceptance gate of a proposed entry
+pub mod proposal;
+pub use proposal::{gate, proposal_position, GateOutcome, ProposalInputs};
 
 /// Script related functions
 pub mod script;

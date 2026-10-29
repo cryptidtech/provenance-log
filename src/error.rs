@@ -40,6 +40,9 @@ pub enum Error {
     /// Operation error
     #[error(transparent)]
     Op(#[from] OpError),
+    /// Proposal gate error
+    #[error(transparent)]
+    Proposal(#[from] ProposalError),
     /// Script error
     #[error(transparent)]
     Script(#[from] ScriptError),
@@ -307,6 +310,17 @@ pub enum LogError {
         /// The detected kind of the mismatching carried script, when detectable
         found: Option<ScriptKind>,
     },
+
+    /// Log version is not supported
+    ///
+    /// The log decode rejects a version outside the versions this library
+    /// supports, exactly as the entry decode rejects an unsupported entry
+    /// version.
+    ///
+    /// **Recovery**: check that the log was created with a compatible
+    /// version of this library.
+    #[error("Invalid provenance log version {0}")]
+    InvalidVersion(usize),
 }
 
 /// Errors created by this library
@@ -319,6 +333,152 @@ pub enum OpError {
     /// Invalid operation name
     #[error("invalid operation name {0}")]
     InvalidOperationName(String),
+}
+
+/// Errors the structural acceptance gate reports for a proposed entry
+///
+/// The gate of the provenance-log specification runs before a proposal
+/// enters a log: its evidence containers must verify, the containers must
+/// cover the paths the entry touches and the keys it publishes, and an
+/// entry that changes the log's root lock scripts must install them with
+/// the root declaration pattern. Each variant names the duty the proposal
+/// failed.
+#[derive(Clone, Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProposalError {
+    /// A legacy entry reached the gate
+    ///
+    /// Version-1 entries carry no structural proposal: the gate demands the
+    /// current entry version.
+    ///
+    /// **Recovery**: build the entry with the current entry version, or
+    /// append it to a log that accepts legacy entries without the gate.
+    #[error("legacy entries carry no structural proposal")]
+    LegacyEntry,
+
+    /// A proposal past the genesis entry reached a legacy log
+    ///
+    /// A log whose current lock scripts are legacy scripts accepts proposals
+    /// of two genesis classes only: the log-foot entry under the VLAD first
+    /// lock, and the fork-child genesis under the parent governing script at
+    /// the fork point. Both classes are sequence-number-zero entries in the
+    /// log model: each keeps the key-publication evidence duty, and each
+    /// installs the multiproof-era lock scripts with the root declaration
+    /// pattern. No in-place migration entry exists: a fork under a new VLAD
+    /// is the only escape from the legacy script set.
+    ///
+    /// **Recovery**: build the migration as a fork of the log under a new
+    /// VLAD whose genesis entry carries the current entry version and the
+    /// multiproof-era lock scripts, or append the proposal to a log whose
+    /// governing lock scripts already carry the multiproof era's kind.
+    #[error(
+        "the governing lock script set is legacy: only the two genesis classes may arrive next"
+    )]
+    LegacyScriptSet,
+
+    /// The pending entry's position record does not compose
+    ///
+    /// **Recovery**: check that the entry's update ops carry one published
+    /// key material per path, and that the entry's CID fields decode
+    /// canonically.
+    #[error("the proposed entry's position record does not compose: {msg}")]
+    PositionCompose {
+        /// The composition failure
+        msg: String,
+    },
+
+    /// The site's committed one-time-state record does not import
+    ///
+    /// A record bytes blob the stateful-key guard rejects is malformed.
+    ///
+    /// **Recovery**: rebuild the record from the guard export the last
+    /// admitted proposal reported.
+    #[error("the committed one-time-state record does not import: {msg}")]
+    ConsumedState {
+        /// The import failure
+        msg: String,
+    },
+
+    /// A named entry proof that decodes as a container does not verify
+    ///
+    /// **Recovery**: regenerate the proof-of-possession over the pending
+    /// entry's position values with the codec the container names.
+    #[error("evidence {name} does not verify: {msg}")]
+    UnverifiedEvidence {
+        /// The name of the entry proof the failure rides
+        name: String,
+        /// The verification failure
+        msg: String,
+    },
+
+    /// An affected key path carries no verified authorization evidence
+    ///
+    /// **Recovery**: attach one authorization container that names the path
+    /// through its context attribute and verifies against the pending
+    /// entry's position values.
+    #[error("path {path} carries no verified authorization evidence")]
+    MissingAuthorization {
+        /// The affected path the entry touches without coverage
+        path: String,
+    },
+
+    /// A published key carries no verified publication evidence
+    ///
+    /// **Recovery**: attach one key-publication container whose public key
+    /// equals the material the entry's update op stores.
+    #[error("the published key {key} carries no verified publication evidence")]
+    MissingKeyPublication {
+        /// The published key path without coverage
+        key: String,
+    },
+
+    /// A publication container proves possession of no key the entry
+    /// publishes
+    ///
+    /// The proven key material rides the message in lowercase hex.
+    #[error("evidence proves possession of key {key}, which the entry does not publish")]
+    UnpublishedEvidence {
+        /// The proven key material in lowercase hex
+        key: String,
+    },
+
+    /// A named entry proof carries an authorization container without a
+    /// context attribute
+    ///
+    /// The gate collects evidence against key paths, so an authorization
+    /// container names the path it speaks for through its context attribute:
+    /// a container that names none fails closed.
+    ///
+    /// **Recovery**: rebuild the container with the context attribute of the
+    /// affected key path it authorizes.
+    #[error("evidence {name} carries an authorization container without a context attribute")]
+    UnattributedEvidence {
+        /// The name of the entry proof the container rides
+        name: String,
+    },
+
+    /// A verified container consumed a one-time position the site already
+    /// holds
+    ///
+    /// The key material rides the message in lowercase hex.
+    #[error("key {key} reused the one-time position {position}")]
+    ReusedOneTimePosition {
+        /// The key material whose position was reused, in lowercase hex
+        key: String,
+        /// The reused one-time position
+        position: u64,
+    },
+
+    /// The entry changes the log's root lock scripts without carrying the
+    /// root declaration pattern
+    ///
+    /// **Recovery**: file the entry's root lock scripts' declarations in the
+    /// declaration book under the root pattern before the proposal runs.
+    #[error("the root lock scripts do not carry the root declaration pattern: {msg}")]
+    RootPattern {
+        /// The rule failure
+        msg: String,
+    },
 }
 
 /// Errors created by this library
