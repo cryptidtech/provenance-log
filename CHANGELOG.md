@@ -5,15 +5,99 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.0.0] - 2026-11-26
+
+### Summary
+
+The multiproof-container release. Entry authorization stops being WASM
+script execution: a lock is a verifier multiproof container of the
+`multi-proof` 0.4.0 statement protocol, an unlock is an explicit prover
+multiproof container, and the log runs every authorization through the
+`multi-proof` executor over a two-stage prover/verifier pairing. The
+entry links move to plain blake3-256 multihashes over the canonical
+entry bytes, the serialization becomes multiformats-only, `wacc` and
+`wasmtime` leave the dependency tree, and the crate relicenses to
+`Apache-2.0`. Logs, entries, stored locks and unlocks, and VLADs
+carrying the 2.4.0-era WASM message forms stop loading; no
+compatibility path ships.
+
+### Added
+
+- The `container` module: the multiproof carriers of the entry's lock
+  and unlock fields. Locks hold verifier multiproof containers and the
+  unlock holds an explicit prover multiproof container, both
+  `Multiproof` values of the multi-proof statement protocol.
+  `container::first_lock(suite, position, message)` seals the genesis
+  first lock over the crate's canonical verifier program, with the log
+  identity's message as the lock comment; `seal_lock` stamps the log's
+  VLAD canonical bytes as the lock's subject attribute; `build_unlock`
+  seals the unlock container the author signs; `path_authorization_pop`
+  seals the path-attributed authorization evidence of one affected key
+  path. `run_two_stage` runs one lock-unlock pairing to completion in a
+  fresh `ScriptContext`: the derived prover run seals its run state
+  under `RUN_NAMESPACE` (`"provenance-log/unlock"`) and the verifier run
+  opens the sealed state before it re-derives the absorb history, and
+  the pairing reports through `RunOutcome`.
+- The executor-backed log verification. `Log::verify()` runs each
+  entry's unlock against the governing lock containers — the previous
+  entry's, or the first lock while the log has no entries — through the
+  pairing, records the one-time state positions the proofs consumed, and
+  reports the run count per entry. `Log::try_append` runs the structural
+  acceptance gate: a version-differing entry rejects before the gate, and
+  the gate reports the merged one-time-state record only after the replay
+  succeeds.
+- The program-container examples replace the retired guest scripts:
+  `examples/log_foot.rs` (log-foot genesis over a verifier container,
+  seeded from a VLAD message), `examples/unlock_run.rs` (an unlock
+  container preparing the run state before the verifier executes), and
+  `examples/update_flow.rs` (stage an entry, append it through the gate,
+  replay the log).
+- Entry version 2 carries the new container semantics unchanged: `Version::CURRENT` stays 2, and
+  the version gate keeps its rule — only the current version decodes.
 
 ### Changed
 
-- Relicensed the crate from `FSL-1.1-Apache-2.0` to `Apache-2.0`: the canonical Apache License 2.0 text replaces `LICENSE-FSL`, every remaining FSL source header now declares `Apache-2.0`, and the README names the new license. The change joins the 3.0.0 breaking release.
+- **Multihash links**: the prev, lipmaa, and genesis links and the
+  genesis first-entry reference are plain `Multihash` values of the
+  multi-hash crate; codec objects no longer ride the links. The entry's
+  self-address is the blake3-256 multihash over the entry's canonical
+  bytes (`canonical_address`), which replaces the Cidv1/DagCbor content
+  address of the earlier releases, and the null link is
+  `Multihash::default()`. The `Entries` store keys on the canonical link
+  bytes, and the foot and head become link-typed. The alleged-address
+  recompute, the prev-link check, the lipmaa check, the foot/head walk,
+  and the forking references keep their logic over the new link type.
+- **Multiformats-only serialization**: the `dag_cbor` feature, the
+  `multi-cbor` optional and dev dependencies, the `multi-cid`
+  dependency, the `serde` bridge module (`src/serde`), and the bridge's
+  CBOR round-trip tests left the crate. The default feature set is now
+  empty, and the wire form is the multiformats codec surface only: no
+  CBOR round-trip of entries or logs exists.
+- **Dependencies**: the crate now depends on the `multi-proof` statement
+  protocol (0.4.0, path dependency) and moves with it to the
+  next-generation sibling graph: `multi-codec` 1.6 → 2.0, `multi-hash`
+  2.0 → 4.0, `multi-key` 2.2 → 3.0, `multi-sig` 1.6 → 3.0, `multi-util`
+  1.2 → 2.0, `multi-vlad` 0.3 → 0.4, plus the new `multi-sponge` 0.3 and
+  `multi-transcript` 0.1 members of the `multi-proof` workspace.
+- **Relicensing**: the crate relicensed from `FSL-1.1-Apache-2.0` to
+  `Apache-2.0`: the canonical Apache License 2.0 text replaces
+  `LICENSE-FSL`, every remaining FSL source header now declares
+  `Apache-2.0`, and the README names the new license. The change joins
+  the 3.0.0 breaking release.
+
+### Removed
+
+- The WASM script runtime. `Script` and its `Bin`, `Code`, and `Cid`
+  payloads, the wacc VM execution over entries, the `wacc` and
+  `wasmtime` dependencies and their `[patch.crates-io]` entries, the
+  component guest-script example crates under
+  `examples/provenance-log/scripts`, and the legacy `.wast` fixtures
+  under `examples/provenance-log/wast` left the crate. The
+  `ScriptKindMismatch` gates of the 2.3.0 release went with them.
 
 ### CI
 
-- Added a macOS build job covering aarch64-apple-darwin and x86_64-apple-darwin on the self-hosted macOS runner pool, with the pkcs1 0.8.0-rc.4 pin applied.
+- Added a macOS build job covering aarch64-apple-darwin and x86_64-apple-darwin on the self-hosted macOS runner pool.
 
 ## [2.4.0] - 2026-10-08
 
