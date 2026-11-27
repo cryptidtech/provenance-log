@@ -1061,12 +1061,12 @@ mod tests {
             &Multihash::default(),
             &Multihash::default(),
         );
-        let script_data = b"not a container".to_vec();
+        let plain_blob = b"not a container".to_vec();
         let authorization = authorization_pop(&secret, &entry, &Multihash::default(), path);
         let publication = publication_pop(&secret, &entry, &Multihash::default(), path);
         let entry = with_proof(
             with_proof(
-                with_proof(entry, "free-form-data", script_data),
+                with_proof(entry, "free-form-data", plain_blob),
                 "authorization",
                 authorization,
             ),

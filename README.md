@@ -30,6 +30,29 @@ provenance-log = "2.0"
 
 MSRV: Rust 1.99.
 
+## Examples
+
+Each example is one example target of the crate, and each walk runs against the
+provenance-log crate by path:
+
+- `log_foot`: log-foot genesis over a verifier container. A VLAD whose message
+  carries the verifier container form serves as the log identity, the
+  identity's message seeds the genesis entry's first lock, and the seeded foot
+  verifies through the replay.
+- `unlock_run`: the pre-log pairing. The explicit prover container the author
+  seals prepares the run state under the pairing's namespace, and the lock
+  container's framed verifier program opens that state and executes over it.
+- `update_flow`: an update appended through the structural gate. The appended
+  entry carries the two-purpose evidence the affected path's duties demand, and
+  the engine's verify iterator replays the whole log and reads the rotated
+  authorization key back.
+
+```sh
+cargo run --example log_foot
+cargo run --example unlock_run
+cargo run --example update_flow
+```
+
 ## License
 
 Licensed under the Apache License, Version 2.0 (`Apache-2.0`). See [`LICENSE`](LICENSE) for the full text.

@@ -112,14 +112,18 @@ impl fmt::Debug for OpId {
 ///
 /// # Operation Types
 ///
-/// - **Noop**: No operation; used to trigger lock script evaluation without modifying state
+/// - **Noop**: No operation; an entry can carry one to run its container
+///   authorization without modifying state
 /// - **Delete**: Remove a key-value pair from the namespace
 /// - **Update**: Create or modify a key-value pair (idempotent)
 ///
 /// # Authorization
 ///
-/// Operations trigger lock script evaluation based on their key paths. A lock script at `/users/`
-/// will be evaluated for operations on `/users/alice`, `/users/bob/email`, etc.
+/// The entry's own containers authorize the entry: each entry's unlock container pairs
+/// with the governing lock containers through the two-stage executor, and the structural
+/// gate routes each affected path's evidence against the path's record. A lock container
+/// whose context names `/users/` is the path-scoped companion that governs the entries
+/// whose operations write on `/users/alice`, `/users/bob/email`, etc.
 ///
 /// # Examples
 ///

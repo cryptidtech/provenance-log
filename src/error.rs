@@ -2,7 +2,7 @@
 //! Error types for provenance log operations
 //!
 //! This module defines all error types that can occur during provenance log operations.
-//! Errors are organized by the component that generates them and include contextual
+//! Errors are organized by the module that generates them and include contextual
 //! information to aid in debugging and recovery.
 
 /// Top-level error type for all provenance log operations
