@@ -1,11 +1,9 @@
-// SPDX-License-Identifier: FSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 //! Error types for provenance log operations
 //!
 //! This module defines all error types that can occur during provenance log operations.
 //! Errors are organized by the component that generates them and include contextual
 //! information to aid in debugging and recovery.
-
-use wacc::ScriptKind;
 
 /// Top-level error type for all provenance log operations
 ///
@@ -18,7 +16,7 @@ use wacc::ScriptKind;
 /// Many errors indicate problems that can be fixed:
 ///
 /// - [`EntryError::MissingVlad`]: Ensure you call `with_vlad()` on the builder
-/// - [`LogError::VerifyFailed`]: Check that scripts and proofs are correct
+/// - [`LogError::ProgramRejected`]: Check that the entry's authorization containers satisfy their programs
 /// - [`KeyError::PathTooLong`]: Use shorter key paths or increase limits
 ///
 /// See individual error variant documentation for specific recovery suggestions.
@@ -43,16 +41,13 @@ pub enum Error {
     /// Proposal gate error
     #[error(transparent)]
     Proposal(#[from] ProposalError),
-    /// Script error
-    #[error(transparent)]
-    Script(#[from] ScriptError),
     /// Operation error
     #[error(transparent)]
     Value(#[from] ValueError),
 
-    /// Multi-cid error
+    /// Multi-proof statement error
     #[error(transparent)]
-    Multicid(#[from] multi_cid::Error),
+    Multiproof(#[from] multi_proof::Error),
     /// Multi-vlad error
     #[error(transparent)]
     Multivlad(#[from] multi_vlad::Error),
@@ -88,6 +83,11 @@ pub enum EntryError {
 
     /// Entry version is not supported
     ///
+    /// The entry decode rejects every legacy wire form through its own
+    /// version and parse rules: an entry whose version field carries an
+    /// earlier wire model, or whose link and container fields parse under
+    /// no current wire model, rejects closed.
+    ///
     /// **Recovery**: Check that the entry was created with a compatible version of this library.
     #[error("Invalid provenance entry version {0}")]
     InvalidVersion(usize),
@@ -97,15 +97,15 @@ pub enum EntryError {
     /// **Recovery**: Call `builder.with_vlad(&vlad)` before building.
     #[error("missing vlad")]
     MissingVlad,
-    /// Missing libpmaa
+    /// Missing lipmaa link
     #[error("missing lipmaa link")]
     MissingLipmaaLink,
-    /// Missing lock script
-    #[error("missing lock script")]
-    MissingLockScript,
-    /// Missing unlock script
-    #[error("missing unlock script")]
-    MissingUnlockScript,
+    /// Missing lock container
+    #[error("missing lock container")]
+    MissingLock,
+    /// Missing unlock container
+    #[error("missing unlock container")]
+    MissingUnlock,
     /// Proof generator error
     #[error("proof generation failed: {source}")]
     ProofGenerationFailed {
@@ -127,8 +127,8 @@ pub enum EntryError {
     /// Too many operations in entry
     #[error("entry has {0} operations, maximum allowed is {1}")]
     TooManyOps(usize, usize),
-    /// Too many lock scripts in entry
-    #[error("entry has {0} lock scripts, maximum allowed is {1}")]
+    /// Too many lock containers in entry
+    #[error("entry has {0} lock containers, maximum allowed is {1}")]
     TooManyLocks(usize, usize),
     /// Proof size exceeds limit
     #[error("proof size {0} bytes exceeds maximum {1} bytes")]
@@ -139,20 +139,6 @@ pub enum EntryError {
     /// Too many proofs in entry
     #[error("entry has {0} proofs, maximum allowed is {1}")]
     TooManyProofs(usize, usize),
-    /// An entry's carried script kind does not match the kind that its version
-    /// demands: version 1 demands core-module scripts and version 2 demands
-    /// WASM components.
-    ///
-    /// **Recovery**: pin the entry's version with
-    /// [`crate::entry::Builder::with_version`] so the carried scripts match
-    /// their demanded kind, or replace the scripts with the demanded kind.
-    #[error("entry script kind mismatch: expected {expected}, found {actual:?}")]
-    WrongScriptKind {
-        /// The script kind that the entry's version demands
-        expected: ScriptKind,
-        /// The detected kind of the mismatching carried script, when detectable
-        actual: Option<ScriptKind>,
-    },
 }
 
 impl From<std::fmt::Error> for EntryError {
@@ -207,9 +193,6 @@ pub enum KvpError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LogError {
-    /// Wacc Error
-    #[error(transparent)]
-    Wacc(#[from] wacc::Error),
     /// Missing sigil
     #[error("missing provenance log sigil")]
     MissingSigil,
@@ -231,18 +214,22 @@ pub enum LogError {
     /// Broken prev link
     #[error("broken prev link")]
     BrokenPrevLink,
-    /// Entry cid mismatch
-    #[error("entry cid mismatch")]
-    EntryCidMismatch,
+    /// Entry link mismatch
+    ///
+    /// The content address of an entry does not match the link its
+    /// predecessor names, which the log runtime recomputes from the
+    /// entry's canonical bytes at admission.
+    #[error("entry link mismatch")]
+    EntryLinkMismatch,
     /// Invalid seqno
     #[error("invalid seqno")]
     InvalidSeqno,
     /// Duplicate log entry
     #[error("duplicate log entry")]
-    DuplicateEntry(multi_cid::Cid),
-    /// Missing lock script for the first entry
-    #[error("Missing lock script for the first entry")]
-    MissingFirstEntryLockScript,
+    DuplicateEntry(crate::entry::Multihash),
+    /// Missing lock container for the first entry
+    #[error("missing lock container for the first entry")]
+    MissingFirstLock,
     /// Verify failed
     #[error("log verify failed: {msg}")]
     VerifyFailed {
@@ -250,8 +237,8 @@ pub enum LogError {
         msg: String,
         /// The sequence number of the entry that failed verification, if known
         seqno: Option<u64>,
-        /// The CID of the entry that failed verification, if known
-        entry_cid: Option<multi_cid::Cid>,
+        /// The content address of the entry that failed verification, if known
+        entry_link: Option<crate::entry::Multihash>,
     },
     /// Updating kvp failed
     #[error("updating kvp failed: {msg}")]
@@ -260,16 +247,16 @@ pub enum LogError {
         msg: String,
         /// The sequence number of the entry being processed when update failed, if known
         seqno: Option<u64>,
-        /// The CID of the entry being processed when update failed, if known
-        entry_cid: Option<multi_cid::Cid>,
+        /// The content address of the entry being processed when update failed, if known
+        entry_link: Option<crate::entry::Multihash>,
     },
     /// Kvp set entry failed
     #[error("kvp set entry failed: {msg}")]
     KvpSetEntryFailed {
         /// Error message describing the KVP set entry failure
         msg: String,
-        /// The CID of the entry that failed to be set in the KVP, if known
-        entry_cid: Option<multi_cid::Cid>,
+        /// The content address of the entry that failed to be set in the KVP, if known
+        entry_link: Option<crate::entry::Multihash>,
     },
     /// Too many entries in log
     #[error("log has {0} entries, maximum allowed is {1}")]
@@ -289,28 +276,16 @@ pub enum LogError {
     /// # Recovery
     ///
     /// Ensure entry Lipmaa links are calculated correctly using the Lipmaa algorithm.
-    #[error("invalid lipmaa link at seqno {seqno}: expected link to seqno {expected_target}, but found CID mismatch")]
+    #[error("invalid lipmaa link at seqno {seqno}: expected link to seqno {expected_target}, but found link mismatch")]
     InvalidLipmaaLink {
         /// The sequence number of the entry with invalid Lipmaa link
         seqno: u64,
         /// The expected Lipmaa target sequence number
         expected_target: u64,
-        /// The actual CID the entry's Lipmaa field points to
+        /// The underlying link error, if any
         #[source]
-        actual_cid: Option<Box<dyn std::error::Error + Send + Sync>>,
+        actual_link: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
-    /// A carried script's detected kind does not match the kind that the entry's
-    /// version demands (see [`EntryError::WrongScriptKind`]).
-    #[error("entry {seqno} script kind mismatch: expected {expected}, found {found:?}")]
-    ScriptKindMismatch {
-        /// The sequence number of the entry whose carried script mismatched
-        seqno: u64,
-        /// The script kind that the entry's version demands
-        expected: ScriptKind,
-        /// The detected kind of the mismatching carried script, when detectable
-        found: Option<ScriptKind>,
-    },
-
     /// Log version is not supported
     ///
     /// The log decode rejects a version outside the versions this library
@@ -321,6 +296,39 @@ pub enum LogError {
     /// version of this library.
     #[error("Invalid provenance log version {0}")]
     InvalidVersion(usize),
+    /// The lock container carries no verifier role
+    ///
+    /// A lock container is a verifier-role statement container: the
+    /// executor runs its framed program over the verifier surface, and a
+    /// container whose role names another side rejects closed.
+    #[error("the lock container carries no verifier role")]
+    NotVerifierContainer,
+    /// The unlock container carries no prover role
+    ///
+    /// An unlock container is an explicit prover-role statement container:
+    /// its family payload carries the proof material the family
+    /// verification consumes, and a container whose role names another
+    /// side rejects closed.
+    #[error("the unlock container carries no prover role")]
+    NotProverContainer,
+    /// The lock container's family payload frames no program
+    ///
+    /// The framed verifier program payload of a lock container carries one
+    /// varbytes field over the program's canonical wire bytes; a payload
+    /// that carries no varbytes field, a field whose bytes decode to no
+    /// program, or trailing payload bytes rejects closed.
+    #[error("the lock container's family payload frames no program")]
+    InvalidVerifierProgram,
+    /// The program run rejected
+    ///
+    /// The executor's reason rides the message: a run fails on an
+    /// unresolved data id, a host-bound rule, a checkpoint pairing
+    /// failure, or a failed check the program carries.
+    #[error("the program run rejected: {msg}")]
+    ProgramRejected {
+        /// The executor's failure reason
+        msg: String,
+    },
 }
 
 /// Errors created by this library
@@ -340,46 +348,16 @@ pub enum OpError {
 /// The gate of the provenance-log specification runs before a proposal
 /// enters a log: its evidence containers must verify, the containers must
 /// cover the paths the entry touches and the keys it publishes, and an
-/// entry that changes the log's root lock scripts must install them with
+/// entry that changes the log's root lock containers must install them with
 /// the root declaration pattern. Each variant names the duty the proposal
 /// failed.
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProposalError {
-    /// A legacy entry reached the gate
-    ///
-    /// Version-1 entries carry no structural proposal: the gate demands the
-    /// current entry version.
-    ///
-    /// **Recovery**: build the entry with the current entry version, or
-    /// append it to a log that accepts legacy entries without the gate.
-    #[error("legacy entries carry no structural proposal")]
-    LegacyEntry,
-
-    /// A proposal past the genesis entry reached a legacy log
-    ///
-    /// A log whose current lock scripts are legacy scripts accepts proposals
-    /// of two genesis classes only: the log-foot entry under the VLAD first
-    /// lock, and the fork-child genesis under the parent governing script at
-    /// the fork point. Both classes are sequence-number-zero entries in the
-    /// log model: each keeps the key-publication evidence duty, and each
-    /// installs the multiproof-era lock scripts with the root declaration
-    /// pattern. No in-place migration entry exists: a fork under a new VLAD
-    /// is the only escape from the legacy script set.
-    ///
-    /// **Recovery**: build the migration as a fork of the log under a new
-    /// VLAD whose genesis entry carries the current entry version and the
-    /// multiproof-era lock scripts, or append the proposal to a log whose
-    /// governing lock scripts already carry the multiproof era's kind.
-    #[error(
-        "the governing lock script set is legacy: only the two genesis classes may arrive next"
-    )]
-    LegacyScriptSet,
-
     /// The pending entry's position record does not compose
     ///
     /// **Recovery**: check that the entry's update ops carry one published
-    /// key material per path, and that the entry's CID fields decode
+    /// key material per path, and that the entry's link fields decode
     /// canonically.
     #[error("the proposed entry's position record does not compose: {msg}")]
     PositionCompose {
@@ -469,54 +447,16 @@ pub enum ProposalError {
         position: u64,
     },
 
-    /// The entry changes the log's root lock scripts without carrying the
+    /// The entry changes the log's root lock containers without carrying the
     /// root declaration pattern
     ///
-    /// **Recovery**: file the entry's root lock scripts' declarations in the
-    /// declaration book under the root pattern before the proposal runs.
-    #[error("the root lock scripts do not carry the root declaration pattern: {msg}")]
+    /// **Recovery**: file the entry's root lock containers' declarations in
+    /// the declaration book under the root pattern before the proposal runs.
+    #[error("the root lock containers do not carry the root declaration pattern: {msg}")]
     RootPattern {
         /// The rule failure
         msg: String,
     },
-}
-
-/// Errors created by this library
-#[derive(Clone, Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum ScriptError {
-    /// Missing sigil
-    #[error("missing provenance entry sigil")]
-    MissingSigil,
-    /// Invalid script type id
-    #[error("invalid script type id {0}")]
-    InvalidScriptId(u8),
-    /// Invalid script type name
-    #[error("invalid script type name {0}")]
-    InvalidScriptName(String),
-    /// Missing script code
-    #[error("missing script code")]
-    MissingCode,
-    /// Missing path
-    #[error("missing path")]
-    MissingPath,
-    /// Failed to load script
-    #[error("failed to load script: {msg}")]
-    LoadingFailed {
-        /// Error message describing the loading failure
-        msg: String,
-        /// The file path that failed to load, if known
-        path: Option<String>,
-    },
-    /// Build failed
-    #[error("building script failed")]
-    BuildFailed,
-    /// invalid wasm script magic value
-    #[error("invalid wasm script")]
-    InvalidScriptMagic,
-    /// Script file too large
-    #[error("script file size {0} bytes exceeds maximum {1} bytes")]
-    ScriptFileTooLarge(usize, usize),
 }
 
 /// Errors created by this library

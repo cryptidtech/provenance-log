@@ -10,17 +10,16 @@
 
 Programmable cryptographic provenance logs. A tamper-evident, cryptographically verifiable log system for tracking state changes over time.
 
-Each entry in the log represents a state transition that must be cryptographically authorized by the previous entry's lock scripts. Entries are linked via content-addressed hashes (CIDs). Lock and unlock scripts written in WebAssembly control state transitions. Lipmaa links provide O(log n) random access to historical entries.
+Each entry in the log represents a state transition whose authorization the log's containers prove: the entry carries verifier lock containers that frame the acceptance checks, a prover unlock container that carries the author's signature evidence, and links to its predecessor and its lipmaa ancestors as plain multihashes. Lipmaa links provide O(log n) random access to historical entries.
 
 ## Features
 
-- Cryptographic verification: each entry is linked via content-addressed CIDs.
-- Programmable authorization: lock and unlock scripts in WASM via the `wacc` VM.
+- Cryptographic verification: each entry is linked via a content-addressed plain multihash, and the replay checks every entry's unlock container against a governing lock container.
+- Programmable authorization: lock containers frame verifier programs through the multi-proof container model.
 - Efficient traversal: Lipmaa links provide O(log n) random access.
 - Virtual key-value store: entries contain operations that modify a virtual namespace.
 - Delegation support: fine-grained authority delegation via hierarchical key paths.
 - Forking support: multiple logs can share history via VLAD identifiers.
-- DAG-CBOR support: the `dag_cbor` feature enables CBOR serialization with tag 42 for CIDs and VLADs.
 
 ## Install
 

@@ -1,20 +1,16 @@
-// SPDX-License-Identifier: FSL-1.1
-use crate::{error::EntryError, Error, Key, Op, Script, SeqNo, Value, Version};
+// SPDX-License-Identifier: Apache-2.0
+use crate::{error::EntryError, Error, Key, Op, SeqNo, Value, Version};
 use core::fmt;
 use multi_base::Base;
-use multi_cid::{cid, Cid, EncodedCid};
 use multi_codec::Codec;
-use multi_hash::mh;
-use multi_trait::{EncodeInto, EncodeIntoBuffer, Null, TryDecodeFrom};
+use multi_hash::{mh, EncodedMultihash};
+use multi_proof::Multiproof;
+use multi_trait::{EncodeInto, EncodeIntoBuffer, Null as _, TryDecodeFrom};
 use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varbytes, Varuint};
 use multi_vlad::Vlad;
 use once_cell::sync::OnceCell;
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashSet},
-    convert::From,
-};
-use wacc::ScriptKind;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// the multicodec sigil for a provenance entry
 pub const SIGIL: Codec = Codec::ProvenanceLogEntry;
@@ -37,34 +33,6 @@ pub const ENTRY_FIELDS: &[&str] = &[
     "/entry/unlock",
 ];
 
-/// the script kind that an entry version demands for the scripts it carries:
-/// version 1 demands core-module scripts and version 2 demands WASM components
-pub(crate) const fn required_script_kind(version: Version) -> ScriptKind {
-    if version.as_u64() >= 2 {
-        ScriptKind::Component
-    } else {
-        ScriptKind::Module
-    }
-}
-
-/// Returns the `(expected, Some(actual))` kind pair for the first carried
-/// script whose detected kind contradicts the kind the entry's version demands.
-///
-/// An entry's unlock script and its own lock scripts must carry the script
-/// kind that its version demands. Undetectable payloads (empty payloads,
-/// `Script::Cid`) pass, keeping their compile-time failure behavior; the
-/// detected kind of a `Script::Cid` reference resolves at execution time.
-pub(crate) fn carried_script_violation(
-    version: Version,
-    script: &Script,
-) -> Option<(ScriptKind, Option<ScriptKind>)> {
-    let required = required_script_kind(version);
-    match ScriptKind::detect(script.as_ref()) {
-        Some(actual) if actual != required => Some((required, Some(actual))),
-        _ => None,
-    }
-}
-
 /// a base encoded provenance entry
 pub type EncodedEntry = BaseEncoded<Entry>;
 
@@ -72,23 +40,23 @@ pub type EncodedEntry = BaseEncoded<Entry>;
 ///
 /// Each entry contains:
 /// - **Operations** (`ops`): State mutations (create, update, delete) on the virtual key-value namespace
-/// - **Lock Scripts** (`locks`): WebAssembly scripts that authorize future entries
-/// - **Unlock Script** (`unlock`): A WebAssembly script that proves authorization from the previous entry
-/// - **Proof** (`proof`): Cryptographic proof data (signatures, ZK proofs, hash preimages) used by scripts
-/// - **Links**: Content-addressed references to previous entries and Lipmaa back-links
+/// - **Lock Containers** (`locks`): The verifier multiproof containers that authorize future entries
+/// - **Unlock Container** (`unlock`): A prover multiproof container that proves authorization from the previous entry
+/// - **Proof** (`proof`): Cryptographic proof data (signatures, ZK proofs, hash preimages) used by the containers
+/// - **Links**: The multihash references to previous entries and lipmaa back-links
 ///
 /// # Verification Process
 ///
 /// When an entry is verified:
-/// 1. The unlock script executes, setting up stack state and proving authorization
-/// 2. The previous entry's lock scripts execute, checking the unlock script's proof
+/// 1. The unlock container sets up the run state and carries the author's proof material
+/// 2. The lock containers run over the unlock container through the multi-proof executor's two-stage pairing
 /// 3. If verification succeeds, the entry's operations are applied to the key-value store
-/// 4. The entry's lock scripts become the authorization for the next entry
+/// 4. The entry's lock containers become the authorization for the next entry
 ///
 /// # Thread Safety
 ///
-/// `Entry` is `Send + Sync`. The internal `cached_cid` field uses `OnceCell` for thread-safe
-/// lazy initialization of the computed CID.
+/// `Entry` is `Send + Sync`. The internal `cached_address` field uses `OnceCell` for
+/// thread-safe lazy initialization of the computed address.
 ///
 /// # Builder Pattern
 ///
@@ -96,14 +64,16 @@ pub type EncodedEntry = BaseEncoded<Entry>;
 /// fields are present and handles proof generation:
 ///
 /// ```rust,no_run
-/// use provenance_log::{Entry, entry, SeqNo, Script, Op, Key, Value};
+/// use multi_proof::Multiproof;
+/// use multi_trait::Null as _;
 /// use multi_vlad::Vlad;
+/// use provenance_log::{Entry, entry, Op, SeqNo, Key, Value};
 ///
 /// let vlad = Vlad::default();
 /// let entry = entry::Builder::default()
 ///     .with_vlad(&vlad)
 ///     .with_seqno(SeqNo::FIRST)
-///     .with_unlock(&Script::default())
+///     .with_unlock(&Multiproof::null())
 ///     .add_op(&Op::Update(
 ///         Key::try_from("/data").unwrap(),
 ///         Value::Str("value".into())
@@ -125,8 +95,8 @@ pub type EncodedEntry = BaseEncoded<Entry>;
 /// // Get the sequence number
 /// let seqno: SeqNo = entry.seqno();
 ///
-/// // Get the CID of this entry
-/// let cid = entry.cid();
+/// // Get the content address of this entry
+/// let link = entry.address();
 ///
 /// // Iterate over operations
 /// for op in entry.ops() {
@@ -142,28 +112,36 @@ pub struct Entry {
     pub(crate) version: Version,
     /// long lived address for this provenance log
     pub(crate) vlad: Vlad,
-    /// link to the previous entry
-    pub(crate) prev: Cid,
+    /// the multihash link of the previous entry
+    pub(crate) prev: Multihash,
     /// lipmaa link provides O(log n) traversal between entries
-    pub(crate) lipmaa: Cid,
+    pub(crate) lipmaa: Multihash,
     /// sequence numbering of entries
     pub(crate) seqno: SeqNo,
     /// operations on the namespace in this entry
     pub(crate) ops: Vec<Op>,
-    /// the lock scripts associated with keys
-    pub(crate) locks: Vec<Script>,
-    /// the script that unlocks this entry, must include all fields except itself
-    pub(crate) unlock: Script,
+    /// the verifier multiproof containers associated with keys
+    pub(crate) locks: Vec<Multiproof>,
+    /// the prover multiproof container that unlocks this entry, must include
+    /// all fields except itself
+    pub(crate) unlock: Multiproof,
     /// named proofs that this entry is valid. each proof is a named cryptographic
-    /// proof (digital signature, zkp, hash preimage, etc.) referenced by the
-    /// unlock script and required by the lock script in the previous Entry.
+    /// proof (digital signature, zkp, hash preimage, etc.) referenced by the lock
+    /// containers of the previous Entry.
     /// this data is generated using the Entry Builder by passing a closure to
     /// the `try_build` function that gets called with the complete serialized
     /// Entry to generate this data.
     pub(crate) proofs: BTreeMap<String, Vec<u8>>,
-    /// Cached CID to avoid recomputation (not serialized)
-    pub(crate) cached_cid: OnceCell<Cid>,
+    /// Cached content address to avoid recomputation (not serialized)
+    pub(crate) cached_address: OnceCell<Multihash>,
 }
+
+/// the canonical multihash link type of the entries
+///
+/// Every entry link is a plain multihash over the target entry's canonical
+/// bytes: the null link is [`Multihash::default()`], and the null encoding
+/// is the two-octet identity form.
+pub use multi_hash::Multihash;
 
 impl Ord for Entry {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -199,33 +177,6 @@ impl EncodingInfo for Entry {
     }
 }
 
-impl wacc::Pairs for Entry {
-    fn get(&self, key: &str) -> Option<wacc::Value> {
-        let key = match Key::try_from(key) {
-            Ok(key) => key,
-            Err(_) => return None,
-        };
-        match self.get_value(&key) {
-            Some(value) => match value {
-                Value::Data(data) => Some(wacc::Value::Bin {
-                    hint: key.to_string(),
-                    data: data.into(),
-                }),
-                Value::Str(s) => Some(wacc::Value::Str {
-                    hint: key.to_string(),
-                    data: s.into(),
-                }),
-                Value::Nil => None,
-            },
-            None => None,
-        }
-    }
-
-    fn put(&mut self, _key: &str, _value: &wacc::Value) -> Option<wacc::Value> {
-        None
-    }
-}
-
 impl From<Entry> for Vec<u8> {
     fn from(val: Entry) -> Self {
         let mut v = Vec::default();
@@ -242,24 +193,24 @@ impl EncodeIntoBuffer for Entry {
         Varuint(self.version.as_u64()).encode_into_buffer(v);
         // add in the vlad
         self.vlad.encode_into_buffer(v);
-        // add in the prev link
-        self.prev.encode_into_buffer(v);
-        // add in the lipmaa link
-        self.lipmaa.encode_into_buffer(v);
+        // add in the prev link, the canonical multihash encoding
+        v.extend_from_slice(&Vec::from(&self.prev));
+        // add in the lipmaa link, the canonical multihash encoding
+        v.extend_from_slice(&Vec::from(&self.lipmaa));
         // add in the seqno
         Varuint(self.seqno.as_u64()).encode_into_buffer(v);
         // add in the number of ops
         Varuint(self.ops.len()).encode_into_buffer(v);
         // add in the ops
         self.ops.iter().for_each(|op| op.encode_into_buffer(v));
-        // first add the number of keys
+        // first add the number of locks
         Varuint(self.locks.len()).encode_into_buffer(v);
-        // add in the locks
+        // add in the lock containers, each one a canonical multiproof
         self.locks
             .iter()
-            .for_each(|script| script.encode_into_buffer(v));
-        // add in the unlock script
-        self.unlock.encode_into_buffer(v);
+            .for_each(|lock| v.extend_from_slice(&Vec::from(lock.clone())));
+        // add in the unlock container
+        v.extend_from_slice(&Vec::from(self.unlock.clone()));
         // add in the proofs map
         Varuint(self.proofs.len()).encode_into_buffer(v);
         for (name, sig_bytes) in &self.proofs {
@@ -301,14 +252,14 @@ impl<'a> TryDecodeFrom<'a> for Entry {
         let (version, ptr) = Varuint::<u64>::try_decode_from(ptr)?;
         let version = Version::new(version.to_inner());
         if !version.is_supported() {
-            return Err(EntryError::InvalidVersion(1).into());
+            return Err(EntryError::InvalidVersion(version.as_u64() as usize).into());
         }
         // decode the vlad
         let (vlad, ptr) = Vlad::try_decode_from(ptr)?;
-        // decode the prev cid
-        let (prev, ptr) = Cid::try_decode_from(ptr)?;
-        // decode the lipmaa cid
-        let (lipmaa, ptr) = Cid::try_decode_from(ptr)?;
+        // decode the prev link
+        let (prev, ptr) = Multihash::try_decode_from(ptr)?;
+        // decode the lipmaa link
+        let (lipmaa, ptr) = Multihash::try_decode_from(ptr)?;
         // decode the seqno
         let (seqno, ptr) = Varuint::<u64>::try_decode_from(ptr)?;
         let seqno = SeqNo::new(seqno.to_inner());
@@ -330,28 +281,28 @@ impl<'a> TryDecodeFrom<'a> for Entry {
             }
             (ops, p)
         };
-        // decode the number of lock scripts
+        // decode the number of lock containers
         let (num_locks, ptr) = Varuint::<usize>::try_decode_from(ptr)?;
         if *num_locks > crate::limits::MAX_LOCKS_PER_ENTRY {
             return Err(
                 EntryError::TooManyLocks(*num_locks, crate::limits::MAX_LOCKS_PER_ENTRY).into(),
             );
         }
-        // decode the ops
+        // decode the lock containers
         let (locks, ptr) = if *num_locks == 0 {
             (Vec::default(), ptr)
         } else {
             let mut locks = Vec::with_capacity(*num_locks);
             let mut p = ptr;
             for _ in 0..*num_locks {
-                let (lock, ptr) = Script::try_decode_from(p)?;
+                let (lock, ptr) = Multiproof::try_decode_from(p)?;
                 locks.push(lock);
                 p = ptr;
             }
             (locks, p)
         };
-        // decode the unlock script
-        let (unlock, ptr) = Script::try_decode_from(ptr)?;
+        // decode the unlock container
+        let (unlock, ptr) = Multiproof::try_decode_from(ptr)?;
         // decode the proofs map
         let (num_proofs, ptr) = Varuint::<usize>::try_decode_from(ptr)?;
         if *num_proofs > crate::limits::MAX_PROOFS_PER_ENTRY {
@@ -396,7 +347,7 @@ impl<'a> TryDecodeFrom<'a> for Entry {
                 locks,
                 unlock,
                 proofs,
-                cached_cid: OnceCell::new(),
+                cached_address: OnceCell::new(),
             },
             ptr,
         ))
@@ -410,8 +361,8 @@ impl fmt::Debug for Entry {
             "{:?} - #{}\n\t{}\n\t{}",
             SIGIL,
             self.seqno,
-            EncodedCid::new(Base::Base32Lower, self.cid()),
-            EncodedCid::new(Base::Base32Lower, self.prev())
+            EncodedMultihash::new(Base::Base32Lower, self.address()),
+            EncodedMultihash::new(Base::Base32Lower, self.prev())
         )
     }
 }
@@ -421,41 +372,20 @@ impl Default for Entry {
         Builder::default()
             .with_vlad(&Vlad::default())
             .with_seqno(SeqNo::FIRST)
-            .with_unlock(&Script::default())
+            .with_unlock(&Multiproof::null())
             .try_build(|_| Ok(BTreeMap::new()))
             .expect("hardcoded default entry components are valid")
-    }
-}
-
-struct Iter<'a> {
-    iter: std::slice::Iter<'static, &'static str>,
-    entry: &'a Entry,
-}
-
-impl Iterator for Iter<'_> {
-    type Item = (Key, Value);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self.iter.next() {
-            Some(k) => {
-                let key = match Key::try_from(*k) {
-                    Ok(key) => key,
-                    Err(_) => return None,
-                };
-                self.entry.get_value(&key).map(|value| (key, value))
-            }
-            None => None,
-        }
     }
 }
 
 impl Entry {
     /// get an iterator over the keys and values
     pub fn iter(&self) -> impl Iterator<Item = (Key, Value)> + '_ {
-        Iter {
-            iter: ENTRY_FIELDS.iter(),
-            entry: self,
-        }
+        ENTRY_FIELDS.iter().filter_map(|k| {
+            let key = Key::try_from(*k).ok()?;
+            let value = self.get_value(&key)?;
+            Some((key, value))
+        })
     }
 
     /// get the Entry's values by Key
@@ -468,8 +398,8 @@ impl Entry {
             }
             "/entry/version" => Some(Value::Data(Varuint(self.version.as_u64()).into())),
             "/entry/vlad" => Some(Value::Data(self.vlad.clone().into())),
-            "/entry/prev" => Some(Value::Data(self.prev.clone().into())),
-            "/entry/lipmaa" => Some(Value::Data(self.lipmaa.clone().into())),
+            "/entry/prev" => Some(Value::Data(Vec::from(&self.prev))),
+            "/entry/lipmaa" => Some(Value::Data(Vec::from(&self.lipmaa))),
             "/entry/seqno" => Some(Value::Data(Varuint(self.seqno.as_u64()).into())),
             "/entry/ops" => {
                 let mut v = Vec::new();
@@ -481,7 +411,7 @@ impl Entry {
             }
             // Deferred: make this accessible via an iterator
             //"/entry/locks" => Some(Value::Data(self.locks.clone().into())),
-            "/entry/unlock" => Some(Value::Data(self.unlock.clone().into())),
+            "/entry/unlock" => Some(Value::Data(Vec::from(self.unlock.clone()))),
             key if key.starts_with("/proofs/") => {
                 let name = &key["/proofs/".len()..];
                 self.proofs.get(name).map(|v| Value::Data(v.clone()))
@@ -490,9 +420,14 @@ impl Entry {
         }
     }
 
-    /// Get the cid of the previous entry if there is one
-    pub fn prev(&self) -> Cid {
+    /// Get the multihash link of the previous entry
+    pub fn prev(&self) -> Multihash {
         self.prev.clone()
+    }
+
+    /// Get the multihash lipmaa link of the entry
+    pub fn lipmaa(&self) -> Multihash {
+        self.lipmaa.clone()
     }
 
     /// Get the version of the entry
@@ -515,39 +450,27 @@ impl Entry {
         self.ops.iter()
     }
 
-    /// get an iterator over the lock scripts
-    pub fn locks(&self) -> impl Iterator<Item = &Script> {
+    /// get an iterator over the lock containers
+    pub fn locks(&self) -> impl Iterator<Item = &Multiproof> {
         self.locks.iter()
     }
 
-    /// get the unlock script that proves who authored this entry
-    pub fn unlock(&self) -> &Script {
+    /// get the unlock container that proves who authored this entry
+    pub fn unlock(&self) -> &Multiproof {
         &self.unlock
     }
 
-    /// get the cid of this entry
-    pub fn cid(&self) -> Cid {
-        self.cached_cid
+    /// get the content address of this entry
+    ///
+    /// The address is the blake3-256 multihash over the entry's canonical
+    /// bytes. The computation runs once per entry and caches through the
+    /// thread-safe cell.
+    pub fn address(&self) -> Multihash {
+        self.cached_address
             .get_or_init(|| {
-                let mut v = Vec::new();
-                self.encode_into_buffer(&mut v);
-                let mut hash_builder = mh::Builder::new(Codec::Blake3)
-                    .expect("Blake3 is a hashing codec, a builder for it should always be created");
-                hash_builder.update(v.as_slice());
-                // Blake3 is an extendable-output codec in multi-hash 2.0 and requires an
-                // explicit digest length. Every stored entry hashed Blake3 to 32 bytes
-                // under multi-hash 1.1, so pinning 32 keeps the Cid bytes of stored
-                // entries byte-for-byte stable across the builder shape change.
-                hash_builder.output_len(32);
-                cid::Builder::new(Codec::Cidv1)
-                    .with_target_codec(Codec::DagCbor)
-                    .with_hash(
-                        &hash_builder
-                            .try_build()
-                            .expect("a Blake3 multihash with a 32 byte digest should always build"),
-                    )
-                    .try_build()
-                    .expect("CID building should never fail with valid hash and codec")
+                let mut entry_bytes = Vec::new();
+                self.encode_into_buffer(&mut entry_bytes);
+                canonical_address(&entry_bytes)
             })
             .clone()
     }
@@ -579,9 +502,10 @@ impl Entry {
     ///
     /// Every op contributes its path: [`Op::Update`] creates or overwrites the
     /// value stored at the path, [`Op::Delete`] removes it, and [`Op::Noop`]
-    /// touches the path so the lock script machinery evaluates the policy that
-    /// governs it. The acceptance gate of the provenance-log specification
-    /// requires one authorization evidence for each affected key path.
+    /// touches the path so the authorization containers evaluate the policy
+    /// that governs it. The acceptance gate of the provenance-log
+    /// specification requires one authorization evidence for each affected
+    /// key path.
     pub fn affected_paths(&self) -> BTreeSet<Key> {
         self.ops.iter().map(Op::path).collect()
     }
@@ -603,42 +527,36 @@ impl Entry {
             })
             .collect()
     }
+}
 
-    /// go through the lock script from the previous entry and sort them in order of execution for
-    /// validating this Entry. This goes through the mutation operations in this Event, looking at
-    /// at the path for each op and building the valid set of lock scripts that govern all of teh
-    /// branches and leaves that are modified in the set of mutation operations.
-    pub fn sort_locks(&self, locks: &[Script]) -> Result<Vec<Script>, Error> {
-        let locks_in = locks.to_owned();
-        let mut locks_set: HashSet<Script> = HashSet::new();
-
-        let mut ops = match self.ops.len() {
-            0 => vec![Op::Noop(Key::try_from("/")?)],
-            _ => self.ops.clone(),
-        };
-
-        if locks_in != self.locks {
-            ops.push(Op::Noop(Key::try_from("/")?));
-        }
-
-        // Build set of applicable locks (O(ops × locks) instead of O(ops × locks × tmp))
-        for op in &ops {
-            for lock in &locks_in {
-                if lock.path().parent_of(&op.path()) {
-                    locks_set.insert(lock.clone());
-                }
-            }
-        }
-
-        // Preserve original order while filtering
-        let mut locks_out: Vec<Script> = locks_in
-            .into_iter()
-            .filter(|lock| locks_set.contains(lock))
-            .collect();
-
-        locks_out.sort();
-        Ok(locks_out)
-    }
+/// the canonical content address of canonical entry bytes
+///
+/// The blake3-256 multihash over the bytes the caller supplies. The entry
+/// addresses compute over their canonical encoding the same way, so the
+/// alleged-address recompute of the log runtime and this helper share one
+/// rule.
+///
+/// # Examples
+///
+/// ```
+/// use multi_hash::Multihash;
+/// use provenance_log::entry::canonical_address;
+///
+/// let address = canonical_address(b"entry bytes");
+/// assert_ne!(address, Multihash::default());
+/// ```
+#[must_use]
+pub fn canonical_address(bytes: &[u8]) -> Multihash {
+    let mut hash_builder = mh::Builder::new(Codec::Blake3)
+        .expect("Blake3 is a hashing codec, a builder for it should always be created");
+    hash_builder.update(bytes);
+    // Blake3 is an extendable-output codec in the multihash table and the
+    // address policy pins a 32-byte digest, so the output length is set
+    // explicitly.
+    hash_builder.output_len(32);
+    hash_builder
+        .try_build()
+        .expect("a Blake3 multihash with a 32 byte digest should always build")
 }
 
 /// Builder for Entry objects
@@ -650,17 +568,18 @@ impl Entry {
 /// # Required Fields
 ///
 /// - **vlad**: The log's VLAD identifier (set via `with_vlad`)
-/// - **unlock**: The unlock script (set via `with_unlock`)
+/// - **unlock**: The unlock container (set via `with_unlock`)
 /// - **seqno**: Sequence number (optional, defaults to 0)
 ///
 /// # Proof Generation
 ///
 /// The `try_build` method takes a closure that receives a mutable reference to the entry
-/// (with all fields except `proof` populated) and must return a `Vec<u8>` containing the
-/// proof data:
+/// (with all fields except `proof` populated) and must return the entry's named proofs:
 ///
 /// ```rust,no_run
-/// # use provenance_log::{entry, SeqNo, Script};
+/// # use provenance_log::{entry, SeqNo};
+/// # use multi_proof::Multiproof;
+/// # use multi_trait::Null as _;
 /// # use multi_vlad::Vlad;
 /// # use multi_key::Multikey;
 /// let vlad = Vlad::default();
@@ -669,7 +588,7 @@ impl Entry {
 /// let entry = entry::Builder::default()
 ///     .with_vlad(&vlad)
 ///     .with_seqno(SeqNo::FIRST)
-///     .with_unlock(&Script::default())
+///     .with_unlock(&Multiproof::null())
 ///     .try_build(|entry| {
 ///         // Serialize the entry
 ///         let entry_bytes: Vec<u8> = entry.clone().into();
@@ -686,10 +605,12 @@ impl Entry {
 /// To build a subsequent entry, use `Builder::from(&previous_entry)`:
 ///
 /// ```rust,no_run
-/// # use provenance_log::{Entry, entry, Script};
+/// # use provenance_log::{Entry, entry};
+/// # use multi_proof::Multiproof;
+/// # use multi_trait::Null as _;
 /// # let previous_entry = Entry::default();
 /// let next_entry = entry::Builder::from(&previous_entry)
-///     .with_unlock(&Script::default())
+///     .with_unlock(&Multiproof::null())
 ///     .try_build(|_| Ok(std::collections::BTreeMap::new()))
 ///     .unwrap();
 /// ```
@@ -697,12 +618,12 @@ impl Entry {
 pub struct Builder {
     version: Version,
     vlad: Option<Vlad>,
-    prev: Option<Cid>,
-    lipmaa: Option<Cid>,
+    prev: Option<Multihash>,
+    lipmaa: Option<Multihash>,
     seqno: Option<SeqNo>,
     ops: Vec<Op>,
-    locks: Vec<Script>,
-    unlock: Option<Script>,
+    locks: Vec<Multiproof>,
+    unlock: Option<Multiproof>,
 }
 
 impl Default for Builder {
@@ -726,7 +647,7 @@ impl From<&Entry> for Builder {
         Self {
             version: Version::CURRENT,
             vlad: Some(entry.vlad()),
-            prev: Some(entry.cid()),
+            prev: Some(entry.address()),
             lipmaa: None,
             seqno: Some(entry.seqno().next()),
             ops: Vec::default(),
@@ -739,10 +660,8 @@ impl From<&Entry> for Builder {
 impl Builder {
     /// Set the version
     ///
-    /// The version demands the script kind the entry carries: version 2
-    /// (`Version::CURRENT`) demands WASM components and version 1
-    /// (`Version::LEGACY`) demands core modules. [`Self::try_build`] rejects
-    /// unsupported versions and detectable script-kind mismatches.
+    /// [`Self::try_build`] rejects unsupported versions; the current version
+    /// is the only supported one.
     pub fn with_version(mut self, version: Version) -> Self {
         self.version = version;
         self
@@ -754,9 +673,9 @@ impl Builder {
         self
     }
 
-    /// Set the prev Cid
-    pub fn with_prev(mut self, cid: &Cid) -> Self {
-        self.prev = Some(cid.clone());
+    /// Set the previous entry's link
+    pub fn with_prev(mut self, prev: &Multihash) -> Self {
+        self.prev = Some(prev.clone());
         self
     }
 
@@ -766,8 +685,8 @@ impl Builder {
         self
     }
 
-    /// Set the lipmaa Cid
-    pub fn with_lipmaa(mut self, lipmaa: &Cid) -> Self {
+    /// Set the lipmaa link
+    pub fn with_lipmaa(mut self, lipmaa: &Multihash) -> Self {
         self.lipmaa = Some(lipmaa.clone());
         self
     }
@@ -784,20 +703,20 @@ impl Builder {
         self
     }
 
-    /// Set the lock scripts
-    pub fn with_locks(mut self, locks: &[Script]) -> Self {
+    /// Set the lock containers
+    pub fn with_locks(mut self, locks: &[Multiproof]) -> Self {
         locks.clone_into(&mut self.locks);
         self
     }
 
-    /// Set the lock script
-    pub fn add_lock(mut self, script: &Script) -> Self {
-        self.locks.push(script.clone());
+    /// Add a lock container
+    pub fn add_lock(mut self, lock: &Multiproof) -> Self {
+        self.locks.push(lock.clone());
         self
     }
 
-    /// Set the unlock script
-    pub fn with_unlock(mut self, unlock: &Script) -> Self {
+    /// Set the unlock container
+    pub fn with_unlock(mut self, unlock: &Multiproof) -> Self {
         self.unlock = Some(unlock.clone());
         self
     }
@@ -813,14 +732,16 @@ impl Builder {
             return Err(EntryError::InvalidVersion(version.as_u64() as usize).into());
         }
         let vlad = self.vlad.clone().ok_or(EntryError::MissingVlad)?;
-        let prev = self.prev.clone().unwrap_or_else(Cid::null);
+        // the null link of a genesis position is the multihash default
+        // encoding, the two-octet identity form
+        let prev = self.prev.clone().unwrap_or_default();
         let seqno = self.seqno.unwrap_or(SeqNo::FIRST);
         let lipmaa = if seqno.is_lipmaa() {
             self.lipmaa.clone().ok_or(EntryError::MissingLipmaaLink)?
         } else {
-            Cid::null()
+            Multihash::default()
         };
-        let unlock = self.unlock.clone().ok_or(EntryError::MissingUnlockScript)?;
+        let unlock = self.unlock.clone().ok_or(EntryError::MissingUnlock)?;
 
         // first construct an entry with every field except the proofs
         let mut entry = Entry {
@@ -833,18 +754,8 @@ impl Builder {
             locks: self.locks.clone(),
             unlock,
             proofs: BTreeMap::new(),
-            cached_cid: OnceCell::new(),
+            cached_address: OnceCell::new(),
         };
-
-        // an entry carries the script kind its version demands: reject the
-        // unlock script and every lock script whose detected kind mismatches;
-        // undetectable payloads pass and fail later, exactly as today
-        let mut scripts = std::iter::once(&entry.unlock).chain(entry.locks.iter());
-        if let Some((expected, actual)) =
-            scripts.find_map(|script| carried_script_violation(version, script))
-        {
-            return Err(EntryError::WrongScriptKind { expected, actual }.into());
-        }
 
         // call the gen_proofs closure to create and store the proof data
         entry.proofs = gen_proofs(&mut entry)?;
@@ -856,18 +767,15 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{script, Value};
-    use multi_key::EncodedMultikey;
-    use multi_vlad::vlad;
+    use crate::container::test_container;
 
     #[test]
     fn test_builder() {
         let vlad = Vlad::default();
-        let script = Script::default();
         let op = Op::default();
         let entry = Builder::default()
             .with_vlad(&vlad)
-            .with_unlock(&script)
+            .with_unlock(&Multiproof::null())
             .add_op(&op)
             .add_op(&op)
             .add_op(&op)
@@ -875,6 +783,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(entry.seqno(), SeqNo::FIRST);
+        assert!(entry.prev().is_null());
+        assert!(entry.lipmaa().is_null());
         for op in entry.ops() {
             assert_eq!(Op::default(), op.clone());
         }
@@ -884,11 +794,10 @@ mod tests {
     #[test]
     fn test_builder_next() {
         let vlad = Vlad::default();
-        let script = Script::default();
         let op = Op::default();
         let entry = Builder::default()
             .with_vlad(&vlad)
-            .with_unlock(&script)
+            .with_unlock(&Multiproof::null())
             .add_op(&op)
             .add_op(&op)
             .add_op(&op)
@@ -902,27 +811,27 @@ mod tests {
         assert_eq!(format!("{}", entry.context()), "/".to_string());
 
         let entry2 = Builder::from(&entry)
-            .with_unlock(&script)
+            .with_unlock(&Multiproof::null())
             .add_op(&op)
             .add_op(&op)
             .add_op(&op)
             .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
         assert_eq!(entry2.seqno(), SeqNo::new(1));
+        assert_eq!(entry2.prev(), entry.address());
+        assert!(entry2.lipmaa().is_null());
         for op in entry2.ops() {
             assert_eq!(Op::default(), op.clone());
         }
-        assert_eq!(format!("{}", entry2.context()), "/".to_string());
     }
 
     #[test]
     fn test_entry_iter() {
         let vlad = Vlad::default();
-        let script = Script::default();
         let op = Op::default();
         let entry = Builder::default()
             .with_vlad(&vlad)
-            .with_unlock(&script)
+            .with_unlock(&Multiproof::null())
             .add_op(&op)
             .add_op(&op)
             .add_op(&op)
@@ -930,301 +839,60 @@ mod tests {
             .unwrap();
 
         assert_eq!(entry.seqno(), SeqNo::FIRST);
-        for op in entry.ops() {
-            assert_eq!(Op::default(), op.clone());
-        }
-        assert_eq!(format!("{}", entry.context()), "/".to_string());
-
         for (key, _value) in entry.iter() {
             assert!(ENTRY_FIELDS.contains(&key.as_str()));
         }
     }
 
     #[test]
-    fn test_sort_locks_change_lock_order() {
+    fn test_round_trip() {
         let vlad = Vlad::default();
-        let script = Script::default();
-        let mut hash_builder = mh::Builder::new(Codec::Sha2256)
-            .expect("SHA2-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"for great justice");
-        let cid1 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let mut hash_builder = mh::Builder::new(Codec::Sha3256)
-            .expect("SHA3-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"move every zig");
-        let cid2 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let locks_in1: Vec<Script> = vec![
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid2)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/foo").unwrap())
-                .try_build()
-                .unwrap(),
-        ];
-
-        // these are the same as above just in a different order which is significant
-        let locks_in2: Vec<Script> = vec![
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid2)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/foo").unwrap())
-                .try_build()
-                .unwrap(),
-        ];
-
-        let ops: Vec<Op> = vec![
-            Op::Noop(Key::try_from("/foo").unwrap()),
-            Op::Update(Key::try_from("/bar/baz").unwrap(), Value::default()),
-            Op::Delete(Key::try_from("/bob/babe/boo").unwrap()),
-        ];
-
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&script)
-            .with_locks(&locks_in2) // same locks, different order
-            .with_ops(&ops)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        // sorting/filtering the locks from the previous event. in this case they are the same
-        // locks but in a different order.
-        let locks_out = entry.sort_locks(&locks_in1).unwrap();
-        assert_eq!(
-            locks_out[0],
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn test_sort_locks_no_ops() {
-        let vlad = Vlad::default();
-        let script = Script::default();
-        let mut hash_builder = mh::Builder::new(Codec::Sha2256)
-            .expect("SHA2-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"for great justice");
-        let cid1 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let mut hash_builder = mh::Builder::new(Codec::Sha3256)
-            .expect("SHA3-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"move every zig");
-        let cid2 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let locks_in: Vec<Script> = vec![
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid2)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/foo").unwrap())
-                .try_build()
-                .unwrap(),
-        ];
-
-        let ops: Vec<Op> = vec![];
-
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&script)
-            .with_ops(&ops)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        let locks_out = entry.sort_locks(&locks_in).unwrap();
-        assert_eq!(
-            locks_out,
-            vec![script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),]
-        );
-    }
-
-    #[test]
-    fn test_sort_locks() {
-        let vlad = Vlad::default();
-        let script = Script::default();
-        let mut hash_builder = mh::Builder::new(Codec::Sha2256)
-            .expect("SHA2-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"for great justice");
-        let cid1 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let mut hash_builder = mh::Builder::new(Codec::Sha3256)
-            .expect("SHA3-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"move every zig");
-        let cid2 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let locks_in: Vec<Script> = vec![
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid2)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/foo").unwrap())
-                .try_build()
-                .unwrap(),
-        ];
-
-        let ops: Vec<Op> = vec![
-            Op::Noop(Key::try_from("/foo").unwrap()),
-            Op::Update(Key::try_from("/bar/baz").unwrap(), Value::default()),
-            Op::Delete(Key::try_from("/bob/babe/boo").unwrap()),
-        ];
-
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&script)
-            .with_ops(&ops)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        let locks_out = entry.sort_locks(&locks_in).unwrap();
-        assert_eq!(
-            locks_out[0],
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),
-        );
-        assert_eq!(
-            locks_out[1],
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap()
-        );
-        assert_eq!(
-            locks_out[2],
-            script::Builder::from_code_cid(&cid2)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-        );
-
-        assert_eq!(
-            locks_out[3],
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/foo").unwrap())
-                .try_build()
-                .unwrap(),
-        );
-    }
-    #[test]
-    fn test_preimage() {
-        // Create a signing key for the VLAD
-        let signing_key = EncodedMultikey::try_from(
-            "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-        ).unwrap().to_inner();
-        let wasm_bytes: Vec<u8> = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-
-        let vlad = vlad::Builder::default()
-            .with_signing_key(&signing_key)
-            .with_message(&wasm_bytes)
-            .try_build()
-            .unwrap();
-
-        // build a cid for Script::Cid
-        let mut hash_builder = mh::Builder::new(Codec::Sha3512)
-            .expect("SHA3-512 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"for great justice, move every zig!");
-        let cid = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-
-        let script = Script::Cid(Key::default(), cid);
+        let lock = test_container("lock one");
         let op = Op::Update("/move".try_into().unwrap(), Value::Str("zig!".into()));
         let entry = Builder::default()
             .with_vlad(&vlad)
-            .add_lock(&script)
-            .with_unlock(&script)
+            .add_lock(&lock)
+            .with_unlock(&Multiproof::null())
             .add_op(&op)
-            .try_build(|e| {
-                let vlad_bytes: Vec<u8> = e.vlad.clone().into();
-                let mut proofs = BTreeMap::new();
-                proofs.insert("primary".to_string(), vlad_bytes);
-                Ok(proofs)
-            })
+            .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
 
-        assert_eq!(entry.seqno(), SeqNo::FIRST);
-        for op in entry.ops() {
-            assert_eq!(
-                Op::Update("/move".try_into().unwrap(), Value::Str("zig!".into())),
-                op.clone()
-            );
-        }
-        // The proof is the VLAD bytes (used as preimage for Script::Cid verification)
-        let vlad_bytes: Vec<u8> = vlad.clone().into();
-        assert_eq!(entry.proofs.get("primary").unwrap(), &vlad_bytes);
-        assert_eq!(format!("{}", entry.context()), "/".to_string());
+        let bytes: Vec<u8> = entry.clone().into();
+        let decoded = Entry::try_from(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, entry);
+        assert_eq!(decoded.address(), entry.address());
+    }
+
+    #[test]
+    fn test_address_matches_recompute() {
+        let vlad = Vlad::default();
+        let entry = Builder::default()
+            .with_vlad(&vlad)
+            .with_unlock(&Multiproof::null())
+            .try_build(|_| Ok(BTreeMap::new()))
+            .unwrap();
+
+        let bytes: Vec<u8> = entry.clone().into();
+        assert_eq!(entry.address(), canonical_address(&bytes));
+        // the same content carries one address
+        assert_eq!(entry.address(), entry.clone().address());
+    }
+
+    #[test]
+    fn test_null_link_rule() {
+        // the null link is the two-octet identity form of the multihash
+        let encoded = Vec::from(&Multihash::default());
+        assert_eq!(encoded, vec![0x00, 0x00]);
+        let decoded = Multihash::try_from(encoded.as_slice()).unwrap();
+        assert!(decoded.is_null());
     }
 
     #[test]
     fn test_affected_paths() {
         let vlad = Vlad::default();
-        let script = Script::default();
         let entry = Builder::default()
             .with_vlad(&vlad)
-            .with_unlock(&script)
+            .with_unlock(&Multiproof::null())
             .add_op(&Op::Noop(Key::try_from("/forks/").unwrap()))
             .add_op(&Op::Update(
                 Key::try_from("/foo/bar").unwrap(),
@@ -1250,10 +918,9 @@ mod tests {
     #[test]
     fn test_published_keys() {
         let vlad = Vlad::default();
-        let script = Script::default();
         let entry = Builder::default()
             .with_vlad(&vlad)
-            .with_unlock(&script)
+            .with_unlock(&Multiproof::null())
             .add_op(&Op::Noop(Key::try_from("/forks/").unwrap()))
             .add_op(&Op::Update(
                 Key::try_from("/foo/bar").unwrap(),

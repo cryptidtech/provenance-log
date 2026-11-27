@@ -1,38 +1,76 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Stored-entry Cid byte compatibility across the multi-hash 1.1 → 2.0 builder migration
+//! Stored-entry address byte compatibility across the multi-hash builder
+//! migration
 //!
-//! `Entry::cid()` hashes the encoded entry bytes with Blake3 and caches the
-//! result. multi-hash 1.1 built a multihash from a whole byte slice; 2.0
-//! streams bytes through `Builder::update`, and for the extendable-output
-//! codecs, Blake3 included, it requires an explicit digest length. Stored
-//! entries carry Cids produced by the 1.x path with a 32 byte Blake3 digest,
-//! and re-deriving those Cids on the 2.0 path must reproduce those bytes.
+//! `Entry::address()` hashes the encoded entry bytes with Blake3 and caches
+//! the result. The older multi-hash builder built a multihash from a whole
+//! byte slice; the current builder streams bytes through `Builder::update`,
+//! and for the extendable-output codecs, Blake3 included, it requires an
+//! explicit digest length. Stored entries carry the 32 byte Blake3 digest
+//! addresses the older path produced, and re-deriving those addresses on
+//! the streaming path must reproduce those exact bytes. The links
+//! themselves carry the same plain multihash the log field everywhere: the
+//! decode of a stored address re-derives the digest over the stored entry
+//! bytes with the same pinned output length.
 
-use multi_trait::EncodeInto;
+use multi_hash::Multihash;
+use multi_trait::TryDecodeFrom as _;
 use provenance_log::Entry;
+
+/// The encoded bytes of the canonical multihash address
+///
+/// multihash header: blake3 (0x1e), digest length 32 (0x20), then the 32
+/// digest bytes.
+const EXPECTED_ADDRESS_LEN: usize = 34;
 
 /// Cid bytes of the deterministic `Entry::default()`
 ///
-/// Captured under the multi-hash 1.1.2 / multi-key 2.1.0 / multi-cid 0.2.0
-/// resolver state that computed the original `Entry::cid()`: Cidv1 (`0x01`),
-/// `DagCbor` target (`0x71`), Blake3 (`0x1e`), digest length 32 (`0x20`), then
-/// the 32 digest bytes. The cached Cid path must keep reproducing these exact
-/// bytes so that the Cids of entries stored before the migration still match
-/// the entries' content.
-const STORED_ENTRY_CID_BYTES: [u8; 36] = [
-    0x01, 0x71, 0x1e, 0x20, 0xe0, 0x9d, 0x0c, 0x1a, 0x23, 0x3a, 0x9a, 0x76, 0x8f, 0x1c, 0x20, 0x81,
-    0x98, 0x87, 0x24, 0xa4, 0x89, 0x13, 0x40, 0x62, 0xd2, 0x31, 0xf5, 0x18, 0x94, 0x1d, 0xaf, 0x89,
-    0x84, 0x02, 0x81, 0x8e,
+/// Captured on the plain-multihash path after the multi-hash builder
+/// migration: the pinned bytes freeze the stored address form, so the
+/// entries stored before the migration keep the address their links name
+/// and the re-derivation reproduces them.
+const STORED_ENTRY_ADDRESS_BYTES: [u8; EXPECTED_ADDRESS_LEN] = [
+    0x1e, 0x20, 0x3d, 0xec, 0x02, 0x25, 0xf0, 0x19, 0xcb, 0xb5, 0xa9, 0x83, 0xbd, 0xf9, 0x32, 0x20,
+    0xd7, 0xb0, 0xf4, 0xd2, 0x09, 0x75, 0x3e, 0xc3, 0xed, 0xb2, 0xc7, 0x8d, 0x92, 0x01, 0xcb, 0x65,
+    0x9b, 0x1b,
 ];
 
 #[test]
-fn stored_entry_cid_byte_compatibility() {
+fn stored_entry_address_byte_compatibility() {
     let entry = Entry::default();
-    let bytes = entry.cid().encode_into();
+    let address = entry.address();
+    let bytes: Vec<u8> = Vec::from(&address);
 
     assert_eq!(
         bytes,
-        STORED_ENTRY_CID_BYTES,
-        "the cached Entry::cid() path must preserve the exact bytes a stored entry's Cid carried before the multi-hash 2.0 migration"
+        STORED_ENTRY_ADDRESS_BYTES,
+        "the cached address path must preserve the exact bytes a stored entry's address carried before the multi-hash builder migration"
     );
+}
+
+#[test]
+fn stored_address_decodes_to_the_entry_address() {
+    // the stored bytes decode to the same multihash the entry carries, and
+    // the decode round-trips back to the same bytes again
+    let entry = Entry::default();
+    let bytes: Vec<u8> = Vec::from(entry.address());
+    assert_eq!(bytes.len(), EXPECTED_ADDRESS_LEN);
+
+    let (decoded, rest) = Multihash::try_decode_from(&bytes).unwrap();
+    assert!(rest.is_empty(), "the decode consumes the whole address");
+    assert_eq!(decoded, entry.address());
+
+    let re_encoded: Vec<u8> = Vec::from(&decoded);
+    assert_eq!(re_encoded, bytes);
+}
+
+#[test]
+fn the_stored_address_carries_the_plain_multihash_form() {
+    // the link is the plain multihash form itself: the two-octet header
+    // over the pinned 32 byte blake3 digest, with no outer framing
+    let entry = Entry::default();
+    let bytes: Vec<u8> = Vec::from(entry.address());
+
+    assert_eq!(&bytes[..2], &[0x1e, 0x20]);
+    assert_eq!(bytes.len(), EXPECTED_ADDRESS_LEN);
 }

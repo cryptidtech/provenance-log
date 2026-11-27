@@ -3,7 +3,7 @@
 //!
 //! Tests:
 //! - Branch always ends with '/' property
-//! - parent_of transitivity property
+//! - `parent_of` transitivity property
 
 use provenance_log::Key;
 
@@ -33,11 +33,7 @@ fn test_branch_always_ends_with_slash() {
 #[test]
 fn test_leaf_becomes_branch_when_branched() {
     // Property: calling branch() on a leaf should give its parent branch
-    let test_cases = vec![
-        ("/foo", "/"),
-        ("/foo/bar", "/foo/"),
-        ("/a/b/c", "/a/b/"),
-    ];
+    let test_cases = vec![("/foo", "/"), ("/foo/bar", "/foo/"), ("/a/b/c", "/a/b/")];
 
     for (leaf, expected_branch) in test_cases {
         let key = Key::try_from(leaf).unwrap();
@@ -110,14 +106,7 @@ fn test_parent_of_antisymmetry() {
 fn test_root_is_parent_of_everything() {
     // Property: root "/" is parent of all keys
     let root = Key::try_from("/").unwrap();
-    let test_cases = vec![
-        "/",
-        "/foo",
-        "/foo/",
-        "/foo/bar",
-        "/foo/bar/",
-        "/a/b/c/d/e",
-    ];
+    let test_cases = vec!["/", "/foo", "/foo/", "/foo/bar", "/foo/bar/", "/a/b/c/d/e"];
 
     for case in test_cases {
         let key = Key::try_from(case).unwrap();
@@ -198,20 +187,18 @@ fn test_key_len_counts_segments() {
     for (key_str, expected_len) in test_cases {
         let key = Key::try_from(key_str).unwrap();
         // Property: length matches segment count
-        assert_eq!(key.len(), expected_len, "Key '{}' should have length {}", key_str, expected_len);
+        assert_eq!(
+            key.len(),
+            expected_len,
+            "Key '{key_str}' should have length {expected_len}"
+        );
     }
 }
 
 #[test]
 fn test_key_serialization_roundtrip() {
     // Property: serialized key should deserialize to equivalent key
-    let test_cases = vec![
-        "/",
-        "/foo",
-        "/foo/",
-        "/foo/bar/baz",
-        "/a/b/c/d/e/",
-    ];
+    let test_cases = vec!["/", "/foo", "/foo/", "/foo/bar/baz", "/a/b/c/d/e/"];
 
     for case in test_cases {
         let original = Key::try_from(case).unwrap();
@@ -256,7 +243,7 @@ fn test_key_push_to_leaf_fails() {
 #[test]
 fn test_key_ordering_consistent() {
     // Property: key ordering should be consistent with string ordering
-    let keys = vec![
+    let keys = [
         Key::try_from("/").unwrap(),
         Key::try_from("/a").unwrap(),
         Key::try_from("/a/").unwrap(),
@@ -275,8 +262,8 @@ fn test_key_ordering_consistent() {
 fn test_key_equality_ignores_redundant_separators() {
     // Property: keys with redundant separators should be normalized
     let k1 = Key::try_from("/foo/bar").unwrap();
-    let k2 = Key::try_from("/foo//bar").unwrap();  // Double separator
-    let k3 = Key::try_from("/foo///bar").unwrap();  // Triple separator
+    let k2 = Key::try_from("/foo//bar").unwrap(); // Double separator
+    let k3 = Key::try_from("/foo///bar").unwrap(); // Triple separator
 
     // Property: normalized keys should be equal
     assert_eq!(k1, k2);

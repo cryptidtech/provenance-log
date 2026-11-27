@@ -12,8 +12,14 @@ categories = ["cryptography", "data-structures"]
 license = "FSL-1.1-Apache-2.0"
 
 [features]
-default = ["serde", "dag_cbor"]
-dag_cbor = ["dep:multi-cbor", "multi-cbor/tags", "multi-cid/dag_cbor", "multi-vlad/dag_cbor"]
+default = []
+# SHA2-256 program digest pins and a SHAKE256 sponge duplex instead of the
+# blake3 and Keccak-f1600 defaults. Challenge and checkpoint values differ
+# between modes, so proofs verify only in the mode they were built in.
+fips = ["multi-proof/fips"]
+# Six classic signature codecs additionally authorized for both protocol
+# purposes. Post-quantum remains the default set in every build.
+compat = ["multi-proof/compat"]
 # Slow tests (run with `cargo test --features slow-tests`). These take more
 # than 30 seconds and are excluded from the default `cargo test` run.
 slow-tests = []
@@ -21,38 +27,24 @@ slow-tests = []
 [dependencies]
 log = "0.4"
 multi-base = { version = "1.1", default-features = false }
-multi-cbor = { version = "0.2", optional = true }
-multi-cid = "0.4"
 multi-codec = "2.0"
 multi-hash = "4.0"
 multi-key = "3.0"
 multi-proof = { path = "../multi-proof" }
 multi-sig = "3.0"
+multi-sponge = "0.3"
+multi-transcript = "0.1"
 multi-trait = { version = "1.1", default-features = false }
 multi-util = "2.0"
-multi-vlad = "0.3"
+multi-vlad = "0.4"
 once_cell = "1.21"
 thiserror = "2.0"
-serde = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
-wacc = "3.0"
-# must track the wasmtime major of the path-patched wacc below: this crate
-# reads the store out of wacc's vm instances, so both resolve to one wasmtime
-wasmtime = { version = "50.0", default-features = false, features = [
-    "cranelift",
-    "parallel-compilation",
-    "runtime",
-    "std",
-    "wat",
-] }
 
 [dev-dependencies]
 criterion = "0.8"
 hex = "0.4"
-multi-cbor = "0.2"
 proptest = "1.11"
 rand_010 = { package = "rand", version = "0.10" }
-serde_json = "1.0"
-serde_test = "1.0"
 test-log = { version = "0.2", features = ["trace", "color"] }
 
 [[bench]]
@@ -70,19 +62,17 @@ nursery = { level = "warn", priority = -1 }
 cargo = { level = "warn", priority = -1 }
 multiple_crate_versions = { level = "allow", priority = 1 }
 
-# Temporary path patches:
+# Temporary path patch:
 #
-# - wacc: the local wacc tree carries the check-evidence host operation and
-#   the evidence port seam that the published wacc 2.3.0 lacks. The local
-#   tree is versioned 3.0.0, so the "3.0" requirement above resolves
-#   through this patch. The removal gate is the crates.io release of wacc
-#   with the check-evidence operation.
 # - multi-vlad: the local multi-vlad tree migrates its sibling requirements
-#   to the multi-codec 2.0.0 graph. The local tree stays versioned 0.3.0,
-#   so the "0.3" requirement above resolves through this patch and keeps
-#   one version of each sibling crate in this graph. The removal gate is
-#   the crates.io release of multi-vlad against the multi-codec 2.0.0
-#   graph.
+#   to the multi-codec 2.0.0 graph. The local tree is versioned 0.4.0, so
+#   the "0.4" requirement above resolves through this patch and keeps one
+#   version of each sibling crate in this graph. The removal gate is the
+#   crates.io release of multi-vlad against the multi-codec 2.0.0 graph.
+# - multi-sponge: the sponge crate ships inside the multi-proof workspace
+#   and the crate releases with it; the requirement above resolves through
+#   this patch until its crates.io release.
 [patch.crates-io]
 multi-vlad = { path = "../multi-vlad" }
-wacc = { path = "../wacc" }
+multi-sponge = { path = "../multi-proof/multi-sponge" }
+multi-transcript = { path = "../multi-proof/multi-transcript" }

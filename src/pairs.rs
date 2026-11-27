@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 use crate::{
     error::{KvpError, ProposalError},
     Entry, Error, Key, Op, SeqNo, Value,
@@ -14,13 +14,13 @@ use std::{
 /// the key material of the declared key that consumed them
 ///
 /// The pair surface of the reported `(count, entry, kvp)` items: the
-/// dominant lock script run of an entry reports the one-time state
-/// positions its verified evidence consumed, one ascending position set
-/// per declared key material. The winner rules of multi-proof order
-/// competing entries with this data — the entry whose declared key
-/// consumed the later one-time state position wins — and the per-key
-/// record also serves the site's reuse rejection: a position a declared
-/// key already carries is a reuse.
+/// winning pairing run of an entry reports the one-time state positions
+/// its verified family step consumed, one ascending position set per
+/// declared key material. The winner rules of multi-proof order competing
+/// entries with this data — the entry whose declared key consumed the
+/// later one-time state position wins — and the per-key record also serves
+/// the site's reuse rejection: a position a declared key already carries
+/// is a reuse.
 ///
 /// The record parses the canonical byte form the stateful-key guard
 /// serializes: the varuint count of the keys, then per key in ascending
@@ -174,76 +174,11 @@ pub struct Kvp<'a> {
     entry: Option<&'a Entry>,
     /// this stores state snapshots from just before applying an entry.
     undo: Vec<(Option<&'a Entry>, BTreeMap<Key, Value>)>,
-    /// the one-time state positions the reported entry's dominant lock
-    /// script run consumed; the verification iterator resets the record
-    /// when it starts the next entry, and the record never rides the undo
+    /// the one-time state positions the reported entry's winning pairing
+    /// run consumed; the verification iterator resets the record when it
+    /// starts the next entry, and the record never rides the undo
     /// snapshots, so the report carries one entry's consumption alone
     one_time: OneTimePairs,
-}
-
-impl<'a> wacc::Pairs for Kvp<'a> {
-    fn get(&self, key: &str) -> Option<wacc::Value> {
-        let k = match Key::try_from(key) {
-            Ok(k) => k,
-            _ => return None,
-        };
-        match self.kvp.get(&k) {
-            Some(ref v) => match v {
-                Value::Nil => Some(wacc::Value::Bin {
-                    hint: key.to_string(),
-                    data: Vec::default().into(),
-                }),
-                Value::Str(ref s) => Some(wacc::Value::Str {
-                    hint: key.to_string(),
-                    data: s.clone().into(),
-                }),
-                Value::Data(ref v) => Some(wacc::Value::Bin {
-                    hint: key.to_string(),
-                    data: v.clone().into(),
-                }),
-            },
-            None => {
-                if let Some(entry) = self.entry {
-                    entry.get(key)
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    fn put(&mut self, key: &str, value: &wacc::Value) -> Option<wacc::Value> {
-        let k = match Key::try_from(key) {
-            Ok(k) => k,
-            _ => return None,
-        };
-        let v = match value {
-            wacc::Value::Str {
-                hint: _,
-                data: ref s,
-            } => Value::Str(s.to_string()),
-            wacc::Value::Bin {
-                hint: _,
-                data: ref v,
-            } => Value::Data(v.to_vec()),
-            _ => return None,
-        };
-        match self.kvp.insert(k, v) {
-            Some(Value::Nil) => Some(wacc::Value::Bin {
-                hint: key.to_string(),
-                data: Vec::default().into(),
-            }),
-            Some(Value::Str(s)) => Some(wacc::Value::Str {
-                hint: key.to_string(),
-                data: s.into(),
-            }),
-            Some(Value::Data(v)) => Some(wacc::Value::Bin {
-                hint: key.to_string(),
-                data: v.into(),
-            }),
-            None => None,
-        }
-    }
 }
 
 impl<'a> fmt::Display for Kvp<'a> {
@@ -354,11 +289,11 @@ impl<'a> Kvp<'a> {
         self.undo.len()
     }
 
-    /// the one-time state positions the reported entry's dominant lock
-    /// script run consumed
+    /// the one-time state positions the reported entry's winning pairing
+    /// run consumed
     ///
     /// The verification iterator resets the record when it starts the
-    /// next entry, and the dominant run's reported consumption merges
+    /// next entry, and the winning run's reported consumption merges
     /// into it before the item returns, so the report carries one
     /// entry's consumption alone.
     pub fn consumed_one_time(&self) -> &OneTimePairs {
@@ -376,7 +311,6 @@ impl<'a> Kvp<'a> {
     }
 
     /// Returns a new Kvp with the same key-value pairs but without the entry reference.
-    /// This is needed for wasmtime 37 compatibility where we need 'static lifetimes.
     pub fn without_entry(&self) -> Kvp<'static> {
         Kvp {
             kvp: self.kvp.clone(),
@@ -390,7 +324,9 @@ impl<'a> Kvp<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{entry, Script};
+    use crate::entry;
+    use multi_proof::Multiproof;
+    use multi_trait::Null as _;
     use multi_vlad::Vlad;
 
     #[test]
@@ -416,8 +352,8 @@ mod tests {
 
         let e1 = entry::Builder::default()
             .with_vlad(&Vlad::default())
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
+            .add_lock(&Multiproof::null())
+            .with_unlock(&Multiproof::null())
             .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
 
@@ -426,8 +362,8 @@ mod tests {
 
         let e2 = entry::Builder::default()
             .with_vlad(&Vlad::default())
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
+            .add_lock(&Multiproof::null())
+            .with_unlock(&Multiproof::null())
             .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
 
@@ -440,8 +376,8 @@ mod tests {
     fn test_one_entry() {
         let entry = entry::Builder::default()
             .with_vlad(&Vlad::default())
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
+            .add_lock(&Multiproof::null())
+            .with_unlock(&Multiproof::null())
             .add_op(&Op::Update(
                 "/one".try_into().unwrap(),
                 Value::Str("foo".to_string()),
@@ -481,336 +417,6 @@ mod tests {
         assert_eq!(p.undo_len(), 0);
         assert_eq!(p.kvp.get(&"/one".try_into().unwrap()), None);
     }
-
-    /*
-    #[test]
-    fn test_entries() {
-        let mut p = Kvp::default();
-
-        let e1 = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Update(
-                "one".to_string(),
-                Value::Str("foo".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .add_op(&Op::Update(
-                "two".to_string(),
-                Value::Str("bar".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .add_op(&Op::Update(
-                "three".to_string(),
-                Value::Str("baz".to_string()),
-            ))
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        let mut seqno = p.set_entry(&e1).unwrap();
-        p.apply_entry_ops(&e1).unwrap();
-        /*
-            seqno: 0,
-            kvp: {
-                // entry op mutations
-                "one": "foo",
-                "two": "bar",
-                "three": "baz"
-            }
-        */
-        assert_eq!(seqno, Some(0));
-        assert_eq!(p.kvp.len(), 3);
-        assert_eq!(p.undo.len(), 1);
-        assert_eq!(
-            p.kvp.get(&"one".to_string()),
-            Some(Value::Str("foo".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("bar".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-
-        let e2 = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .with_seqno(1)
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Delete("one".to_string()))
-            .add_op(&Op::Update(
-                "two".to_string(),
-                Value::Str("blah".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        seqno = p.set_entry(&e2).unwrap();
-        p.apply_entry_ops(&e2).unwrap();
-        /*
-            seqno: 1,
-            kvp: {
-                // entry op mutations
-                "two": "blah",
-                "three": "baz"
-            }
-        */
-        assert_eq!(seqno, Some(1));
-        assert_eq!(p.kvp.len(), 2);
-        assert_eq!(p.undo.len(), 2);
-        assert_eq!(p.kvp.get(&"one".to_string()), None);
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("blah".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-
-        let e3 = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .with_seqno(2)
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Update(
-                "one".to_string(),
-                Value::Str("foo".to_string()),
-            ))
-            .add_op(&Op::Update(
-                "four".to_string(),
-                Value::Str("qux".to_string()),
-            ))
-            .add_op(&Op::Delete("five".to_string()))
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        seqno = p.set_entry(&e3).unwrap();
-        p.apply_entry_ops(&e3).unwrap();
-        /*
-            seqno: 2,
-            kvp: {
-                // entry op mutations
-                "one": "foo",
-                "two": "blah",
-                "three": "baz",
-                "four": "qux"
-            }
-        */
-
-        assert_eq!(seqno, Some(2));
-        assert_eq!(p.kvp.len(), 4);
-        assert_eq!(p.undo.len(), 3);
-        assert_eq!(
-            p.kvp.get(&"one".to_string()),
-            Some(Value::Str("foo".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("blah".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"four".to_string()),
-            Some(Value::Str("qux".to_string())).as_ref()
-        );
-        assert_eq!(p.kvp.get(&"five".to_string()), None);
-    }
-
-    #[test]
-    fn test_undo_redo() {
-        let mut p = Kvp::default();
-
-        let e1 = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Update(
-                "one".to_string(),
-                Value::Str("foo".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .add_op(&Op::Update(
-                "two".to_string(),
-                Value::Str("bar".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .add_op(&Op::Update(
-                "three".to_string(),
-                Value::Str("baz".to_string()),
-            ))
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        let mut seqno = p.set_entry(&e1).unwrap();
-        p.apply_entry_ops(&e1).unwrap();
-        /*
-            seqno: 0,
-            kvp: {
-                // entry op mutations
-                "one": "foo",
-                "two": "bar",
-                "three": "baz"
-            }
-        */
-        assert_eq!(seqno, Some(0));
-        assert_eq!(p.kvp.len(), 3);
-        // 2 because one snapshot from before the op mutations were applied and
-        // one from before the entry attributes were applied
-        assert_eq!(p.undo.len(), 1);
-        assert_eq!(
-            p.kvp.get(&"one".to_string()),
-            Some(Value::Str("foo".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("bar".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-
-        let e2a = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .with_seqno(1)
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Delete("one".to_string()))
-            .add_op(&Op::Update(
-                "two".to_string(),
-                Value::Str("blah".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        seqno = p.set_entry(&e2a).unwrap();
-        p.apply_entry_ops(&e2a).unwrap();
-        /*
-            seqno: 1,
-            kvp: {
-                // entry op mutations
-                "two": "blah",
-                "three": "baz"
-            }
-        */
-        assert_eq!(seqno, Some(1));
-        assert_eq!(p.kvp.len(), 2);
-        assert_eq!(p.undo.len(), 2);
-        assert_eq!(p.kvp.get(&"one".to_string()), None);
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("blah".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-
-        seqno = p.undo_entry().unwrap();
-        /*
-            seqno: 0,
-            kvp: {
-                // entry op mutations
-                "one": "foo",
-                "two": "bar",
-                "three": "baz"
-            }
-        */
-        assert_eq!(seqno, Some(0));
-        assert_eq!(p.kvp.len(), 3);
-        assert_eq!(p.undo.len(), 1);
-        assert_eq!(
-            p.kvp.get(&"one".to_string()),
-            Some(Value::Str("foo".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("bar".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-
-        let e2b = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .with_seqno(1)
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Update(
-                "one".to_string(),
-                Value::Str("foo".to_string()),
-            ))
-            .add_op(&Op::Update(
-                "four".to_string(),
-                Value::Str("qux".to_string()),
-            ))
-            .add_op(&Op::Delete("five".to_string()))
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        seqno = p.set_entry(&e2b).unwrap();
-        p.apply_entry_ops(&e2b).unwrap();
-        /*
-            seqno: 1,
-            kvp: {
-                // entry op mutations
-                "one": "foo",
-                "two": "bar",
-                "three": "baz",
-                "four": "qux"
-            }
-        */
-
-        assert_eq!(seqno, Some(1));
-        assert_eq!(p.kvp.len(), 4);
-        assert_eq!(p.undo.len(), 2);
-        assert_eq!(
-            p.get(&"one"),
-            Some(Value::Str("foo".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.get(&"two"),
-            Some(Value::Str("bar".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.get(&"three"),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.get(&"four"),
-            Some(Value::Str("qux".to_string()))
-        );
-        assert_eq!(p.get(&"five", None));
-    }
-    */
 
     #[test]
     fn test_one_time_pairs_parse_and_ordering() {

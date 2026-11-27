@@ -1,62 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Performance benchmarks for bs-provenance-log
 
-use criterion::{criterion_group, criterion_main, Criterion};
-use multi_key::EncodedMultikey;
-use multi_trait::EncodeIntoBuffer;
-use multi_vlad::vlad;
-use provenance_log::{entry, log, Entry, Key, Log, Op, Script, SeqNo, Value, Version};
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use multi_trait::{EncodeIntoBuffer, Null as _};
+use provenance_log::entry;
+use provenance_log::{log, Key, Log, Op, SeqNo, Value};
 use std::hint::black_box;
-use std::path::PathBuf;
 
-/// Minimal valid WASM module: magic (4 B) + version 1 (4 B). Used as the
-/// VLAD first-lock script payload for benchmark fixtures.
-const TEST_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+#[path = "../tests/common/mod.rs"]
+mod common;
 
-fn load_script(path: &Key, file_name: &str) -> Script {
-    // the crate's own examples directory carries the WAT fixtures
-    let mut pb = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    pb.push("examples/provenance-log/wast");
-    pb.push(file_name);
-    provenance_log::script::Builder::from_code_file(&pb)
-        .with_path(path)
-        .try_build()
-        .unwrap()
-}
+use common::SUITE;
+use common::{build_genesis, create_test_key, create_test_vlad};
 
-fn create_test_entry() -> Entry {
-    let ephemeral = EncodedMultikey::try_from(
-        "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-    )
-    .unwrap();
+fn create_test_entry() -> (multi_proof::Multiproof, provenance_log::Entry) {
+    let ephemeral = create_test_key();
+    let vlad = create_test_vlad(&ephemeral);
 
-    let vlad = vlad::Builder::default()
-        .with_signing_key(&ephemeral)
-        .with_message(TEST_WASM)
-        .try_build()
-        .unwrap();
-
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Update(
-            "/test".try_into().unwrap(),
-            Value::Str("value".into()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap()
+    let ops = [
+        Op::Update("/test".try_into().unwrap(), Value::Str("value".into())),
+        Op::Update(Key::try_from("/vlad/key").unwrap(), {
+            let view = multi_key::ViewBuilder::new(&ephemeral)
+                .conv()
+                .build()
+                .unwrap();
+            Value::Data(Vec::from(view.to_public_key().unwrap()))
+        }),
+        Op::Update(Key::try_from("/keys/primary").unwrap(), {
+            let view = multi_key::ViewBuilder::new(&ephemeral)
+                .conv()
+                .build()
+                .unwrap();
+            Value::Data(Vec::from(view.to_public_key().unwrap()))
+        }),
+    ];
+    build_genesis(&vlad, &ops, &ephemeral, SUITE, "bench")
 }
 
 fn create_test_log() -> Log {
-    let entry = create_test_entry();
+    let (first_lock, entry) = create_test_entry();
     let vlad = entry.vlad();
-    let first_lock = entry.locks().next().unwrap().clone();
     log::Builder::new()
         .with_vlad(&vlad)
         .with_first_lock(&first_lock)
@@ -66,59 +49,65 @@ fn create_test_log() -> Log {
 }
 
 fn bench_entry_creation(c: &mut Criterion) {
-    let ephemeral = EncodedMultikey::try_from(
-        "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-    )
-    .unwrap();
-
-    let vlad = vlad::Builder::default()
-        .with_signing_key(&ephemeral)
-        .with_message(TEST_WASM)
-        .try_build()
-        .unwrap();
-
-    // version 1 demands core-module scripts, which the WAT fixtures carry,
-    // and every entry needs its unlock script, so build the same entry
-    // shape create_test_entry does
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
+    let (first_lock, _) = create_test_entry();
+    let ephemeral = create_test_key();
+    let vlad = create_test_vlad(&ephemeral);
     let op = Op::Update("/test".try_into().unwrap(), Value::Str("value".into()));
+    let op_vlad = Op::Update(Key::try_from("/vlad/key").unwrap(), {
+        let view = multi_key::ViewBuilder::new(&ephemeral)
+            .conv()
+            .build()
+            .unwrap();
+        Value::Data(Vec::from(view.to_public_key().unwrap()))
+    });
+    let op_primary = Op::Update(Key::try_from("/keys/primary").unwrap(), {
+        let view = multi_key::ViewBuilder::new(&ephemeral)
+            .conv()
+            .build()
+            .unwrap();
+        Value::Data(Vec::from(view.to_public_key().unwrap()))
+    });
 
+    // every entry carries its containers, so build the same entry shape
+    // create_test_entry does
     c.bench_function("entry creation", |b| {
         b.iter(|| {
             entry::Builder::default()
-                .with_version(black_box(Version::LEGACY))
                 .with_vlad(black_box(&vlad))
                 .with_seqno(black_box(SeqNo::FIRST))
-                .add_lock(black_box(&lock))
-                .with_unlock(black_box(&unlock))
-                .add_op(black_box(&op))
+                .with_locks(black_box(std::slice::from_ref(&first_lock)))
+                .with_unlock(black_box(&multi_proof::Multiproof::null()))
+                .with_ops(black_box(&[
+                    op_vlad.clone(),
+                    op_primary.clone(),
+                    op.clone(),
+                ]))
                 .try_build(|_| Ok(std::collections::BTreeMap::new()))
                 .unwrap()
         });
     });
 }
 
-fn bench_entry_cid_computation(c: &mut Criterion) {
-    let entry = create_test_entry();
+fn bench_entry_address_computation(c: &mut Criterion) {
+    let (_, entry) = create_test_entry();
 
-    c.bench_function("cid computation (cached)", |b| {
-        b.iter(|| black_box(entry.cid()));
+    c.bench_function("address computation (cached)", |b| {
+        b.iter(|| black_box(entry.address()));
     });
 }
 
-fn bench_entry_cid_first_computation(c: &mut Criterion) {
-    c.bench_function("cid computation (first time)", |b| {
+fn bench_entry_address_first_computation(c: &mut Criterion) {
+    c.bench_function("address computation (first time)", |b| {
         b.iter_batched(
-            create_test_entry,
-            |entry| black_box(entry.cid()),
-            criterion::BatchSize::SmallInput,
+            || create_test_entry().1,
+            |entry| black_box(entry.address()),
+            BatchSize::SmallInput,
         );
     });
 }
 
 fn bench_entry_serialization(c: &mut Criterion) {
-    let entry = create_test_entry();
+    let (_, entry) = create_test_entry();
 
     c.bench_function("entry serialization", |b| {
         b.iter(|| {
@@ -139,23 +128,12 @@ fn bench_log_serialization(c: &mut Criterion) {
     });
 }
 
-fn bench_lock_script_sorting(c: &mut Criterion) {
-    let entry = create_test_entry();
-    let lock = load_script(&Key::default(), "lock.wast");
-    let locks = vec![lock.clone(), lock.clone(), lock.clone(), lock];
-
-    c.bench_function("lock script sorting", |b| {
-        b.iter(|| entry.sort_locks(black_box(&locks)).unwrap());
-    });
-}
-
 criterion_group!(
     benches,
     bench_entry_creation,
-    bench_entry_cid_computation,
-    bench_entry_cid_first_computation,
+    bench_entry_address_computation,
+    bench_entry_address_first_computation,
     bench_entry_serialization,
-    bench_log_serialization,
-    bench_lock_script_sorting
+    bench_log_serialization
 );
 criterion_main!(benches);

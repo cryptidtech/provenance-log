@@ -5,57 +5,23 @@
     clippy::match_same_arms
 )]
 // SPDX-License-Identifier: Apache-2.0
-//! Integration tests for concurrency safety
+//! Integration tests for concurrent access and type-safety contracts
 //!
 //! This test suite covers:
-//! - Concurrent log reads with Arc
-//! - Send + Sync trait bounds (compile-time)
-//! - Thread-safe data structures
+//! - Send and Sync contracts of the log's types
+//! - Concurrent log reads, iteration, and serialization
+//! - Entry clone and Arc sharing semantics
 
-use multi_key::{EncodedMultikey, Multikey, ViewBuilder};
-use multi_trait::Null;
-use multi_vlad::{vlad, Vlad};
-use provenance_log::{entry, log, Entry, Key, Log, Op, Script, SeqNo, Value, Version};
-use std::path::PathBuf;
+use multi_proof::Multiproof;
+use multi_trait::Null as _;
+use multi_vlad::Vlad;
+use provenance_log::{entry, log, Entry, Key, Log, Op, SeqNo, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::thread;
 
-/// Helper function to load a WAST script from the examples directory
-fn load_script(path: &Key, file_name: &str) -> Script {
-    let mut pb = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    pb.push("examples/provenance-log/wast");
-    pb.push(file_name);
-    provenance_log::script::Builder::from_code_file(&pb)
-        .with_path(path)
-        .try_build()
-        .unwrap()
-}
-
-/// Helper function to create a test multikey
-fn create_test_key(_hint: &str) -> Multikey {
-    EncodedMultikey::try_from(
-        "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-    )
-    .unwrap()
-    .to_inner()
-}
-
-/// Helper function to create a test VLAD
-fn create_test_vlad(key: &Multikey) -> Vlad {
-    let wasm_bytes: Vec<u8> = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    vlad::Builder::default()
-        .with_signing_key(key)
-        .with_message(&wasm_bytes)
-        .try_build()
-        .unwrap()
-}
-
-/// Helper function to create an update op with a public key
-fn get_key_update_op(k: &str, key: &Multikey) -> Op {
-    let kcv = ViewBuilder::new(key).conv().build().unwrap();
-    let pk = kcv.to_public_key().unwrap();
-    Op::Update(k.try_into().unwrap(), Value::Data(pk.into()))
-}
+mod common;
+use common::{create_test_key, create_test_vlad, get_key_update_op};
 
 #[test]
 fn test_entry_is_send() {
@@ -87,57 +53,36 @@ fn test_log_is_sync() {
 
 #[test]
 fn test_concurrent_log_reads() {
-    let key = create_test_key("concurrent");
+    let key = create_test_key();
     let vlad = create_test_vlad(&key);
 
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
+    // The suite never verifies; the builder requires a first lock, locks,
+    // and an unlock but never runs any of them
+    let placeholder = Multiproof::default();
+    let first_lock = placeholder.clone();
+    let lock = placeholder.clone();
+    let unlock = placeholder;
 
-    // Create a log with multiple entries
     let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
+        .with_locks(std::slice::from_ref(&lock))
         .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &key))
-        .add_op(&get_key_update_op("/keys/primary", &key))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
+        .with_ops(&[
+            get_key_update_op("/vlad/key", &key),
+            get_key_update_op("/keys/primary", &key),
+        ])
+        .try_build(|_| Ok(BTreeMap::new()))
         .unwrap();
 
     let e2 = entry::Builder::from(&e1)
-        .with_version(Version::LEGACY)
-        .add_lock(&lock)
+        .with_locks(&[lock])
         .with_unlock(&unlock)
-        .add_op(&Op::Update(
+        .with_ops(&[Op::Update(
             "/data".try_into().unwrap(),
             Value::Str("test".to_string()),
-        ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
+        )])
+        .try_build(|_| Ok(BTreeMap::new()))
         .unwrap();
 
     let log = log::Builder::new()
@@ -182,77 +127,63 @@ fn test_concurrent_log_reads() {
 }
 
 #[test]
-fn test_concurrent_entry_cid_computation() {
+fn test_concurrent_entry_address_computation() {
     let vlad = Vlad::default();
     let entry = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .add_op(&Op::Update(
+        .with_unlock(&Multiproof::default())
+        .with_ops(&[Op::Update(
             "/test".try_into().unwrap(),
             Value::Str("data".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        )])
+        .try_build(|_| Ok(BTreeMap::new()))
         .unwrap();
 
     // Share entry across threads
     let entry = Arc::new(entry);
     let mut handles = vec![];
 
-    // Spawn threads that compute CID concurrently
+    // Spawn threads that compute the address concurrently
     for _ in 0..10 {
         let entry_clone = Arc::clone(&entry);
-        let handle = thread::spawn(move || entry_clone.cid());
+        let handle = thread::spawn(move || entry_clone.address());
         handles.push(handle);
     }
 
-    // Collect all CIDs
-    let mut cids = vec![];
+    // Collect all addresses
+    let mut addresses = vec![];
     for handle in handles {
-        let cid = handle.join().unwrap();
-        cids.push(cid);
+        let address = handle.join().unwrap();
+        addresses.push(address);
     }
 
-    // All CIDs should be identical (OnceCell ensures thread-safe lazy init)
-    for cid in &cids[1..] {
-        assert_eq!(cids[0], *cid);
+    // All addresses should be identical (OnceCell ensures thread-safe lazy init)
+    for address in &addresses[1..] {
+        assert_eq!(addresses[0], *address);
     }
 }
 
 #[test]
 fn test_concurrent_log_iteration() {
-    let key = create_test_key("iter_concurrent");
+    let key = create_test_key();
     let vlad = create_test_vlad(&key);
 
     // Create a log
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
+    let placeholder = Multiproof::default();
 
     let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &key))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
+        .with_locks(std::slice::from_ref(&placeholder))
+        .with_unlock(&placeholder)
+        .with_ops(&[get_key_update_op("/vlad/key", &key)])
+        .try_build(|_| Ok(BTreeMap::new()))
         .unwrap();
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
+        .with_first_lock(&placeholder)
         .append_entry(&e1)
         .try_build()
         .unwrap();
@@ -285,8 +216,8 @@ fn test_entry_clone_is_safe() {
     let entry = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        .with_unlock(&Multiproof::default())
+        .try_build(|_| Ok(BTreeMap::new()))
         .unwrap();
 
     // Clone entry multiple times
@@ -295,7 +226,7 @@ fn test_entry_clone_is_safe() {
     // All clones should be equal
     for cloned in &entries {
         assert_eq!(entry.seqno(), cloned.seqno());
-        assert_eq!(entry.cid(), cloned.cid());
+        assert_eq!(entry.address(), cloned.address());
     }
 }
 
@@ -305,13 +236,13 @@ fn test_log_clone_is_safe() {
     let entry = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        .with_unlock(&Multiproof::default())
+        .try_build(|_| Ok(BTreeMap::new()))
         .unwrap();
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&Script::default())
+        .with_first_lock(&Multiproof::default())
         .append_entry(&entry)
         .try_build()
         .unwrap();
@@ -333,12 +264,12 @@ fn test_arc_entry_sharing() {
     let entry = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .add_op(&Op::Update(
+        .with_unlock(&Multiproof::default())
+        .with_ops(&[Op::Update(
             "/shared".try_into().unwrap(),
             Value::Str("data".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        )])
+        .try_build(|_| Ok(BTreeMap::new()))
         .unwrap();
 
     let entry = Arc::new(entry);
@@ -350,11 +281,11 @@ fn test_arc_entry_sharing() {
         let handle = thread::spawn(move || {
             // Read entry data
             let seqno = entry_ref.seqno();
-            let cid = entry_ref.cid();
+            let address = entry_ref.address();
             let ops: Vec<&Op> = entry_ref.ops().collect();
 
             assert_eq!(seqno, SeqNo::FIRST);
-            assert!(!cid.is_null());
+            assert!(!address.is_null());
             assert_eq!(ops.len(), 1);
         });
         handles.push(handle);
@@ -381,8 +312,8 @@ fn test_concurrent_serialization() {
     let entry = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        .with_unlock(&Multiproof::default())
+        .try_build(|_| Ok(BTreeMap::new()))
         .unwrap();
 
     let entry = Arc::new(entry);
@@ -420,12 +351,12 @@ fn test_key_is_send_sync() {
 }
 
 #[test]
-fn test_script_is_send_sync() {
+fn test_multiproof_is_send_sync() {
     // Compile-time test
     fn assert_send<T: Send>() {}
     fn assert_sync<T: Sync>() {}
-    assert_send::<Script>();
-    assert_sync::<Script>();
+    assert_send::<Multiproof>();
+    assert_sync::<Multiproof>();
 }
 
 #[test]
@@ -459,8 +390,8 @@ fn test_thread_local_storage_safety() {
         let entry = entry::Builder::default()
             .with_vlad(&vlad)
             .with_seqno(SeqNo::FIRST)
-            .with_unlock(&Script::default())
-            .try_build(|_| Ok(std::collections::BTreeMap::new()))
+            .with_unlock(&Multiproof::default())
+            .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
 
         ENTRY.with(|e| {
@@ -485,18 +416,18 @@ fn test_btreemap_concurrent_reads() {
     let e1 = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        .with_unlock(&Multiproof::default())
+        .try_build(|_| Ok(BTreeMap::new()))
         .unwrap();
 
     let e2 = entry::Builder::from(&e1)
-        .with_unlock(&Script::default())
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        .with_unlock(&Multiproof::default())
+        .try_build(|_| Ok(BTreeMap::new()))
         .unwrap();
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&Script::default())
+        .with_first_lock(&Multiproof::default())
         .append_entry(&e1)
         .append_entry(&e2)
         .try_build()
