@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 use crate::{error::KeyError, Error};
 use multi_base::Base;
 use multi_trait::{EncodeIntoBuffer, TryDecodeFrom};

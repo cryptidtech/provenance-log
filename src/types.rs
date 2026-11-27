@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 //! Type-safe wrappers for provenance log primitives
 //!
 //! This module provides newtype wrappers around primitive types to ensure type safety

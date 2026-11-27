@@ -9,7 +9,7 @@ repository = "https://github.com/cryptidtech/provenance-log.git"
 readme = "README.md"
 keywords = ["provenance", "provenance-logs", "multiformats"]
 categories = ["cryptography", "data-structures"]
-license = "FSL-1.1-Apache-2.0"
+license = "Apache-2.0"
 
 [features]
 default = []

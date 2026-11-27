@@ -2,7 +2,7 @@
 [![](https://img.shields.io/badge/project-provenance-purple.svg?style=flat-square)](https://github.com/cryptidtech/provenance-specifications/)
 
 [![Build Status](https://github.com/cryptidtech/provenance-log/actions/workflows/rust.yml/badge.svg)](https://github.com/cryptidtech/provenance-log/actions)
-[![License](https://img.shields.io/crates/l/provenance-log?style=flat-square)](LICENSE-FSL)
+[![License](https://img.shields.io/crates/l/provenance-log?style=flat-square)](LICENSE)
 [![Crates.io](https://img.shields.io/crates/v/provenance-log?style=flat-square)](https://crates.io/crates/provenance-log)
 [![Documentation](https://docs.rs/provenance-log/badge.svg?style=flat-square)](https://docs.rs/provenance-log)
 
@@ -32,4 +32,4 @@ MSRV: Rust 1.99.
 
 ## License
 
-Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (`FSL-1.1-Apache-2.0`). See [`LICENSE-FSL`](LICENSE-FSL) for the full text.
+Licensed under the Apache License, Version 2.0 (`Apache-2.0`). See [`LICENSE`](LICENSE) for the full text.

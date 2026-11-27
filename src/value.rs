@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 use crate::{error::ValueError, Error};
 use core::fmt;
 use multi_base::Base;

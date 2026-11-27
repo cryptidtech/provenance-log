@@ -7,6 +7,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Relicensed the crate from `FSL-1.1-Apache-2.0` to `Apache-2.0`: the canonical Apache License 2.0 text replaces `LICENSE-FSL`, every remaining FSL source header now declares `Apache-2.0`, and the README names the new license. The change joins the 3.0.0 breaking release.
+
 ### CI
 
 - Added a macOS build job covering aarch64-apple-darwin and x86_64-apple-darwin on the self-hosted macOS runner pool, with the pkcs1 0.8.0-rc.4 pin applied.
