@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Performance benchmarks for bs-provenance-log
+//! Performance benchmarks for provenance-log
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use multi_trait::{EncodeIntoBuffer, Null as _};

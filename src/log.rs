@@ -30,9 +30,9 @@
 //! # Security
 //!
 //! - **Program Bounds**: the two-stage executor rejects an unresolvable
-//!   data id, a checkpoint the run history does not reproduce, and a
-//!   program that seals no run state; the multi-transcript caps bound every
-//!   program.
+//!   data id, a fail-closed open of a deposit table the run did not
+//!   record, and a program whose steps exceed the host caps; the
+//!   multi-transcript caps bound every program.
 //! - **Resource Limits**: per-entry operation, lock, and proof limits still
 //!   apply, and the entry decode enforces them.
 //! - **Input Validation**: entry links recompute from the entries' canonical

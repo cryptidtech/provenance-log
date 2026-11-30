@@ -32,7 +32,7 @@ multi-hash = "4.0"
 multi-key = "3.0"
 multi-proof = { path = "../multi-proof" }
 multi-sig = "3.0"
-multi-sponge = "0.3"
+multi-sponge = "0.4"
 multi-transcript = "0.1"
 multi-trait = { version = "1.1", default-features = false }
 multi-util = "2.0"

@@ -127,7 +127,7 @@ fn main() {
         container::run_two_stage(&unlock.unlock, &lock, &update, &mut host, Some(&mut guard))
             .expect("the two-stage pairing verifies");
     println!("stage one: the prover run deposited its pushed material under {RUN_NAMESPACE:?}");
-    println!("stage two: the verifier run opened that deposit and paired the history checkpoint");
+    println!("stage two: the verifier run opened that deposit and re-traced the statement over it");
     println!(
         "close: the unlock's pushed Multisig verified for the recorded sign-message squeeze; \
         the winning pair sealed a consumption record of {} octets",

@@ -332,8 +332,8 @@ pub enum LogError {
     /// The program run rejected
     ///
     /// The executor's reason rides the message: a run fails on an
-    /// unresolved data id, a host-bound rule, a checkpoint pairing
-    /// failure, or a failed check the program carries.
+    /// unresolved data id, a host bound, a host rule over the run's
+    /// ordering, or a failed check the program carries.
     #[error("the program run rejected: {msg}")]
     ProgramRejected {
         /// The executor's failure reason
