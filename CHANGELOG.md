@@ -5,6 +5,65 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.0] - 2026-11-29
+
+The genesis ceremony and deposit handoff release. This release moves
+the log's `multi-proof` integration surface to the container release:
+the 0.5.0 container release of `multi-proof` replaces the statement
+-container release integration surface of the log — locks, unlocks,
+and proofs run over the public-input wire and the check zoo, the
+two-stage pairing rides the deposit-table handoff, and the unlock
+mint runs through the producer builder. Logs of the 3.0.0-era pairing
+state stop verifying; no compatibility path ships.
+
+### Added
+
+- **The canonical genesis ceremony** (`genesis` module): `genesis::run`
+  mints the whole genesis set as one construction — the two-leaf
+  primary pair and recovery pair, the ephemeral two-leaf genesis
+  binding pair, the genesis verifier container (the VLAD's message),
+  the VLAD identity commit, the genesis entry, and the log the set
+  publishes — and `Genesis` carries the assembled result as one unit:
+  the log, the Vlad, the first `Multiproof` lock, the genesis entry,
+  the advanced primary `Multikey`, and the split recovery shares. An
+  aborted ceremony publishes nothing and drops the minted secrets with
+  the call. The suite is `lamport-merkle-blake3-256-v1`
+  (exported as `GENESIS_SUITE`), every ceremony signature is a one-time
+  leaf over its own key, and
+  the leaf budget of each construction pair is two leaves with the
+  spend order the ceremony pins. `record_recovery_share` merges one
+  published share into the caller's recovery view. The ceremony binds
+  freshness to the genesis entry's own position block and the lock
+  program's absorb list, and rejects a re-publication: a genesis
+  re-publication fails cold at the freshness binding, a non-genesis
+  re-publication at `GenesisError`'s reused-position
+  `ReusedOneTimePosition` arm.
+- `GenesisError` variants: the errors of the ceremony and its
+  re-publication rules, distinct from the log and proposal errors.
+
+### Changed
+
+- **The deposit-table handoff.** `run_two_stage` and the unlock
+  pairing retire the seal/open checkpoint state: the prover run
+  deposits its pushed authorization material under `RUN_NAMESPACE`,
+  and the verifier run's `Open` loads the deposit table as its first
+  step and fails closed when no table is recorded or the table is
+  malformed. The pairing carries the one-time leaves it consumed in
+  the merged record the acceptance gate seeds, and the persisted
+  `consumed_one_time` record is the log's own acceptance memory: the
+  gate consumes a record once, and a replay re-verifies the binding's
+  leaves fresh over an empty run state.
+- **The unlock mint.** The unlock containers mint through the
+  `multi-proof` producer builder over the canonical genesis programs;
+  the derivation API the log's 3.0.0-era flows reached for is retired
+  upstream, and the builder's producing trace replaces it.
+- **Dependencies**: the crate follows the `multi-proof` 0.5.0
+  container release and its members — `multi-sponge` 0.4 and
+  `multi-transcript` 0.2 — and the `multi-vlad` 0.5 ceremony release
+  (`try_build_genesis_ceremony` mints the genesis binding's
+  ephemeral signature work). The executor rejection wording follows
+  the deposit-table failure classes.
+
 ## [3.0.0] - 2026-11-26
 
 ### Summary
