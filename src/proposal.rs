@@ -5,10 +5,10 @@
 //! An entry that a log admits carries more than a valid unlock: the
 //! provenance-log specification holds each proposal to a set of structural
 //! duties. The entry's evidence containers must verify against the pending
-//! entry's position values, the containers must cover each key path the
-//! entry touches and each key it publishes, and an entry that changes the
-//! log's root lock containers must install them with the root declaration
-//! pattern. The gate of this module checks those duties for one proposed
+//! entry's position values, the containers must cover each key the entry
+//! publishes, the entry must carry the authorization material its own lock
+//! containers verify, and its root lock containers must carry the root lock
+//! rules. The gate of this module checks those duties for one proposed
 //! entry and reports the merged one-time-key consumption state the entry's
 //! verified containers produced, which the log records for the next
 //! proposal.
@@ -18,8 +18,9 @@
 //! container an entry proof carries to the record it speaks for before
 //! verification, verifies each routed container through the multi-proof
 //! verifying pipeline, joins the verified coverage by each container's
-//! proof role, applies the publication and authorization duties per key
-//! path, and applies the root-pattern rule. Every duty reports a named
+//! proof role, applies the publication duty per key path, applies the
+//! `/proofs/entry/` authorization-material duty, and applies the root lock
+//! rules. Every duty reports a named
 //! error; the gate never rejects with a generic verdict.
 //!
 //! # The record convention
@@ -81,7 +82,7 @@
 //!   with the site's record.
 
 use crate::{
-    engine::DeclarationBook,
+    container,
     entry::Entry,
     error::{Error, ProposalError},
     log::LOG_VERSION,
@@ -331,15 +332,9 @@ pub fn proposal_position(
 /// the site-side inputs of the structural acceptance gate
 #[derive(Clone, Copy, Debug)]
 pub struct ProposalInputs<'a> {
-    /// the lock containers that govern the proposal: the log's first lock
-    /// while the log has no entries, otherwise the last entry's locks
-    pub governing_locks: &'a [Multiproof],
     /// the site's committed one-time-key consumption record, in the
     /// canonical guard export form; an empty slice carries no record
     pub consumed: &'a [u8],
-    /// the declaration book the site files each lock container's
-    /// declaration under
-    pub book: &'a DeclarationBook,
     /// the log's genesis entry link: the null link while the log has none
     pub genesis_link: &'a Multihash,
 }
@@ -363,10 +358,11 @@ pub struct GateOutcome {
 ///    its proof role, and verifies; the verified coverage joins by key
 ///    path, and no verified container reuses a one-time position the
 ///    committed record already holds;
-/// 4. the per-path publication and authorization duties hold;
-/// 5. an entry that changes the log's root lock containers installs its
-///    root lock container, whose declaration the declaration book files
-///    with the root declaration pattern.
+/// 4. the per-path publication duty holds, and the entry carries the
+///    authorization material its own lock containers verify at the
+///    `/proofs/entry/` name;
+/// 5. the root path carries exactly one lock container, and its family
+///    payload frames a verifier program that decodes.
 ///
 /// # Errors
 ///
@@ -387,7 +383,6 @@ pub fn gate(entry: &Entry, inputs: &ProposalInputs<'_>) -> Result<GateOutcome, E
     }
 
     // the verified-coverage state of the evidence sweep, keyed by path
-    let mut authorized_paths: BTreeSet<String> = BTreeSet::new();
     let mut covered_publications: BTreeSet<String> = BTreeSet::new();
 
     for (name, blob) in &entry.proofs {
@@ -438,7 +433,6 @@ pub fn gate(entry: &Entry, inputs: &ProposalInputs<'_>) -> Result<GateOutcome, E
                 // with the site's record
                 if let Some(record) = targets.target(path) {
                     verify_and_merge(&container, record, name, &mut committed)?;
-                    authorized_paths.insert(path.to_string());
                 } else {
                     let record = targets.foreign(path);
                     verify_and_merge(&container, &record, name, &mut committed)?;
@@ -465,73 +459,53 @@ pub fn gate(entry: &Entry, inputs: &ProposalInputs<'_>) -> Result<GateOutcome, E
             return Err(ProposalError::MissingKeyPublication { key: path.clone() }.into());
         }
     }
-    // the authorization duty: every affected path carries a verified
-    // context-attributed authorization container
-    for path in targets.targets.keys() {
-        if !authorized_paths.contains(path) {
-            return Err(ProposalError::MissingAuthorization { path: path.clone() }.into());
-        }
+    // the authorization duty: the entry carries the authorization material
+    // its own lock containers verify at the /proofs/entry/ name; the pairing
+    // runs name the real verdict, and an empty blob carries no material
+    if entry.proofs.get("entry/").is_none_or(Vec::is_empty) {
+        return Err(ProposalError::MissingEntryAuthorization.into());
     }
 
-    // the root-pattern rule: the genesis entry, or an entry whose lock
-    // containers differ from the governing set, installs a new lock
-    // container set for the log's root. A lock container that names no key
-    // path through its context attribute, or names the root path, is a
-    // root lock container; a container that names another path is a
-    // path-scoped companion of the root set. The root path carries exactly
-    // one lock container, and its declaration — the book's own structural
-    // validation, not a digest comparison — carries the root pattern: the
-    // ordered coverage contract through the two mandatory slots, with the
-    // extensions of the later check positions admitted
-    let changes_root =
-        entry.seqno().as_u64() == 0 || entry.locks.as_slice() != inputs.governing_locks;
-    if changes_root {
-        let root_locks: Vec<(usize, &Multiproof)> = entry
-            .locks
-            .iter()
-            .enumerate()
-            .filter(|(_, lock)| {
-                lock.attributes
-                    .get(&AttrId::Context)
-                    .is_none_or(|value| value.as_slice() == b"/")
-            })
-            .collect();
-        match root_locks.as_slice() {
-            [] => {
-                return Err(ProposalError::RootPattern {
-                    msg: "a proposal that changes the root path installs no root lock container: \
-                          the genesis entry installs the root pattern, and a lock change \
-                          reinstalls it"
-                        .to_string(),
+    // the root lock rules: the root path carries exactly one lock container,
+    // and the rules decode the framed program the lock carries: a lock that
+    // frames no program, or whose framed program fails to decode, rejects
+    // with the named root-pattern error
+    let root_locks: Vec<(usize, &Multiproof)> = entry
+        .locks
+        .iter()
+        .enumerate()
+        .filter(|(_, lock)| {
+            lock.attributes
+                .get(&AttrId::Context)
+                .is_none_or(|value| value.as_slice() == b"/")
+        })
+        .collect();
+    match root_locks.as_slice() {
+        [] => {
+            return Err(ProposalError::RootPattern {
+                msg: "the log's root path carries exactly one lock container, and the entry's \
+                      locks name none of them as the root lock"
+                    .to_string(),
+            }
+            .into());
+        }
+        [(position, lock)] => {
+            container::decode_verifier_payload(lock.payload()).map_err(|error| {
+                ProposalError::RootPattern {
+                    msg: format!(
+                        "the root lock container at position {position} frames no decodable \
+                         verifier program: {error}"
+                    ),
                 }
-                .into());
+            })?;
+        }
+        _ => {
+            return Err(ProposalError::RootPattern {
+                msg: "the log's root path carries exactly one lock container; a path-scoped \
+                      companion names its path through the context attribute"
+                    .to_string(),
             }
-            [(position, lock)] => {
-                let bytes = Vec::from((*lock).clone());
-                let declaration =
-                    inputs
-                        .book
-                        .get(&bytes)
-                        .ok_or_else(|| ProposalError::RootPattern {
-                            msg: format!(
-                                "root lock container at position {position} is not filed in the \
-                            declaration book"
-                            ),
-                        })?;
-                declaration.validate_root_pattern().map_err(|error| {
-                    ProposalError::RootPattern {
-                        msg: error.to_string(),
-                    }
-                })?;
-            }
-            _ => {
-                return Err(ProposalError::RootPattern {
-                    msg: "the log's root path carries exactly one lock container; a path-scoped \
-                          companion names its path through the context attribute"
-                        .to_string(),
-                }
-                .into());
-            }
+            .into());
         }
     }
 
@@ -594,7 +568,7 @@ mod tests {
     use super::*;
     use crate::container::{build_unlock, canonical_verifier_program, seal_lock};
     use multi_key::{Multikey, ViewBuilder as MultikeyViewBuilder};
-    use multi_proof::{create_key_publication_pop, Declaration};
+    use multi_proof::create_key_publication_pop;
     use multi_trait::Null as _;
     use multi_util::CodecInfo as _;
 
@@ -669,21 +643,51 @@ mod tests {
         Vlad::default()
     }
 
-    /// a lock container of the gate tests that installs no root lock
+    /// a lock container of the gate tests that frames no verifier program
     ///
     /// The fixture is the crate's own test container: a structural container
-    /// whose bytes no test needs to verify, distinguished by its comment.
-    fn foreign_lock() -> Multiproof {
-        crate::container::test_container("foreign-lock")
+    /// whose family payload no program decode admits, distinguished by its
+    /// comment. The root lock rules reject a root lock that frames it.
+    fn programless_lock() -> Multiproof {
+        container::test_container("programless-lock")
     }
 
     /// the root lock container of the gate tests
+    ///
+    /// The fixture seals the crate's canonical verifier program, so the
+    /// lock's family payload frames a verifier program the root lock rules
+    /// decode, and the lock carries no context attribute, which names it as
+    /// the root lock.
     fn root_lock() -> Multiproof {
-        crate::container::test_container("root-lock")
+        seal_lock(
+            &canonical_verifier_program(),
+            "ml-dsa-65-v1",
+            &fixture_root_position(),
+            None,
+            Some("root-lock"),
+        )
+        .unwrap()
+    }
+
+    /// the fixed position the lock fixtures seal over
+    fn fixture_root_position() -> multi_proof::PositionContext {
+        let staged = fixture_entry(
+            &[],
+            &[],
+            SeqNo::FIRST,
+            &Multihash::default(),
+            &Multihash::default(),
+        );
+        fixture_position(&staged, &Multihash::default())
     }
 
     /// a current-version entry with the ops, locks, seqno, prev link, and
     /// lipmaa link of the gate tests
+    ///
+    /// The build's proof closure carries the entry's own authorization
+    /// material at the `/proofs/entry/` name, so every gated fixture passes
+    /// the authorization-material duty, and the tests that stress the duty
+    /// build their entries without the marker.
     fn fixture_entry(
         ops: &[Op],
         locks: &[Multiproof],
@@ -699,9 +703,17 @@ mod tests {
             .with_ops(ops)
             .with_locks(locks)
             .with_unlock(&Multiproof::null())
-            .try_build(|_| Ok(BTreeMap::new()))
+            .try_build(|_| {
+                Ok(BTreeMap::from([(
+                    String::from("entry/"),
+                    ENTRY_MATERIAL.to_vec(),
+                )]))
+            })
             .unwrap()
     }
+
+    /// the authorization material marker of the gated fixtures
+    const ENTRY_MATERIAL: &[u8] = b"entry-authorization-material";
 
     /// an entry proof named `name`
     fn with_proof(mut entry: Entry, name: &str, blob: Vec<u8>) -> Entry {
@@ -824,25 +836,10 @@ mod tests {
         Vec::from(pop.proof)
     }
 
-    /// the declaration book that files the root lock container's
-    /// declaration with the root pattern
-    fn root_book() -> DeclarationBook {
-        let mut book = DeclarationBook::new();
-        book.insert(&Vec::from(root_lock()), Declaration::root_pattern());
-        book
-    }
-
     /// the gate inputs of the gate tests
-    fn fixture_inputs<'a>(
-        governing: &'a [Multiproof],
-        consumed: &'a [u8],
-        book: &'a DeclarationBook,
-        genesis_link: &'a Multihash,
-    ) -> ProposalInputs<'a> {
+    fn fixture_inputs<'a>(consumed: &'a [u8], genesis_link: &'a Multihash) -> ProposalInputs<'a> {
         ProposalInputs {
-            governing_locks: governing,
             consumed,
-            book,
             genesis_link,
         }
     }
@@ -850,8 +847,9 @@ mod tests {
     #[test]
     fn test_the_genesis_entry_gates_with_its_duties_covered() {
         // the genesis entry publishes a key and touches a path; its root
-        // lock container is filed with the root pattern, and its verified
-        // authorization and publication containers cover both duties
+        // lock container frames a verifier program, and its verified
+        // authorization and publication containers cover the publication
+        // duty while the entry carries its authorization material
         let (secret, public) = ml_dsa_65_keypair();
         let genesis_link = Multihash::default();
         let path = "/unit/published-path";
@@ -874,29 +872,24 @@ mod tests {
             "publication",
             publication,
         );
-        let book = root_book();
-        let governing: Vec<Multiproof> = Vec::new();
-        let inputs = fixture_inputs(&governing, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         let outcome = gate(&entry, &inputs).unwrap();
         assert_eq!(outcome.consumed_one_time, SignStateGuard::new().export());
     }
 
     #[test]
-    fn test_a_lock_installation_without_the_pattern_fails() {
-        // a non-genesis entry that installs a root lock container resolves
-        // the container's declaration in the book: the empty book rejects it
-        let locks = vec![root_lock()];
-        let governing = vec![foreign_lock()];
+    fn test_an_entry_whose_locks_name_no_root_lock_rejects() {
+        // the root path carries exactly one lock container: an entry whose
+        // locks name no root lock rejects with the named root-pattern error
         let entry = fixture_entry(
             &[],
-            &locks,
+            &[],
             SeqNo::new(1),
             &Multihash::default(),
             &Multihash::default(),
         );
-        let book = DeclarationBook::new();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&governing, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         assert!(matches!(
             gate(&entry, &inputs),
             Err(Error::Proposal(ProposalError::RootPattern { .. }))
@@ -904,11 +897,11 @@ mod tests {
     }
 
     #[test]
-    fn test_a_lock_installation_with_the_pattern_passes() {
-        // the same installation over a book that files the root lock
-        // container's declaration with the root pattern gates clean
-        let locks = vec![root_lock()];
-        let governing = vec![foreign_lock()];
+    fn test_a_root_lock_that_frames_no_program_rejects() {
+        // the root lock rules decode the framed program: a root lock whose
+        // family payload frames no verifier program rejects with the named
+        // root-pattern error
+        let locks = vec![programless_lock()];
         let entry = fixture_entry(
             &[],
             &locks,
@@ -916,32 +909,56 @@ mod tests {
             &Multihash::default(),
             &Multihash::default(),
         );
-        let book = root_book();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&governing, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
+        assert!(matches!(
+            gate(&entry, &inputs),
+            Err(Error::Proposal(ProposalError::RootPattern { .. }))
+        ));
+    }
+
+    #[test]
+    fn test_an_entry_whose_root_lock_frames_a_program_gates_clean() {
+        // an entry whose single root lock frames a verifier program and
+        // which carries its authorization material gates clean over no
+        // carried evidence containers
+        let locks = vec![root_lock()];
+        let entry = fixture_entry(
+            &[],
+            &locks,
+            SeqNo::new(1),
+            &Multihash::default(),
+            &Multihash::default(),
+        );
+        let genesis_link = Multihash::default();
+        let inputs = fixture_inputs(&[], &genesis_link);
         gate(&entry, &inputs).unwrap();
     }
 
     #[test]
-    fn test_an_affected_path_demands_authorization() {
-        // an entry that touches a path without a verified authorization
-        // container fails the authorization duty
-        let locks = vec![foreign_lock()];
-        let ops = vec![Op::Noop(Key::try_from("/unit/affected").unwrap())];
-        let entry = fixture_entry(
-            &ops,
-            &locks,
-            SeqNo::new(3),
-            &Multihash::default(),
-            &Multihash::default(),
-        );
-        let book = DeclarationBook::new();
+    fn test_an_entry_without_the_entry_material_fails() {
+        // the entry carries the authorization material its own lock
+        // containers verify at the /proofs/entry/ name: an entry that names
+        // no material, and an entry whose material blob is empty, fail the
+        // duty with the named error
+        let materialized = entry::Builder::default()
+            .with_vlad(&fixture_vlad())
+            .with_seqno(SeqNo::new(1))
+            .with_ops(&[])
+            .with_locks(std::slice::from_ref(&root_lock()))
+            .with_unlock(&Multiproof::null())
+            .try_build(|_| Ok(BTreeMap::new()))
+            .unwrap();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         assert!(matches!(
-            gate(&entry, &inputs),
-            Err(Error::Proposal(ProposalError::MissingAuthorization { path }))
-                if path == "/unit/affected"
+            gate(&materialized, &inputs),
+            Err(Error::Proposal(ProposalError::MissingEntryAuthorization))
+        ));
+        let empty = with_proof(materialized, "entry/", Vec::new());
+        assert!(matches!(
+            gate(&empty, &inputs),
+            Err(Error::Proposal(ProposalError::MissingEntryAuthorization))
         ));
     }
 
@@ -955,7 +972,7 @@ mod tests {
             Key::try_from(path).unwrap(),
             Value::Data(Vec::from(public.clone())),
         )];
-        let locks = vec![foreign_lock()];
+        let locks = vec![root_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -965,9 +982,8 @@ mod tests {
         );
         let authorization = authorization_pop(&secret, &entry, &Multihash::default(), path);
         let entry = with_proof(entry, "authorization", authorization);
-        let book = DeclarationBook::new();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         assert!(matches!(
             gate(&entry, &inputs),
             Err(Error::Proposal(ProposalError::MissingKeyPublication { key }))
@@ -980,8 +996,8 @@ mod tests {
         // publication evidence while the entry publishes nothing names the
         // unpublished key the container proves
         let (secret, public) = ml_dsa_65_keypair();
-        let locks = vec![foreign_lock()];
         let ops = vec![Op::Noop(Key::try_from("/unit/noop").unwrap())];
+        let locks = vec![root_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -996,9 +1012,8 @@ mod tests {
             "/unit/published-path",
         );
         let entry = with_proof(entry, "publication", blob);
-        let book = DeclarationBook::new();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         let key = lower_hex(&Vec::from(public.clone()));
         assert!(matches!(
             gate(&entry, &inputs),
@@ -1017,7 +1032,7 @@ mod tests {
             Key::try_from(path).unwrap(),
             Value::Data(Vec::from(public.clone())),
         )];
-        let locks = vec![foreign_lock()];
+        let locks = vec![root_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -1031,9 +1046,8 @@ mod tests {
             create_key_publication_pop(&secret, "ml-dsa-65-v1", path.as_bytes(), &foreign).unwrap();
         let blob = Vec::from(pop.proof);
         let entry = with_proof(entry, "publication", blob);
-        let book = DeclarationBook::new();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         assert!(matches!(
             gate(&entry, &inputs),
             Err(Error::Proposal(ProposalError::UnverifiedEvidence { name, .. }))
@@ -1053,7 +1067,7 @@ mod tests {
             Key::try_from(path).unwrap(),
             Value::Data(Vec::from(public.clone())),
         )];
-        let locks = vec![foreign_lock()];
+        let locks = vec![root_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -1073,9 +1087,8 @@ mod tests {
             "publication",
             publication,
         );
-        let book = DeclarationBook::new();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         let outcome = gate(&entry, &inputs).unwrap();
         assert_eq!(outcome.consumed_one_time, SignStateGuard::new().export());
     }
@@ -1096,7 +1109,7 @@ mod tests {
             Key::try_from(path).unwrap(),
             Value::Data(Vec::from(public.clone())),
         )];
-        let locks = vec![foreign_lock()];
+        let locks = vec![root_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -1111,9 +1124,8 @@ mod tests {
             "publication",
             publication,
         );
-        let book = DeclarationBook::new();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&locks, &consumed, &book, &genesis_link);
+        let inputs = fixture_inputs(&consumed, &genesis_link);
         let outcome = gate(&entry, &inputs).unwrap();
         assert_eq!(outcome.consumed_one_time, consumed);
     }
@@ -1137,7 +1149,7 @@ mod tests {
                 Value::Data(Vec::from(second_public.clone())),
             ),
         ];
-        let locks = vec![foreign_lock()];
+        let locks = vec![root_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -1166,9 +1178,8 @@ mod tests {
             "two-publication",
             second_publication,
         );
-        let book = DeclarationBook::new();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         gate(&entry, &inputs).unwrap();
     }
 
@@ -1190,7 +1201,7 @@ mod tests {
                 Value::Data(Vec::from(second_public.clone())),
             ),
         ];
-        let locks = vec![foreign_lock()];
+        let locks = vec![root_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -1213,9 +1224,8 @@ mod tests {
             "one-publication",
             first_publication,
         );
-        let book = DeclarationBook::new();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         assert!(matches!(
             gate(&entry, &inputs),
             Err(Error::Proposal(ProposalError::MissingKeyPublication { key }))
@@ -1241,7 +1251,7 @@ mod tests {
             ),
             Op::Noop(Key::try_from("/unit/noop").unwrap()),
         ];
-        let locks = vec![root_lock(), foreign_lock()];
+        let locks = vec![root_lock(), programless_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -1279,7 +1289,7 @@ mod tests {
             Op::Noop(Key::try_from("/unit/noop").unwrap()),
             Op::Update(Key::try_from("/unit/two").unwrap(), Value::Data(vec![0x02])),
         ];
-        let locks = vec![foreign_lock()];
+        let locks = vec![programless_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -1322,7 +1332,7 @@ mod tests {
             Op::Update(Key::try_from("/unit/one").unwrap(), Value::Data(vec![0x01])),
             Op::Update(Key::try_from("/unit/one").unwrap(), Value::Data(vec![0x02])),
         ];
-        let locks = vec![foreign_lock()];
+        let locks = vec![programless_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -1343,7 +1353,7 @@ mod tests {
         // material and the reused position
         let (secret, _) = lamport_merkle_keypair();
         let ops = vec![Op::Noop(Key::try_from("/unit/affected").unwrap())];
-        let locks = vec![foreign_lock()];
+        let locks = vec![root_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -1358,13 +1368,12 @@ mod tests {
             "/unit/affected",
         );
         let entry = with_proof(entry, "authorization", Vec::from(pop));
-        let book = DeclarationBook::new();
         let genesis_link = Multihash::default();
 
         // the first run admits the proposal and reports the consumption the
         // stateful container produced: the record carries the leaf the
         // container consumed
-        let first = fixture_inputs(&locks, &[], &book, &genesis_link);
+        let first = fixture_inputs(&[], &genesis_link);
         let outcome = gate(&entry, &first).unwrap();
         assert_ne!(outcome.consumed_one_time, Vec::<u8>::new());
         let pairs = guard_pairs(&outcome.consumed_one_time).unwrap();
@@ -1374,77 +1383,13 @@ mod tests {
 
         // the second run over the same container rejects the reuse of the
         // recorded position and names the key's material
-        let second = fixture_inputs(&locks, &outcome.consumed_one_time, &book, &genesis_link);
+        let second = fixture_inputs(&outcome.consumed_one_time, &genesis_link);
         assert!(matches!(
             gate(&entry, &second),
             Err(Error::Proposal(ProposalError::ReusedOneTimePosition {
                 key: named,
                 position
             })) if named == lower_hex(&key) && position == 0
-        ));
-    }
-
-    #[test]
-    fn test_each_affected_path_demands_its_own_authorization() {
-        // an entry that touches two paths carries one context-bound
-        // authorization container per path: both duties cover
-        let (secret, _) = ml_dsa_65_keypair();
-        let first = "/unit/one";
-        let second = "/unit/two";
-        let ops = vec![
-            Op::Noop(Key::try_from(first).unwrap()),
-            Op::Noop(Key::try_from(second).unwrap()),
-        ];
-        let locks = vec![foreign_lock()];
-        let entry = fixture_entry(
-            &ops,
-            &locks,
-            SeqNo::new(3),
-            &Multihash::default(),
-            &Multihash::default(),
-        );
-        let first_authorization = authorization_pop(&secret, &entry, &Multihash::default(), first);
-        let second_authorization =
-            authorization_pop(&secret, &entry, &Multihash::default(), second);
-        let entry = with_proof(
-            with_proof(entry, "one-authorization", first_authorization),
-            "two-authorization",
-            second_authorization,
-        );
-        let book = DeclarationBook::new();
-        let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
-        gate(&entry, &inputs).unwrap();
-    }
-
-    #[test]
-    fn test_a_second_affected_path_without_authorization_fails() {
-        // the same two-path entry with only the first path's authorization
-        // container fails the authorization duty at the second path
-        let (secret, _) = ml_dsa_65_keypair();
-        let first = "/unit/one";
-        let second = "/unit/two";
-        let ops = vec![
-            Op::Noop(Key::try_from(first).unwrap()),
-            Op::Noop(Key::try_from(second).unwrap()),
-        ];
-        let locks = vec![foreign_lock()];
-        let entry = fixture_entry(
-            &ops,
-            &locks,
-            SeqNo::new(3),
-            &Multihash::default(),
-            &Multihash::default(),
-        );
-        let first_authorization = authorization_pop(&secret, &entry, &Multihash::default(), first);
-        let entry = with_proof(entry, "one-authorization", first_authorization);
-        let book = DeclarationBook::new();
-        let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
-        assert!(matches!(
-            gate(&entry, &inputs),
-            Err(Error::Proposal(ProposalError::MissingAuthorization { path }))
-                if path == second
         ));
     }
 
@@ -1459,7 +1404,7 @@ mod tests {
             Key::try_from(path).unwrap(),
             Value::Data(Vec::from(public.clone())),
         )];
-        let locks = vec![foreign_lock()];
+        let locks = vec![root_lock()];
         let entry = fixture_entry(
             &ops,
             &locks,
@@ -1467,16 +1412,15 @@ mod tests {
             &Multihash::default(),
             &Multihash::default(),
         );
-        let pop = build_unlock(
+        let pop = multi_proof::create_authorization_pop(
             &secret,
             "ml-dsa-65-v1",
             &fixture_position(&entry, &Multihash::default()),
         )
         .unwrap();
         let entry = with_proof(entry, "authorization", Vec::from(pop.proof));
-        let book = DeclarationBook::new();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         assert!(matches!(
             gate(&entry, &inputs),
             Err(Error::Proposal(ProposalError::UnattributedEvidence { name }))
@@ -1488,14 +1432,10 @@ mod tests {
     fn test_a_foreign_context_container_rides_and_merges() {
         // an authorization container whose context names a path the entry
         // does not affect verifies against the foreign record of the same
-        // convention and rides: the first run admits it over an entry that
-        // affects nothing, and the consumption its verification performed
-        // merges with the site's record; the second run shows the same
-        // container covers nothing, so a touched path still misses
-        // authorization
+        // convention and rides: it covers nothing, and the consumption its
+        // verification performed merges with the site's record
         let (secret, _) = lamport_merkle_keypair();
-        let locks = vec![foreign_lock()];
-        let book = DeclarationBook::new();
+        let locks = vec![root_lock()];
         let genesis_link = Multihash::default();
         let rides_entry = fixture_entry(
             &[],
@@ -1511,42 +1451,17 @@ mod tests {
             "/unit/foreign",
         );
         let rides_entry = with_proof(rides_entry, "foreign-authorization", Vec::from(rides_pop));
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         let outcome = gate(&rides_entry, &inputs).unwrap();
         assert_ne!(outcome.consumed_one_time, Vec::<u8>::new());
-
-        let touched_entry = fixture_entry(
-            &[Op::Noop(Key::try_from("/unit/affected").unwrap())],
-            &locks,
-            SeqNo::new(3),
-            &Multihash::default(),
-            &Multihash::default(),
-        );
-        let touched_pop = context_authorization_pop(
-            &secret,
-            "lamport-merkle-blake3-256-v1",
-            &fixture_position(&touched_entry, &genesis_link),
-            "/unit/foreign",
-        );
-        let touched_entry = with_proof(
-            touched_entry,
-            "foreign-authorization",
-            Vec::from(touched_pop),
-        );
-        let inputs = fixture_inputs(&locks, &[], &book, &genesis_link);
-        assert!(matches!(
-            gate(&touched_entry, &inputs),
-            Err(Error::Proposal(ProposalError::MissingAuthorization { path }))
-                if path == "/unit/affected"
-        ));
     }
 
     #[test]
-    fn test_the_canonical_lock_seals_and_the_gate_files_it() {
+    fn test_the_canonical_lock_seals_and_its_genesis_gates() {
         // the crate's own lock fixture flow: a genesis entry stages, the
         // canonical lock seals over the staged position, the unlock seals
-        // over the same position, and the rebuilt entry gates clean over a
-        // book that files the lock's declaration with the root pattern
+        // over the same position, and the rebuilt entry around both carries
+        // its authorization material and gates clean
         let (secret, public) = ml_dsa_65_keypair();
         let path = "/unit/published-path";
         let ops = vec![Op::Update(
@@ -1560,25 +1475,29 @@ mod tests {
             .with_unlock(&Multiproof::null())
             .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
-        let position = proposal_position(&staged, &staged.vlad(), &Multihash::default())
-            .unwrap()
-            .position();
+        let update = proposal_position(&staged, &staged.vlad(), &Multihash::default()).unwrap();
         let lock = seal_lock(
             &canonical_verifier_program(),
             "ml-dsa-65-v1",
-            &position,
+            &update.position(),
             None,
             None,
         )
         .unwrap();
-        let unlock = build_unlock(&secret, "ml-dsa-65-v1", &position).unwrap();
+        let unlock =
+            build_unlock(&secret, &lock, &update, &multi_proof::SuppliedValues::new()).unwrap();
         let genesis = entry::Builder::default()
             .with_vlad(&fixture_vlad())
             .with_seqno(SeqNo::FIRST)
             .with_ops(&ops)
             .with_locks(std::slice::from_ref(&lock))
-            .with_unlock(&unlock.proof)
-            .try_build(|_| Ok(BTreeMap::new()))
+            .with_unlock(&unlock.unlock)
+            .try_build(|_| {
+                Ok(BTreeMap::from([(
+                    String::from("entry/"),
+                    unlock.material.clone(),
+                )]))
+            })
             .unwrap();
         let authorization = authorization_pop(&secret, &genesis, &Multihash::default(), path);
         let publication = publication_pop(&secret, &genesis, &Multihash::default(), path);
@@ -1587,12 +1506,8 @@ mod tests {
             "publication",
             publication,
         );
-        let mut book = root_book();
-        let lock_key = Vec::from(lock.clone());
-        book.insert(&lock_key, Declaration::root_pattern());
-        let governing: Vec<Multiproof> = Vec::new();
         let genesis_link = Multihash::default();
-        let inputs = fixture_inputs(&governing, &[], &book, &genesis_link);
+        let inputs = fixture_inputs(&[], &genesis_link);
         gate(&genesis, &inputs).unwrap();
     }
 }

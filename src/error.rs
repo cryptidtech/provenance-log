@@ -306,19 +306,26 @@ pub enum LogError {
     /// The unlock container carries no prover role
     ///
     /// An unlock container is an explicit prover-role statement container:
-    /// its family payload carries the proof material the family
-    /// verification consumes, and a container whose role names another
-    /// side rejects closed.
+    /// its family payload frames the pairing's push-only prover program,
+    /// and a container whose role names another side rejects closed.
     #[error("the unlock container carries no prover role")]
     NotProverContainer,
     /// The lock container's family payload frames no program
     ///
-    /// The framed verifier program payload of a lock container carries one
-    /// varbytes field over the program's canonical wire bytes; a payload
-    /// that carries no varbytes field, a field whose bytes decode to no
-    /// program, or trailing payload bytes rejects closed.
+    /// The framed verifier program payload of a lock container carries the
+    /// program's canonical wire bytes; a payload whose bytes decode to no
+    /// program, or whose program carries another role, rejects closed.
     #[error("the lock container's family payload frames no program")]
     InvalidVerifierProgram,
+    /// The unlock container's family payload frames no push-only program
+    ///
+    /// The framed prover program payload of an unlock container carries
+    /// the program's canonical wire bytes; a payload whose bytes decode to
+    /// no program, a program whose role carries the verifier side, and a
+    /// program whose steps carry an instruction outside the push steps all
+    /// reject closed.
+    #[error("the unlock container's family payload frames no push-only program")]
+    InvalidProverProgram,
     /// The program run rejected
     ///
     /// The executor's reason rides the message: a run fails on an
@@ -347,9 +354,9 @@ pub enum OpError {
 ///
 /// The gate of the provenance-log specification runs before a proposal
 /// enters a log: its evidence containers must verify, the containers must
-/// cover the paths the entry touches and the keys it publishes, and an
-/// entry that changes the log's root lock containers must install them with
-/// the root declaration pattern. Each variant names the duty the proposal
+/// cover the keys it publishes, the entry must carry the authorization
+/// material its own lock containers verify, and its root lock containers
+/// must carry the root lock rules. Each variant names the duty the proposal
 /// failed.
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -387,17 +394,6 @@ pub enum ProposalError {
         name: String,
         /// The verification failure
         msg: String,
-    },
-
-    /// An affected key path carries no verified authorization evidence
-    ///
-    /// **Recovery**: attach one authorization container that names the path
-    /// through its context attribute and verifies against the pending
-    /// entry's position values.
-    #[error("path {path} carries no verified authorization evidence")]
-    MissingAuthorization {
-        /// The affected path the entry touches without coverage
-        path: String,
     },
 
     /// A published key carries no verified publication evidence
@@ -447,12 +443,25 @@ pub enum ProposalError {
         position: u64,
     },
 
-    /// The entry changes the log's root lock containers without carrying the
-    /// root declaration pattern
+    /// The entry carries no `/proofs/entry/` authorization material
     ///
-    /// **Recovery**: file the entry's root lock containers' declarations in
-    /// the declaration book under the root pattern before the proposal runs.
-    #[error("the root lock containers do not carry the root declaration pattern: {msg}")]
+    /// Every entry's own lock containers verify the authorization material
+    /// the proofs map carries at the `/proofs/entry/` name; an entry
+    /// without the material gives its lock runs nothing to verify.
+    ///
+    /// **Recovery**: attach the authorization material the entry's lock
+    /// programs push and verify at the `/proofs/entry/` name.
+    #[error("the entry carries no authorization material at /proofs/entry/")]
+    MissingEntryAuthorization,
+
+    /// The entry's root lock containers do not carry the root lock rules
+    ///
+    /// The root path carries exactly one lock container, and the lock
+    /// frames a verifier program that decodes.
+    ///
+    /// **Recovery**: carry exactly one root lock container whose family
+    /// payload frames a decodable verifier program.
+    #[error("the entry's root lock containers do not carry the root lock rules: {msg}")]
     RootPattern {
         /// The rule failure
         msg: String,

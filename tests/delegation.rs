@@ -2,6 +2,7 @@
     clippy::needless_collect,
     clippy::unnecessary_wraps,
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     clippy::match_same_arms
 )]
 // SPDX-License-Identifier: Apache-2.0
@@ -9,26 +10,26 @@
 //!
 //! The container model's delegation flows: a log's root lock governs every
 //! entry the root state's key signs, and a path-scoped companion lock
-//! serves one branch's state key. An entry whose unlock binds its own
-//! published path through the context attribute pairs through the
-//! companion whose program resolves that branch's key, and a signer the
-//! branch does not publish loses on every governing container. The gate's
-//! blob duty proves the statement over the affected path's target record,
-//! and the replay binds the branch identity through the governing
-//! containers' state resolutions.
+//! serves one branch's state key. An unlock minted over a companion
+//! carries the companion's context attribute, so the entry it authorizes
+//! publishes at the branch path the companion governs, and a signer the
+//! branch does not publish loses on every governing container. The gate
+//! admits the branch's proposal over the entry's own authorization
+//! material, and the replay binds the branch identity through the winning
+//! companion's state resolution.
 
 mod common;
 
 use common::{
-    build_entry, build_genesis, companion_lock, create_test_key, create_test_vlad,
-    get_key_update_op, proposed_position, test_key, SUITE,
+    build_entry, build_entry_with_authorization, build_genesis, companion_lock, create_test_key,
+    create_test_vlad, entry_proofs, get_key_update_op, proposed_position, test_key,
 };
 use multi_hash::Multihash;
 use multi_key::Multikey;
-use multi_proof::Multiproof;
+use multi_proof::{Multiproof, SuppliedValues};
+use multi_trait::Null as _;
 use multi_vlad::Vlad;
-use provenance_log::{container, entry, log, Entry, Key, Op, SeqNo, Value};
-use std::collections::BTreeMap;
+use provenance_log::{container, entry, log, proposal_position, Entry, Key, Op, SeqNo, Value};
 
 #[test]
 fn test_delegation_basic_flow() {
@@ -40,7 +41,7 @@ fn test_delegation_basic_flow() {
         get_key_update_op("/vlad/key", &root),
         get_key_update_op("/keys/primary", &root),
     ];
-    let (first_lock, e1) = build_genesis(&vlad, &ops, &root, SUITE, "delegation");
+    let (first_lock, e1) = build_genesis(&vlad, &ops, &root);
     let genesis_link = e1.address();
 
     // Entries 2 and 3: the root key signs work on delegated branches too,
@@ -56,7 +57,6 @@ fn test_delegation_basic_flow() {
         )],
         std::slice::from_ref(&first_lock),
         &root,
-        SUITE,
     );
 
     let e3 = build_entry(
@@ -70,12 +70,10 @@ fn test_delegation_basic_flow() {
         )],
         std::slice::from_ref(&first_lock),
         &root,
-        SUITE,
     );
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .append_entry(&e2)
         .append_entry(&e3)
@@ -93,13 +91,18 @@ fn test_delegation_basic_flow() {
 }
 
 /// The genesis of a delegated log: the root key at the canonical state
-/// path, the branch's key at its own path, and the root lock plus the
-/// branch's path-scoped companion
+/// path, the branch's key at its own path, and the log's first lock plus
+/// the branch's path-scoped companion
+///
+/// The first lock is the verifier container the vlad's mint signed, and
+/// the companion seals over the staged genesis position: neither the
+/// entry's locks nor its unlock ride the position's content bytes, so the
+/// companion and the unlock's mint bind the composition the replay
+/// recomposes for the real entry.
 fn delegated_genesis(
     vlad: &Vlad,
     admin_key: &Multikey,
     root: &Multikey,
-    comment: &str,
 ) -> (Multiproof, Multiproof, Entry) {
     let genesis_link = Multihash::default();
     let ops = [
@@ -107,17 +110,26 @@ fn delegated_genesis(
         get_key_update_op("/keys/primary", root),
         get_key_update_op("/admin/pubkey", admin_key),
     ];
-    let position = proposed_position(vlad, 0, None, &genesis_link, &ops, &[]);
-    let first_lock = container::first_lock(SUITE, &position, comment).unwrap();
-    let admin_lock = companion_lock("/admin/pubkey", SUITE, &position, "admin companion");
-    let unlock = container::build_unlock(root, SUITE, &position).unwrap();
+    let first_lock = container::first_lock(vlad).unwrap();
+    let staged = entry::Builder::default()
+        .with_vlad(vlad)
+        .with_seqno(SeqNo::FIRST)
+        .with_ops(&ops)
+        .with_unlock(&Multiproof::null())
+        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        .unwrap();
+    let update = proposal_position(&staged, vlad, &genesis_link).unwrap();
+    let admin_lock = companion_lock("/admin/pubkey", &update.position(), "admin companion");
+    let locks = [first_lock.clone(), admin_lock.clone()];
+    let unlock =
+        container::build_unlock(root, &first_lock, &update, &SuppliedValues::new()).unwrap();
     let genesis = entry::Builder::default()
         .with_vlad(vlad)
         .with_seqno(SeqNo::FIRST)
         .with_ops(&ops)
-        .with_locks(&[first_lock.clone(), admin_lock.clone()])
-        .with_unlock(&unlock.proof)
-        .try_build(|_| Ok(BTreeMap::new()))
+        .with_locks(&locks)
+        .with_unlock(&unlock.unlock)
+        .try_build(|_| Ok(entry_proofs(&unlock.material)))
         .unwrap();
     (first_lock, admin_lock, genesis)
 }
@@ -129,50 +141,40 @@ fn test_delegation_prevents_cross_branch_modification() {
     let stranger = test_key(0x22);
     let vlad = create_test_vlad(&root);
 
-    let (first_lock, admin_lock, e1) = delegated_genesis(&vlad, &admin, &root, "cross branch");
+    let (first_lock, admin_lock, e1) = delegated_genesis(&vlad, &admin, &root);
     let genesis_link = e1.address();
-    let governing = [first_lock.clone(), admin_lock];
+    let governing = [first_lock, admin_lock];
 
-    // Entry 2: the branch's own key modifies its branch. The root lock's
-    // resolution compares the unlock's key with the root state path's key
+    // Entry 2: the branch's own key speaks for its branch. The unlock
+    // mints over the branch companion, so it carries the branch path as
+    // its context. The root lock's resolution binds the root state's key
     // and rejects; the companion's resolution serves the branch's key and
     // wins
-    let e2 = common::build_entry_with_authorization(
+    let e2 = build_entry_with_authorization(
         &vlad,
         1,
         Some(&genesis_link),
         &genesis_link,
-        &[Op::Update(
-            Key::try_from("/admin/policy").unwrap(),
-            Value::Str("admin v1".to_string()),
-        )],
+        &[Op::Noop(Key::try_from("/admin/pubkey").unwrap())],
         &governing,
         &admin,
-        SUITE,
-        "/admin/policy",
     );
 
     // Entry 3: a signer the branch does not publish tries the same work.
     // Both governing containers' resolutions reject the unlock's key, so
     // the entry reports no winning run
-    let e3 = common::build_entry_with_authorization(
+    let e3 = build_entry_with_authorization(
         &vlad,
         2,
         Some(&e2.address()),
         &genesis_link,
-        &[Op::Update(
-            Key::try_from("/admin/policy").unwrap(),
-            Value::Str("stranger v1".to_string()),
-        )],
+        &[Op::Noop(Key::try_from("/admin/pubkey").unwrap())],
         &governing,
         &stranger,
-        SUITE,
-        "/admin/policy",
     );
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .append_entry(&e2)
         .append_entry(&e3)
@@ -218,63 +220,58 @@ fn test_delegation_hierarchy_chain() {
         get_key_update_op("/level1/level2/pubkey", &level2),
     ];
     let position = proposed_position(&vlad, 0, None, &genesis_link, &ops, &[]);
-    let first_lock = container::first_lock(SUITE, &position, "hierarchy").unwrap();
-    let level1_lock = companion_lock("/level1/pubkey", SUITE, &position, "level 1 companion");
-    let level2_lock = companion_lock(
-        "/level1/level2/pubkey",
-        SUITE,
-        &position,
-        "level 2 companion",
-    );
-    let unlock = container::build_unlock(&root, SUITE, &position).unwrap();
+    let first_lock = container::first_lock(&vlad).unwrap();
+    let level1_lock = companion_lock("/level1/pubkey", &position, "level 1 companion");
+    let level2_lock = companion_lock("/level1/level2/pubkey", &position, "level 2 companion");
+    let staged = entry::Builder::default()
+        .with_vlad(&vlad)
+        .with_seqno(SeqNo::FIRST)
+        .with_ops(&ops)
+        .with_locks(&[first_lock.clone(), level1_lock.clone(), level2_lock.clone()])
+        .with_unlock(&Multiproof::null())
+        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        .unwrap();
+    let update = proposal_position(&staged, &vlad, &genesis_link).unwrap();
+    let unlock =
+        container::build_unlock(&root, &first_lock, &update, &SuppliedValues::new()).unwrap();
     let e1 = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
         .with_ops(&ops)
         .with_locks(&[first_lock.clone(), level1_lock.clone(), level2_lock.clone()])
-        .with_unlock(&unlock.proof)
-        .try_build(|_| Ok(BTreeMap::new()))
+        .with_unlock(&unlock.unlock)
+        .try_build(|_| Ok(entry_proofs(&unlock.material)))
         .unwrap();
     let genesis_link = e1.address();
-    let governing = [first_lock.clone(), level1_lock, level2_lock];
+    let governing = [first_lock, level1_lock, level2_lock];
 
-    // Level 1 modifies its own branch: the root loses, the level 1
-    // companion wins
-    let e2 = common::build_entry_with_authorization(
+    // Level 1 speaks for its own branch: the unlock mints over the level 1
+    // companion, so the root loses and the level 1 companion wins
+    let e2 = build_entry_over(
         &vlad,
         1,
         Some(&genesis_link),
         &genesis_link,
-        &[Op::Update(
-            Key::try_from("/level1/config").unwrap(),
-            Value::Str("config v1".to_string()),
-        )],
+        &[Op::Noop(Key::try_from("/level1/pubkey").unwrap())],
         &governing,
+        1,
         &level1,
-        SUITE,
-        "/level1/config",
     );
 
-    // Level 2 modifies its deeper branch: both shallower containers lose
+    // Level 2 speaks for its deeper branch: both shallower containers lose
     // and the level 2 companion wins
-    let e3 = common::build_entry_with_authorization(
+    let e3 = build_entry_with_authorization(
         &vlad,
         2,
         Some(&e2.address()),
         &genesis_link,
-        &[Op::Update(
-            Key::try_from("/level1/level2/config").unwrap(),
-            Value::Str("config v1".to_string()),
-        )],
+        &[Op::Noop(Key::try_from("/level1/level2/pubkey").unwrap())],
         &governing,
         &level2,
-        SUITE,
-        "/level1/level2/config",
     );
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .append_entry(&e2)
         .append_entry(&e3)
@@ -304,9 +301,9 @@ fn test_delegation_rotation() {
     let admin_new = test_key(0x22);
     let vlad = create_test_vlad(&root);
 
-    let (first_lock, admin_lock, e1) = delegated_genesis(&vlad, &admin_old, &root, "rotation");
+    let (first_lock, admin_lock, e1) = delegated_genesis(&vlad, &admin_old, &root);
     let genesis_link = e1.address();
-    let governing = [first_lock.clone(), admin_lock];
+    let governing = [first_lock, admin_lock];
 
     // Entry 2: the root key rotates the branch's published key. The root
     // signer pairs through the root lock
@@ -318,46 +315,34 @@ fn test_delegation_rotation() {
         &[get_key_update_op("/admin/pubkey", &admin_new)],
         &governing,
         &root,
-        SUITE,
     );
 
     // Entry 3: the rotated key works on its branch
-    let e3 = common::build_entry_with_authorization(
+    let e3 = build_entry_with_authorization(
         &vlad,
         2,
         Some(&e2.address()),
         &genesis_link,
-        &[Op::Update(
-            Key::try_from("/admin/policy").unwrap(),
-            Value::Str("rotated v1".to_string()),
-        )],
+        &[Op::Noop(Key::try_from("/admin/pubkey").unwrap())],
         &governing,
         &admin_new,
-        SUITE,
-        "/admin/policy",
     );
 
     // Entry 4: the stale key's evidence no longer pairs. The root rejects
     // it and the companion resolves the rotated key, so the stale signer
     // finds no winning container
-    let e4 = common::build_entry_with_authorization(
+    let e4 = build_entry_with_authorization(
         &vlad,
         3,
         Some(&e3.address()),
         &genesis_link,
-        &[Op::Update(
-            Key::try_from("/admin/policy").unwrap(),
-            Value::Str("stale v1".to_string()),
-        )],
+        &[Op::Noop(Key::try_from("/admin/pubkey").unwrap())],
         &governing,
         &admin_old,
-        SUITE,
-        "/admin/policy",
     );
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .append_entry(&e2)
         .append_entry(&e3)
@@ -390,48 +375,44 @@ fn test_delegation_gate_accepts_the_branch_authorization() {
     let stranger = test_key(0x22);
     let vlad = create_test_vlad(&root);
 
-    let (first_lock, admin_lock, e1) = delegated_genesis(&vlad, &admin, &root, "gate");
+    let (first_lock, admin_lock, e1) = delegated_genesis(&vlad, &admin, &root);
     let genesis_link = e1.address();
-    let governing = [first_lock.clone(), admin_lock];
+    let governing = [first_lock, admin_lock];
 
     // A log with the genesis admitted
     let mut site = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .try_build()
         .unwrap();
 
-    // The branch's own authorization for a pending entry: the unlock is
-    // the path-attributed authorization whose statement the pairing runs
-    // resolve, and the entry's proofs carry the same container blob for
-    // the affected path. The pending record touches the path with no
-    // update op, so the gate's duties are the authorization alone and the
-    // replay binds the unlock through the companion
-    let ops = [Op::Noop(Key::try_from("/admin/policy").unwrap())];
-    let position = proposed_position(
-        &vlad,
-        1,
-        Some(&genesis_link),
-        &genesis_link,
-        &ops,
-        &governing,
-    );
-    let authorization =
-        container::path_authorization_pop(&admin, SUITE, &position, "/admin/policy").unwrap();
+    // The branch's own authorization for a pending entry: the unlock mints
+    // over the branch companion, and the entry's proofs carry the mint's
+    // authorization material for the gate's duty. The pending record
+    // touches the branch path with no update op, so the gate's duties are
+    // the authorization alone and the replay pairs the unlock through the
+    // companion
+    let ops = [Op::Noop(Key::try_from("/admin/pubkey").unwrap())];
+    let staged = entry::Builder::default()
+        .with_vlad(&vlad)
+        .with_seqno(SeqNo::new(1))
+        .with_prev(&genesis_link)
+        .with_ops(&ops)
+        .with_locks(&governing)
+        .with_unlock(&Multiproof::null())
+        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        .unwrap();
+    let update = proposal_position(&staged, &vlad, &genesis_link).unwrap();
+    let unlock =
+        container::build_unlock(&admin, &governing[1], &update, &SuppliedValues::new()).unwrap();
     let admission = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::new(1))
         .with_prev(&genesis_link)
         .with_ops(&ops)
         .with_locks(&governing)
-        .with_unlock(&authorization.proof)
-        .try_build(|_| {
-            Ok(BTreeMap::from([(
-                "admin/authorization".to_string(),
-                Vec::from(authorization.proof.clone()),
-            )]))
-        })
+        .with_unlock(&unlock.unlock)
+        .try_build(|_| Ok(entry_proofs(&unlock.material)))
         .unwrap();
 
     // The gate's duties admit the branch signer's proposal, and the replay
@@ -439,34 +420,35 @@ fn test_delegation_gate_accepts_the_branch_authorization() {
     site.try_append(&admission).unwrap();
     assert_eq!(site.entries.len(), 2);
 
-    // The stranger's authorization blob proves the statement alone: the
-    // gate's duty still resolves, and the replay binds the branch identity
-    // through the governing containers' state resolutions, so the append
-    // rejects through the pairing's outcome
-    let stranger_position = proposed_position(
-        &vlad,
-        2,
-        Some(&admission.address()),
-        &genesis_link,
-        &ops,
-        &governing,
-    );
-    let stranger_authorization =
-        container::path_authorization_pop(&stranger, SUITE, &stranger_position, "/admin/policy")
-            .unwrap();
+    // The stranger's proposal mints over the same companion with the
+    // stranger key: the gate's duty still resolves, and the replay binds
+    // the branch identity through the governing containers' state
+    // resolutions, so the append rejects through the pairing's outcome
+    let stranger_staged = entry::Builder::default()
+        .with_vlad(&vlad)
+        .with_seqno(SeqNo::new(2))
+        .with_prev(&admission.address())
+        .with_ops(&ops)
+        .with_locks(&governing)
+        .with_unlock(&Multiproof::null())
+        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        .unwrap();
+    let stranger_update = proposal_position(&stranger_staged, &vlad, &genesis_link).unwrap();
+    let stranger_unlock = container::build_unlock(
+        &stranger,
+        &governing[1],
+        &stranger_update,
+        &SuppliedValues::new(),
+    )
+    .unwrap();
     let stranger_admission = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::new(2))
         .with_prev(&admission.address())
         .with_ops(&ops)
         .with_locks(&governing)
-        .with_unlock(&stranger_authorization.proof)
-        .try_build(|_| {
-            Ok(BTreeMap::from([(
-                "admin/authorization".to_string(),
-                Vec::from(stranger_authorization.proof.clone()),
-            )]))
-        })
+        .with_unlock(&stranger_unlock.unlock)
+        .try_build(|_| Ok(entry_proofs(&stranger_unlock.material)))
         .unwrap();
 
     let outcome = site.try_append(&stranger_admission);
@@ -484,6 +466,53 @@ fn test_delegation_gate_accepts_the_branch_authorization() {
     );
 }
 
+/// Builds a delegated entry whose unlock mints over one governing lock the
+/// entry carries at an inner position
+///
+/// The fixture helpers mint over an entry's first or last governing lock;
+/// the hierarchy flows need an unlock over a middle companion, so the
+/// helper stages the entry, composes its position, and mints over the
+/// lock at `mint_index`. The entry carries the whole governing set.
+fn build_entry_over(
+    vlad: &Vlad,
+    seqno: u64,
+    prev: Option<&Multihash>,
+    genesis_link: &Multihash,
+    ops: &[Op],
+    locks: &[Multiproof],
+    mint_index: usize,
+    secret: &Multikey,
+) -> Entry {
+    let mut staged = entry::Builder::default()
+        .with_vlad(vlad)
+        .with_seqno(SeqNo::new(seqno))
+        .with_ops(ops)
+        .with_locks(locks)
+        .with_unlock(&Multiproof::null());
+    if let Some(prev) = prev {
+        staged = staged.with_prev(prev);
+    }
+    let staged = staged
+        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        .unwrap();
+    let update = proposal_position(&staged, vlad, genesis_link).unwrap();
+    let unlock =
+        container::build_unlock(secret, &locks[mint_index], &update, &SuppliedValues::new())
+            .unwrap();
+    let mut builder = entry::Builder::default()
+        .with_vlad(vlad)
+        .with_seqno(SeqNo::new(seqno))
+        .with_ops(ops)
+        .with_locks(locks)
+        .with_unlock(&unlock.unlock);
+    if let Some(prev) = prev {
+        builder = builder.with_prev(prev);
+    }
+    builder
+        .try_build(|_| Ok(entry_proofs(&unlock.material)))
+        .unwrap()
+}
+
 /// The unlock the author signs names the path it speaks for, and the
 /// pending entry's canonical published path is the path the path check
 /// binds it to
@@ -493,16 +522,16 @@ fn test_delegation_unlock_context_binds_the_published_path() {
     let admin = test_key(0x11);
     let vlad = create_test_vlad(&root);
 
-    let (first_lock, _admin_lock, e1) = delegated_genesis(&vlad, &admin, &root, "context bind");
+    let (first_lock, _admin_lock, e1) = delegated_genesis(&vlad, &admin, &root);
     let genesis_link = e1.address();
 
     // The branch signer's entry under the branch: the canonical published
-    // path of the entry is the affected path the authorization names
+    // path of the entry is the affected path the unlock's context names
     let ops = [Op::Update(
         Key::try_from("/admin/policy").unwrap(),
         Value::Str("admin work".to_string()),
     )];
-    let e_admin = common::build_entry_with_authorization(
+    let e_admin = build_entry_with_authorization(
         &vlad,
         1,
         Some(&genesis_link),
@@ -510,8 +539,6 @@ fn test_delegation_unlock_context_binds_the_published_path() {
         &ops,
         &[first_lock],
         &admin,
-        SUITE,
-        "/admin/policy",
     );
 
     let update = provenance_log::proposal_position(&e_admin, &vlad, &genesis_link).unwrap();

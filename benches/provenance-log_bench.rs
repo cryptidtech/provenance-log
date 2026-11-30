@@ -10,7 +10,6 @@ use std::hint::black_box;
 #[path = "../tests/common/mod.rs"]
 mod common;
 
-use common::SUITE;
 use common::{build_genesis, create_test_key, create_test_vlad};
 
 fn create_test_entry() -> (multi_proof::Multiproof, provenance_log::Entry) {
@@ -34,7 +33,7 @@ fn create_test_entry() -> (multi_proof::Multiproof, provenance_log::Entry) {
             Value::Data(Vec::from(view.to_public_key().unwrap()))
         }),
     ];
-    build_genesis(&vlad, &ops, &ephemeral, SUITE, "bench")
+    build_genesis(&vlad, &ops, &ephemeral)
 }
 
 fn create_test_log() -> Log {

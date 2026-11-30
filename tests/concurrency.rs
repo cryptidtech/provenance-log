@@ -56,18 +56,16 @@ fn test_concurrent_log_reads() {
     let key = create_test_key();
     let vlad = create_test_vlad(&key);
 
-    // The suite never verifies; the builder requires a first lock, locks,
-    // and an unlock but never runs any of them
+    // The suite never verifies: the log builder seeds the first lock from
+    // the vlad's message and runs no pairing, so the placeholder
+    // containers ride unverified
     let placeholder = Multiproof::default();
-    let first_lock = placeholder.clone();
-    let lock = placeholder.clone();
-    let unlock = placeholder;
 
     let e1 = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
-        .with_locks(std::slice::from_ref(&lock))
-        .with_unlock(&unlock)
+        .with_locks(std::slice::from_ref(&placeholder))
+        .with_unlock(&placeholder)
         .with_ops(&[
             get_key_update_op("/vlad/key", &key),
             get_key_update_op("/keys/primary", &key),
@@ -76,8 +74,8 @@ fn test_concurrent_log_reads() {
         .unwrap();
 
     let e2 = entry::Builder::from(&e1)
-        .with_locks(&[lock])
-        .with_unlock(&unlock)
+        .with_locks(std::slice::from_ref(&placeholder))
+        .with_unlock(&placeholder)
         .with_ops(&[Op::Update(
             "/data".try_into().unwrap(),
             Value::Str("test".to_string()),
@@ -87,7 +85,6 @@ fn test_concurrent_log_reads() {
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .append_entry(&e2)
         .try_build()
@@ -169,7 +166,8 @@ fn test_concurrent_log_iteration() {
     let key = create_test_key();
     let vlad = create_test_vlad(&key);
 
-    // Create a log
+    // Create a log; the builder runs no pairing, so the entry's
+    // placeholder containers ride unverified
     let placeholder = Multiproof::default();
 
     let e1 = entry::Builder::default()
@@ -183,7 +181,6 @@ fn test_concurrent_log_iteration() {
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&placeholder)
         .append_entry(&e1)
         .try_build()
         .unwrap();
@@ -232,7 +229,8 @@ fn test_entry_clone_is_safe() {
 
 #[test]
 fn test_log_clone_is_safe() {
-    let vlad = Vlad::default();
+    let key = create_test_key();
+    let vlad = create_test_vlad(&key);
     let entry = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
@@ -242,7 +240,6 @@ fn test_log_clone_is_safe() {
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default())
         .append_entry(&entry)
         .try_build()
         .unwrap();
@@ -411,8 +408,11 @@ fn test_thread_local_storage_safety() {
 
 #[test]
 fn test_btreemap_concurrent_reads() {
-    // Test that BTreeMap in Log is safe for concurrent reads
-    let vlad = Vlad::default();
+    // Test that BTreeMap in Log is safe for concurrent reads; the log
+    // builder runs no pairing, so the entries' placeholder containers ride
+    // unverified
+    let key = create_test_key();
+    let vlad = create_test_vlad(&key);
     let e1 = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
@@ -427,7 +427,6 @@ fn test_btreemap_concurrent_reads() {
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default())
         .append_entry(&e1)
         .append_entry(&e2)
         .try_build()

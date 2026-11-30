@@ -48,8 +48,12 @@ pub type EncodedEntry = BaseEncoded<Entry>;
 /// # Verification Process
 ///
 /// When an entry is verified:
-/// 1. The unlock container sets up the run state and carries the author's proof material
-/// 2. The lock containers run over the unlock container through the multi-proof executor's two-stage pairing
+/// 1. The unlock container is an explicit prover multiproof container whose
+///    push-only prover program records the deposit table
+/// 2. The lock containers run over the deposit through the multi-proof
+///    executor's two-stage pairing: the verifier run opens the deposit
+///    fail-closed as its first instruction and re-traces its own absorb
+///    history
 /// 3. If verification succeeds, the entry's operations are applied to the key-value store
 /// 4. The entry's lock containers become the authorization for the next entry
 ///
@@ -389,6 +393,11 @@ impl Entry {
     }
 
     /// get the Entry's values by Key
+    ///
+    /// Alongside the fixed entry fields, the view resolves the dynamic
+    /// per-position lock paths and per-name proof paths: `/locks/<n>` is
+    /// the canonical byte encoding of the lock position `n`, and
+    /// `/proofs/<name>` is the bytes of the named proof.
     pub fn get_value(&self, key: &Key) -> Option<Value> {
         match key.as_str() {
             "/entry/" => {
@@ -409,8 +418,12 @@ impl Entry {
                     .for_each(|op| v.append(&mut op.clone().into()));
                 Some(Value::Data(v))
             }
-            // Deferred: make this accessible via an iterator
-            //"/entry/locks" => Some(Value::Data(self.locks.clone().into())),
+            key if key.starts_with("/locks/") => {
+                let index = key["/locks/".len()..].parse::<usize>().ok()?;
+                self.locks
+                    .get(index)
+                    .map(|lock| Value::Data(Vec::from(lock.clone())))
+            }
             "/entry/unlock" => Some(Value::Data(Vec::from(self.unlock.clone()))),
             key if key.starts_with("/proofs/") => {
                 let name = &key["/proofs/".len()..];

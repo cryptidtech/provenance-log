@@ -20,9 +20,7 @@ use provenance_log::{entry, log, Entry, Key, Log, Op, SeqNo, Value};
 use std::collections::BTreeMap;
 
 mod common;
-use common::{
-    build_genesis, create_test_key, create_test_vlad, get_key_update_op, test_key, SUITE,
-};
+use common::{build_genesis, create_test_key, create_test_vlad, get_key_update_op, test_key};
 
 #[test]
 fn test_entry_serialization_roundtrip() {
@@ -36,7 +34,7 @@ fn test_entry_serialization_roundtrip() {
         get_key_update_op("/keys/primary", &key),
         Op::Update("/foo".try_into().unwrap(), Value::Str("bar".to_string())),
     ];
-    let (_first_lock, original) = build_genesis(&vlad, &ops, &key, SUITE, "serialization");
+    let (_first_lock, original) = build_genesis(&vlad, &ops, &key);
 
     // Serialize
     let serialized: Vec<u8> = original.clone().into();
@@ -110,12 +108,11 @@ fn test_log_serialization_roundtrip() {
         get_key_update_op("/vlad/key", &key),
         get_key_update_op("/keys/primary", &key),
     ];
-    let (first_lock, entry) = build_genesis(&vlad, &ops, &key, SUITE, "log serialization");
+    let (_first_lock, entry) = build_genesis(&vlad, &ops, &key);
 
     // Create log
     let original = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&entry)
         .try_build()
         .unwrap();
@@ -151,7 +148,7 @@ fn test_log_serialization_with_multiple_entries() {
         get_key_update_op("/vlad/key", &key1),
         get_key_update_op("/keys/primary", &key1),
     ];
-    let (first_lock, e1) = build_genesis(&vlad, &ops, &key1, SUITE, "multi entry log");
+    let (first_lock, e1) = build_genesis(&vlad, &ops, &key1);
     let genesis_link = e1.address();
 
     // Create second entry: one op that publishes a second key
@@ -163,7 +160,6 @@ fn test_log_serialization_with_multiple_entries() {
         &[get_key_update_op("/keys/primary", &key2)],
         std::slice::from_ref(&first_lock),
         &key1,
-        SUITE,
     );
 
     let e3 = common::build_entry(
@@ -177,13 +173,11 @@ fn test_log_serialization_with_multiple_entries() {
         )],
         std::slice::from_ref(&first_lock),
         &key2,
-        SUITE,
     );
 
     // Create log
     let original = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .append_entry(&e2)
         .append_entry(&e3)

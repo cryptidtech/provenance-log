@@ -14,34 +14,31 @@
 //! - Forked logs
 //! - Entry builder validation, sequence numbers, and contexts
 
+use multi_hash::Multihash;
 use multi_key::Multikey;
 use multi_proof::Multiproof;
+use multi_trait::Null as _;
 use multi_vlad::Vlad;
 use provenance_log::{entry, log, Entry, Op, SeqNo, Value};
 
 mod common;
-use common::{
-    build_entry, build_genesis, create_test_key, create_test_vlad, get_key_update_op, SUITE,
-};
+use common::{build_entry, build_genesis, create_test_key, create_test_vlad, get_key_update_op};
 
 /// Creates a test VLAD with unique data based on hint
 ///
-/// The hint rides the framed fixture payload, so every hint builds a
-/// distinct VLCID
+/// The hint rides the fixture's root-lock comment, so every hint builds a
+/// distinct vlad identity
 fn create_test_vlad_with_hint(key: &Multikey, hint: &str) -> Vlad {
-    common::create_test_vlad_with_hint(key, hint.as_bytes())
+    common::create_test_vlad_with_hint(key, hint)
 }
 
 #[test]
 fn test_create_empty_log_fails() {
-    // A log must have at least one entry
-    let vlad = Vlad::default();
-    let first_lock = Multiproof::default();
+    // A log must carry at least one entry
+    let key = create_test_key();
+    let vlad = create_test_vlad(&key);
 
-    let result = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .try_build();
+    let result = log::Builder::new().with_vlad(&vlad).try_build();
 
     assert!(result.is_err());
 }
@@ -56,12 +53,11 @@ fn test_create_log_with_single_entry() {
         get_key_update_op("/vlad/key", &key),
         get_key_update_op("/keys/primary", &key),
     ];
-    let (first_lock, entry) = build_genesis(&vlad, &ops, &key, SUITE, "single entry");
+    let (_first_lock, entry) = build_genesis(&vlad, &ops, &key);
 
     // Create the log
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&entry)
         .try_build()
         .unwrap();
@@ -85,7 +81,7 @@ fn test_create_log_with_multiple_entries() {
         get_key_update_op("/vlad/key", &key1),
         get_key_update_op("/keys/primary", &key1),
     ];
-    let (first_lock, e1) = build_genesis(&vlad, &ops1, &key1, SUITE, "multiple entries");
+    let (first_lock, e1) = build_genesis(&vlad, &ops1, &key1);
     let genesis_link = e1.address();
 
     // The second entry rotates /keys/primary to key2 and the unlock signs
@@ -98,7 +94,6 @@ fn test_create_log_with_multiple_entries() {
         &[get_key_update_op("/keys/primary", &key2)],
         std::slice::from_ref(&first_lock),
         &key1,
-        SUITE,
     );
 
     // The third entry rotates /keys/primary to key3 and the unlock signs
@@ -111,13 +106,11 @@ fn test_create_log_with_multiple_entries() {
         &[get_key_update_op("/keys/primary", &key3)],
         std::slice::from_ref(&first_lock),
         &key2,
-        SUITE,
     );
 
     // Create log with all entries
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .append_entry(&e2)
         .append_entry(&e3)
@@ -151,13 +144,12 @@ fn test_log_append_entry() {
         get_key_update_op("/vlad/key", &key1),
         get_key_update_op("/keys/primary", &key1),
     ];
-    let (first_lock, e1) = build_genesis(&vlad, &ops1, &key1, SUITE, "append entry");
+    let (first_lock, e1) = build_genesis(&vlad, &ops1, &key1);
     let genesis_link = e1.address();
 
     // Create log with first entry
     let mut log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .try_build()
         .unwrap();
@@ -165,8 +157,8 @@ fn test_log_append_entry() {
     assert_eq!(log.entries.len(), 1);
     let original_head = log.head.clone();
 
-    // The appended entry accepts the structural gate: it carries no ops,
-    // so it publishes nothing and touches no path, and its lock container
+    // The appended entry passes the structural gate: it carries no ops, so
+    // it publishes nothing and touches no path, and its lock container
     // stays the governing set. The container flow signs its unlock with
     // the key the state still publishes, so the full replay passes too.
     let e2 = build_entry(
@@ -177,7 +169,6 @@ fn test_log_append_entry() {
         &[],
         std::slice::from_ref(&first_lock),
         &key1,
-        SUITE,
     );
     log.try_append(&e2).unwrap();
 
@@ -200,12 +191,10 @@ fn test_forking_logs() {
         get_key_update_op("/vlad/key", &parent_key),
         get_key_update_op("/keys/primary", &parent_key),
     ];
-    let (first_lock, parent_entry) =
-        build_genesis(&parent_vlad, &ops, &parent_key, SUITE, "parent log");
+    let (_first_lock, parent_entry) = build_genesis(&parent_vlad, &ops, &parent_key);
 
     let parent_log = log::Builder::new()
         .with_vlad(&parent_vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&parent_entry)
         .try_build()
         .unwrap();
@@ -213,12 +202,13 @@ fn test_forking_logs() {
     // Create child VLAD (fork reference) with unique data
     let child_vlad = create_test_vlad_with_hint(&child_key, "child_log");
 
-    // Create child log with reference to parent
+    // Create child log with reference to parent; the entry is a structural
+    // placeholder that no pairing ever replays
     let child_entry = entry::Builder::default()
         .with_vlad(&child_vlad)
         .with_seqno(SeqNo::FIRST)
         .with_prev(&parent_entry.address()) // Link to parent
-        .with_unlock(&Multiproof::default())
+        .with_unlock(&Multiproof::null())
         .with_ops(&[
             get_key_update_op("/vlad/key", &child_key),
             get_key_update_op("/keys/primary", &child_key),
@@ -232,7 +222,6 @@ fn test_forking_logs() {
 
     let child_log = log::Builder::new()
         .with_vlad(&child_vlad)
-        .with_first_lock(&Multiproof::default())
         .append_entry(&child_entry)
         .try_build()
         .unwrap();
@@ -253,7 +242,7 @@ fn test_entry_builder_validation() {
 
     // Missing VLAD should fail
     let result = entry::Builder::default()
-        .with_unlock(&Multiproof::default())
+        .with_unlock(&Multiproof::null())
         .try_build(|_| Ok(std::collections::BTreeMap::new()));
     assert!(result.is_err());
 
@@ -266,28 +255,32 @@ fn test_entry_builder_validation() {
     // Valid entry should succeed
     let result = entry::Builder::default()
         .with_vlad(&vlad)
-        .with_unlock(&Multiproof::default())
+        .with_unlock(&Multiproof::null())
         .try_build(|_| Ok(std::collections::BTreeMap::new()));
     assert!(result.is_ok());
 }
 
 #[test]
 fn test_log_builder_validation() {
-    let vlad = Vlad::default();
-    let first_lock = Multiproof::default();
+    let key = create_test_key();
+    let vlad = create_test_vlad(&key);
 
     // Missing VLAD should fail
-    let result = log::Builder::new().with_first_lock(&first_lock).try_build();
+    let result = log::Builder::new().try_build();
     assert!(result.is_err());
 
-    // Missing first lock should fail
-    let result = log::Builder::new().with_vlad(&vlad).try_build();
+    // A vlad whose message carries no verifier container rejects the
+    // seeded first lock
+    let result = log::Builder::new().with_vlad(&Vlad::default()).try_build();
     assert!(result.is_err());
 
-    // Missing entries should fail (even with VLAD and first lock)
+    // Missing entries should fail: the builder rejects the build when the
+    // vlad's links name no entry
+    let foot = Multihash::default();
     let result = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
+        .with_foot(&foot)
+        .with_head(&foot)
         .try_build();
     assert!(result.is_err());
 }
@@ -296,7 +289,7 @@ fn test_log_builder_validation() {
 fn test_entry_sequence_numbers() {
     let key = create_test_key();
     let vlad = create_test_vlad(&key);
-    let placeholder = Multiproof::default();
+    let placeholder = Multiproof::null();
 
     // First entry should have seqno 0
     let e1 = entry::Builder::default()
@@ -325,7 +318,7 @@ fn test_entry_sequence_numbers() {
 #[test]
 fn test_entry_context_calculation() {
     let vlad = Vlad::default();
-    let placeholder = Multiproof::default();
+    let placeholder = Multiproof::null();
 
     // Single operation context
     let e1 = entry::Builder::default()

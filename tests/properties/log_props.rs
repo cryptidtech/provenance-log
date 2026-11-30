@@ -16,6 +16,18 @@ use multi_vlad::Vlad;
 use provenance_log::{entry, log, Entry, Log};
 use std::collections::BTreeMap;
 
+#[path = "../common/mod.rs"]
+mod common;
+
+/// the fixture vlad of the property flows
+///
+/// The log builder seeds the first lock from the vlad's message, so the
+/// builder flows carry the fixture's real container and run no pairing
+/// over the entries' placeholder fields.
+fn fixture_vlad() -> Vlad {
+    common::create_test_vlad(&common::create_test_key())
+}
+
 fn placeholder_entry(vlad: &Vlad) -> Entry {
     entry::Builder::default()
         .with_vlad(vlad)
@@ -42,13 +54,11 @@ fn placeholder_chain(vlad: &Vlad, count: usize) -> Vec<Entry> {
 #[test]
 fn test_log_entry_order_preserved() {
     // Property: log iteration should preserve entry sequence order
-    let vlad = Vlad::default();
+    let vlad = fixture_vlad();
     let chain = placeholder_chain(&vlad, 4);
 
     // Create log with entries
-    let mut builder = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default());
+    let mut builder = log::Builder::new().with_vlad(&vlad);
     for entry in &chain {
         builder = builder.append_entry(entry);
     }
@@ -71,13 +81,12 @@ fn test_log_entry_order_preserved() {
 #[test]
 fn test_log_foot_head_relationship() {
     // Property: foot should be first entry, head should be last entry
-    let vlad = Vlad::default();
+    let vlad = fixture_vlad();
     let chain = placeholder_chain(&vlad, 2);
     let (e0, e1) = (&chain[0], &chain[1]);
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default())
         .append_entry(e0)
         .append_entry(e1)
         .try_build()
@@ -95,12 +104,11 @@ fn test_log_foot_head_relationship() {
 #[test]
 fn test_log_single_entry_foot_equals_head() {
     // Property: log with single entry should have foot == head
-    let vlad = Vlad::default();
+    let vlad = fixture_vlad();
     let entry = placeholder_entry(&vlad);
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default())
         .append_entry(&entry)
         .try_build()
         .unwrap();
@@ -113,12 +121,10 @@ fn test_log_single_entry_foot_equals_head() {
 #[test]
 fn test_log_serialization_roundtrip() {
     // Property: serialized log should deserialize to equivalent log
-    let vlad = Vlad::default();
+    let vlad = fixture_vlad();
     let chain = placeholder_chain(&vlad, 2);
 
-    let mut builder = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default());
+    let mut builder = log::Builder::new().with_vlad(&vlad);
     for entry in &chain {
         builder = builder.append_entry(entry);
     }
@@ -138,12 +144,10 @@ fn test_log_serialization_roundtrip() {
 #[test]
 fn test_log_entries_map_contains_all_entries() {
     // Property: entries map should contain exactly the entries added
-    let vlad = Vlad::default();
+    let vlad = fixture_vlad();
     let chain = placeholder_chain(&vlad, 3);
 
-    let mut builder = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default());
+    let mut builder = log::Builder::new().with_vlad(&vlad);
     for entry in &chain {
         builder = builder.append_entry(entry);
     }
@@ -159,12 +163,11 @@ fn test_log_entries_map_contains_all_entries() {
 #[test]
 fn test_log_clone_equivalence() {
     // Property: cloned log should be equivalent to original
-    let vlad = Vlad::default();
+    let vlad = fixture_vlad();
     let entry = placeholder_entry(&vlad);
 
     let original = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default())
         .append_entry(&entry)
         .try_build()
         .unwrap();
@@ -182,12 +185,11 @@ fn test_log_clone_equivalence() {
 #[test]
 fn test_log_builder_preserves_vlad() {
     // Property: log should preserve the VLAD identity
-    let vlad = Vlad::default();
+    let vlad = fixture_vlad();
     let entry = placeholder_entry(&vlad);
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default())
         .append_entry(&entry)
         .try_build()
         .unwrap();
@@ -200,12 +202,10 @@ fn test_log_builder_preserves_vlad() {
 #[test]
 fn test_log_iteration_count_matches_entries_len() {
     // Property: iteration count should match entries map size
-    let vlad = Vlad::default();
+    let vlad = fixture_vlad();
     let chain = placeholder_chain(&vlad, 3);
 
-    let mut builder = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default());
+    let mut builder = log::Builder::new().with_vlad(&vlad);
     for entry in &chain {
         builder = builder.append_entry(entry);
     }
@@ -220,7 +220,7 @@ fn test_log_iteration_count_matches_entries_len() {
 #[test]
 fn test_log_entry_linking_chain() {
     // Property: entries should form a valid chain via prev links
-    let vlad = Vlad::default();
+    let vlad = fixture_vlad();
     let chain = placeholder_chain(&vlad, 3);
 
     // Property: prev links form a chain

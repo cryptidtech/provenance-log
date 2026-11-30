@@ -50,19 +50,50 @@
 //! use multi_codec::Codec;
 //! use multi_hash::Multihash;
 //! use multi_key::{Builder as KeyBuilder, Multikey};
-//! use multi_proof::Multiproof;
+//! use multi_proof::{Multiproof, SuppliedValues};
 //! use multi_trait::Null as _;
-//! use multi_vlad::Vlad;
+//! use multi_vlad::{Vlad, vlad};
 //! use provenance_log::{Key, Op, SeqNo, Value, container, entry, log, proposal_position};
 //!
-//! // Create a VLAD (Verifiable Log Address) for your log
-//! let vlad = Vlad::default();
-//!
-//! // The author key the log's state publishes and the pairing resolves
+//! // The author key that the log's ops publish and the pairing resolves
 //! let author: Multikey = KeyBuilder::new(Codec::MlDsa65Priv)
 //!     .with_key_bytes(&[0x07u8; 32])
 //!     .try_build()
 //!     .unwrap();
+//!
+//! // Mint the VLAD (Verifiable Log Address) over its first-lock container:
+//! // a throwaway seqno-0 position composes over the null VLAD, the
+//! // canonical root lock seals over it with the log's message as the lock
+//! // comment, and the VLAD mint signs the container bytes commit
+//! let seed = entry::Builder::default()
+//!     .with_vlad(&Vlad::null())
+//!     .with_seqno(SeqNo::FIRST)
+//!     .with_ops(&[])
+//!     .with_unlock(&Multiproof::default())
+//!     .try_build(|_| Ok(std::collections::BTreeMap::new()))
+//!     .unwrap();
+//! let seed_position = proposal_position(&seed, &Vlad::null(), &Multihash::default())
+//!     .unwrap();
+//! let root_lock = container::seal_lock(
+//!     &container::canonical_verifier_program(),
+//!     "ml-dsa-65-v1",
+//!     &seed_position.position(),
+//!     None,
+//!     Some("hello log"),
+//! )
+//! .unwrap();
+//! let vlad = vlad::Builder::default()
+//!     .with_signing_key(&author)
+//!     .with_message(&Vec::from(root_lock.clone()))
+//!     .try_build()
+//!     .unwrap();
+//!
+//! // The first lock is the container the VLAD signed, read back from its
+//! // message; the log builder seeds the same container from the message
+//! let first_lock = container::first_lock(&vlad).unwrap();
+//!
+//! // Stage the genesis entry over a placeholder unlock: the staged build
+//! // composes the position the unlock container seals
 //! let author_public: Vec<u8> = Vec::from(
 //!     multi_key::ViewBuilder::new(&author)
 //!         .conv()
@@ -71,48 +102,47 @@
 //!         .to_public_key()
 //!         .unwrap(),
 //! );
-//!
-//! // Stage the genesis entry's mutations: the state publications and the
-//! // log's first record. The staged build composes the position the lock
-//! // and unlock containers seal
 //! let ops = [
 //!     Op::Update(Key::try_from("/vlad/key").unwrap(), Value::Data(author_public.clone())),
 //!     Op::Update(Key::try_from("/keys/primary").unwrap(), Value::Data(author_public)),
-//!     Op::Update(
-//!         Key::try_from("/data").unwrap(),
-//!         Value::Str("hello".into())
-//!     ),
+//!     Op::Update(Key::try_from("/data").unwrap(), Value::Str("hello".into())),
 //! ];
 //! let staged = entry::Builder::default()
 //!     .with_vlad(&vlad)
 //!     .with_seqno(SeqNo::FIRST)
 //!     .with_ops(&ops)
-//!     .with_unlock(&Multiproof::null())
+//!     .with_unlock(&Multiproof::default())
 //!     .try_build(|_| Ok(std::collections::BTreeMap::new()))
 //!     .unwrap();
-//! let position = proposal_position(&staged, &vlad, &Multihash::default())
-//!     .unwrap()
-//!     .position();
+//! let update = proposal_position(&staged, &vlad, &Multihash::default()).unwrap();
 //!
-//! // The first lock carries the verifier program the pairing runs; the
-//! // unlock container is the proof-of-possession the program runs over
-//! let first_lock = container::first_lock("ml-dsa-65-v1", &position, "hello log").unwrap();
-//! let unlock = container::build_unlock(&author, "ml-dsa-65-v1", &position).unwrap();
+//! // Mint the unlock container over the governing first lock: the mint
+//! // returns the prover container, the authorization material the entry's
+//! // proofs map carries at the entry/ name, and the advanced key of a
+//! // stateful signing codec
+//! let unlock =
+//!     container::build_unlock(&author, &first_lock, &update, &SuppliedValues::new())
+//!         .unwrap();
 //!
-//! // Rebuild the entry around the explicit unlock container
+//! // Rebuild the entry around the mint: the unlock field carries the
+//! // prover container and the proofs map carries the material
 //! let genesis = entry::Builder::default()
 //!     .with_vlad(&vlad)
 //!     .with_seqno(SeqNo::FIRST)
 //!     .with_ops(&ops)
-//!     .with_locks(&[first_lock.clone()])
-//!     .with_unlock(&unlock.proof)
-//!     .try_build(|_| Ok(std::collections::BTreeMap::new()))
+//!     .with_locks(std::slice::from_ref(&first_lock))
+//!     .with_unlock(&unlock.unlock)
+//!     .try_build(|_| {
+//!         Ok(std::collections::BTreeMap::from([(
+//!             "entry/".to_string(),
+//!             unlock.material.clone(),
+//!         )]))
+//!     })
 //!     .unwrap();
 //!
 //! // Build a log containing the entry
 //! let log = log::Builder::new()
 //!     .with_vlad(&vlad)
-//!     .with_first_lock(&first_lock)
 //!     .append_entry(&genesis)
 //!     .try_build()
 //!     .unwrap();
@@ -184,10 +214,6 @@ pub use container::{
     build_unlock, canonical_verifier_program, decode_verifier_payload, encode_verifier_payload,
     first_lock, run_two_stage, seal_lock, RunOutcome, RUN_NAMESPACE,
 };
-
-/// The declaration book of the log's lock containers
-pub mod engine;
-pub use engine::DeclarationBook;
 
 /// Provenance log entry related functions
 pub mod entry;

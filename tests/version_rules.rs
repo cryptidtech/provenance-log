@@ -16,10 +16,12 @@
 use multi_key::{EncodedMultikey, Multikey};
 use multi_proof::Multiproof;
 use multi_trait::EncodeIntoBuffer;
-use multi_vlad::{vlad, Vlad};
+use multi_vlad::Vlad;
 use provenance_log::error::{EntryError, LogError};
 use provenance_log::{entry, log, Entry, Error, Log, SeqNo, Version};
 use std::collections::BTreeMap;
+
+mod common;
 
 /// Helper function to create a test multikey
 fn create_test_key(_hint: &str) -> Multikey {
@@ -32,15 +34,11 @@ fn create_test_key(_hint: &str) -> Multikey {
 
 /// Helper function to create a test VLAD
 ///
-/// The container payload frames the fixture message, so the message the
-/// vlad signs carries the verifier multicontainer form
+/// The fixture's root-lock container is the message the vlad signs, so the
+/// log builder's seeding reads the container back for the suite's log
+/// builds
 fn create_test_vlad(key: &Multikey) -> Vlad {
-    let message = multi_vlad::verifier_container(b"version-rules-fixture");
-    vlad::Builder::default()
-        .with_signing_key(key)
-        .with_message(&message)
-        .try_build()
-        .unwrap()
+    common::create_test_vlad(key)
 }
 
 /// Builds a current-version test entry the decode paths can round-trip
@@ -154,10 +152,10 @@ fn test_the_log_derives_and_decodes_its_current_version() {
     let current = current_entry(&ephemeral, &vlad);
 
     // the log's version is the builder's version: the single supported
-    // log version, which decodes back from the wire unchanged
+    // log version, which decodes back from the wire unchanged; the
+    // builder seeds the first lock from the vlad's message
     let built = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default())
         .append_entry(&current)
         .try_build()
         .unwrap();
@@ -175,7 +173,6 @@ fn test_log_decode_rejects_version_differing_bytes() {
 
     let built = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&Multiproof::default())
         .append_entry(&current)
         .try_build()
         .unwrap();

@@ -19,12 +19,12 @@
 
 use multi_codec::Codec;
 use multi_hash::Multihash;
-use multi_key::{EncodedMultikey, Multikey, ViewBuilder};
-use multi_proof::{Multiproof, PositionContext};
+use multi_key::Multikey;
+use multi_proof::{Multiproof, PositionContext, SuppliedValues};
 use multi_trait::Null as _;
-use multi_vlad::{verifier_container, vlad, Vlad};
+use multi_vlad::{vlad, Vlad};
 use provenance_log::proposal_position;
-use provenance_log::{container, entry, log, Entry, Error, Key, Op, Value};
+use provenance_log::{container, entry, Entry, Key, Op, Value};
 use std::collections::BTreeMap;
 
 /// The scheme suite the integration suites sign with
@@ -51,26 +51,48 @@ pub fn test_key(seed: u8) -> Multikey {
 
 /// Creates a test VLAD signed by `key`
 pub fn create_test_vlad(key: &Multikey) -> Vlad {
-    create_test_vlad_with_hint(key, b"")
+    create_test_vlad_with_hint(key, "")
 }
 
-/// Creates a test VLAD whose container frames the fixture bytes and the hint
-pub fn create_test_vlad_with_hint(key: &Multikey, hint: &[u8]) -> Vlad {
-    let payload = {
-        let mut bytes: Vec<u8> = b"provenance-log/fixture".to_vec();
-        bytes.extend_from_slice(hint);
-        bytes
-    };
+/// Creates a test VLAD whose first-lock container carries the hint as the
+/// lock comment
+///
+/// The vlad mint signs the fixture's canonical root-lock container: a
+/// throwaway seqno-0 position composes over the null vlad, the canonical
+/// root lock seals over it with the hint as its comment, and the vlad
+/// carries the container as its identity commit message. The container the
+/// pairing runs for the log's first entry is the container the vlad
+/// signed, byte for byte.
+pub fn create_test_vlad_with_hint(key: &Multikey, hint: &str) -> Vlad {
+    let staged = stage_entry(&Vlad::null(), 0, None, &[], &[]);
+    let update = proposal_position(&staged, &Vlad::null(), &Multihash::default()).unwrap();
+    let lock = container::seal_lock(
+        &container::canonical_verifier_program(),
+        SUITE,
+        &update.position(),
+        None,
+        Some(&format!("provenance-log/fixture {hint}")),
+    )
+    .unwrap();
     vlad::Builder::default()
         .with_signing_key(key)
-        .with_message(&verifier_container(&payload))
+        .with_message(&Vec::from(lock))
         .try_build()
         .unwrap()
 }
 
+/// The entry's own authorization material at the canonically resolved name
+///
+/// The proofs-map name carries the trailing slash the resolved
+/// `/proofs/entry/` path serves: the pairing's push steps and the entry's
+/// proofs map resolve the same id.
+pub fn entry_proofs(material: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    BTreeMap::from([(String::from("entry/"), Vec::from(material))])
+}
+
 /// Creates an update op with a public key
 pub fn get_key_update_op(k: &str, key: &Multikey) -> Op {
-    let kcv = ViewBuilder::new(key).conv().build().unwrap();
+    let kcv = multi_key::ViewBuilder::new(key).conv().build().unwrap();
     let pk = kcv.to_public_key().unwrap();
     Op::Update(k.try_into().unwrap(), Value::Data(pk.into()))
 }
@@ -83,19 +105,6 @@ pub fn get_hash_update_op(k: &str, preimage: &str) -> Op {
     hash_builder.update(preimage.as_bytes());
     let mh = hash_builder.try_build().unwrap();
     Op::Update(k.try_into().unwrap(), Value::Data(mh.into()))
-}
-
-/// Builds a proof-generation closure that signs the entry bytes with `key`
-pub fn sign_with(
-    key: Multikey,
-) -> impl FnMut(&mut Entry) -> Result<BTreeMap<String, Vec<u8>>, Error> {
-    move |entry| {
-        let entry_bytes: Vec<u8> = entry.clone().into();
-        let sv = ViewBuilder::new(&key).sign().build().unwrap();
-        let ms = sv.sign(&entry_bytes, false, None).unwrap();
-        let sig: Vec<u8> = ms.into();
-        Ok(BTreeMap::from([("primary".to_string(), sig)]))
-    }
 }
 
 /// One staged entry of the suites' flows
@@ -123,11 +132,13 @@ fn stage_entry(
 
 use provenance_log::types::SeqNo;
 
-/// Builds an entry whose unlock container is signed by `secret` over the
-/// entry's own position
+/// Builds an entry whose unlock container pairs its governing lock
 ///
-/// The helper stages the entry, composes its position, seals the unlock
-/// over that position, and rebuilds the entry around the seal.
+/// The helper stages the entry, composes its position, mints the unlock
+/// container and its authorization material over the entry's governing
+/// lock, and rebuilds the entry around the mint: the unlock field carries
+/// the framed prover program and the proofs map carries the material at
+/// the `/proofs/entry/` name.
 pub fn build_entry(
     vlad: &Vlad,
     seqno: u64,
@@ -136,13 +147,11 @@ pub fn build_entry(
     ops: &[Op],
     locks: &[Multiproof],
     secret: &Multikey,
-    suite: &str,
 ) -> Entry {
     let staged = stage_entry(vlad, seqno, prev, ops, locks);
-    let position = proposal_position(&staged, vlad, genesis_link)
-        .unwrap()
-        .position();
-    let unlock = container::build_unlock(secret, suite, &position).unwrap();
+    let update = proposal_position(&staged, vlad, genesis_link).unwrap();
+    let unlock =
+        container::build_unlock(secret, &locks[0], &update, &SuppliedValues::new()).unwrap();
     let mut builder = entry::Builder::default()
         .with_vlad(vlad)
         .with_seqno(SeqNo::new(seqno))
@@ -152,50 +161,33 @@ pub fn build_entry(
         builder = builder.with_prev(prev);
     }
     builder
-        .with_unlock(&unlock.proof)
-        .try_build(|_| Ok(BTreeMap::new()))
+        .with_unlock(&unlock.unlock)
+        .try_build(|_| Ok(entry_proofs(&unlock.material)))
         .unwrap()
 }
 
-/// Builds a genesis entry and the first lock that governs it
+/// Builds a genesis entry from the container its vlad signs
 ///
-/// The helper stages the genesis entry over a null unlock and the null
-/// genesis link, seals the canonical first lock over the staged position,
-/// and rebuilds the entry around an unlock the author signs. The returned
-/// pair feeds the log builders.
-pub fn build_genesis(
-    vlad: &Vlad,
-    ops: &[Op],
-    secret: &Multikey,
-    suite: &str,
-    comment: &str,
-) -> (Multiproof, Entry) {
-    let genesis_link = Multihash::default();
-    let staged = stage_entry(vlad, 0, None, ops, &[]);
-    let position = proposal_position(&staged, vlad, &genesis_link)
-        .unwrap()
-        .position();
-    let first_lock = container::first_lock(suite, &position, comment).unwrap();
-    let unlock = container::build_unlock(secret, suite, &position).unwrap();
+/// The first lock is the verifier container the vlad's own mint signed:
+/// the seeding of the log builder reads the same message back. The helper
+/// stages the genesis entry over the null genesis link, composes its
+/// position, mints the unlock and its authorization material over the
+/// first lock, and rebuilds the entry around the mint.
+pub fn build_genesis(vlad: &Vlad, ops: &[Op], secret: &Multikey) -> (Multiproof, Entry) {
+    let first_lock = container::first_lock(vlad).unwrap();
+    let staged = stage_entry(vlad, 0, None, ops, std::slice::from_ref(&first_lock));
+    let update = proposal_position(&staged, vlad, &Multihash::default()).unwrap();
+    let unlock =
+        container::build_unlock(secret, &first_lock, &update, &SuppliedValues::new()).unwrap();
     let entry = entry::Builder::default()
         .with_vlad(vlad)
         .with_seqno(SeqNo::FIRST)
         .with_ops(ops)
         .with_locks(std::slice::from_ref(&first_lock))
-        .with_unlock(&unlock.proof)
-        .try_build(|_| Ok(BTreeMap::new()))
+        .with_unlock(&unlock.unlock)
+        .try_build(|_| Ok(entry_proofs(&unlock.material)))
         .unwrap();
     (first_lock, entry)
-}
-
-/// Builds a log from the container flows' genesis and its first lock
-pub fn log_from_genesis(vlad: &Vlad, first_lock: &Multiproof, entry: &Entry) -> log::Log {
-    log::Builder::new()
-        .with_vlad(vlad)
-        .with_first_lock(first_lock)
-        .append_entry(entry)
-        .try_build()
-        .unwrap()
 }
 
 /// The position context of a staged proposal
@@ -219,36 +211,34 @@ pub fn proposed_position(
         .position()
 }
 
-/// Seals one path-scoped companion of a log's root lock
+/// Seals one path-scoped companion of the log's root lock
 ///
 /// The companion carries the lock program that serves one state key path,
 /// and its context attribute names the branch root the companion governs.
 /// A carried companion pairs every entry whose unlock the companion's
 /// program checks, and the gate classifies every lock whose context names
 /// a path past the root as the path-scoped companion of the root set.
-pub fn companion_lock(
-    path: &str,
-    suite: &str,
-    position: &PositionContext,
-    comment: &str,
-) -> Multiproof {
-    let path_key: Key = path.try_into().unwrap();
+pub fn companion_lock(key: &str, position: &PositionContext, comment: &str) -> Multiproof {
+    let path_key: Key = key.try_into().unwrap();
     container::seal_lock(
         &container::state_key_program(&path_key),
-        suite,
+        SUITE,
         position,
-        Some(path),
+        Some(key),
         Some(comment),
     )
     .unwrap()
 }
 
-/// Builds an entry whose unlock is the path-attributed authorization of
-/// `path` over the entry's own position
+/// Builds an entry whose unlock pairs through the branch's deeper lock
 ///
-/// The helper stages the entry, composes its position, seals the
-/// authorization pop the author signs over that position and the path the
-/// entry's canonical target names, and rebuilds the entry around the pop.
+/// The helper stages the entry, composes its position, and mints the
+/// unlock container and its authorization material over the entry's last
+/// governing lock: a delegated flow's companions ride after the log's
+/// root lock, so the last lock is the branch container whose program
+/// resolves the branch's key. The replay's first-verifying-lock rule
+/// serves both worlds: a root signer's mint pairs through the root lock
+/// and a branch signer's mint pairs through the companion.
 pub fn build_entry_with_authorization(
     vlad: &Vlad,
     seqno: u64,
@@ -257,14 +247,12 @@ pub fn build_entry_with_authorization(
     ops: &[Op],
     locks: &[Multiproof],
     secret: &Multikey,
-    suite: &str,
-    path: &str,
 ) -> Entry {
+    let governing = &locks[locks.len() - 1];
     let staged = stage_entry(vlad, seqno, prev, ops, locks);
-    let position = proposal_position(&staged, vlad, genesis_link)
-        .unwrap()
-        .position();
-    let unlock = container::path_authorization_pop(secret, suite, &position, path).unwrap();
+    let update = proposal_position(&staged, vlad, genesis_link).unwrap();
+    let unlock =
+        container::build_unlock(secret, governing, &update, &SuppliedValues::new()).unwrap();
     let mut builder = entry::Builder::default()
         .with_vlad(vlad)
         .with_seqno(SeqNo::new(seqno))
@@ -274,23 +262,9 @@ pub fn build_entry_with_authorization(
         builder = builder.with_prev(prev);
     }
     builder
-        .with_unlock(&unlock.proof)
-        .try_build(|_| Ok(BTreeMap::new()))
+        .with_unlock(&unlock.unlock)
+        .try_build(|_| Ok(entry_proofs(&unlock.material)))
         .unwrap()
-}
-
-/// A legacy alias of the fixed test key for the suites that read the wire
-pub fn legacy_test_key() -> Multikey {
-    EncodedMultikey::try_from(
-        "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0",
-    )
-    .unwrap()
-    .to_inner()
-}
-
-/// The key update op at an arbitrary path (alias of the same helper)
-pub fn key_update_op(k: &str, key: &Multikey) -> Op {
-    get_key_update_op(k, key)
 }
 
 /// Reads one key-value pair from the store

@@ -18,13 +18,14 @@
 mod common;
 
 use common::{
-    build_entry, build_genesis, companion_lock, create_test_key, create_test_vlad,
-    get_key_update_op, kvp_get, proposed_position, test_key, SUITE,
+    build_entry, build_genesis, companion_lock, create_test_key, create_test_vlad, entry_proofs,
+    get_key_update_op, kvp_get, proposed_position, test_key,
 };
 use multi_hash::Multihash;
+use multi_proof::{Multiproof, SuppliedValues};
+use multi_trait::Null as _;
 use provenance_log::error::LogError;
-use provenance_log::{container, entry, log, Error, Key, Op, SeqNo, Value};
-use std::collections::BTreeMap;
+use provenance_log::{container, entry, log, proposal_position, Error, Key, Op, SeqNo, Value};
 
 #[test]
 fn test_valid_signature_verification() {
@@ -37,11 +38,10 @@ fn test_valid_signature_verification() {
         get_key_update_op("/vlad/key", &key),
         get_key_update_op("/keys/primary", &key),
     ];
-    let (first_lock, genesis) = build_genesis(&vlad, &ops, &key, SUITE, "valid signature");
+    let (_first_lock, genesis) = build_genesis(&vlad, &ops, &key);
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&genesis)
         .try_build()
         .unwrap();
@@ -68,11 +68,10 @@ fn test_invalid_signature_rejection() {
         get_key_update_op("/vlad/key", &key),
         get_key_update_op("/keys/primary", &key),
     ];
-    let (first_lock, genesis) = build_genesis(&vlad, &ops, &wrong_key, SUITE, "invalid signature");
+    let (_first_lock, genesis) = build_genesis(&vlad, &ops, &wrong_key);
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&genesis)
         .try_build()
         .unwrap();
@@ -111,19 +110,29 @@ fn test_lock_script_precedence() {
         get_key_update_op("/keys/primary", &key1),
         get_key_update_op("/keys/secondary", &key2),
     ];
-    let position = proposed_position(&vlad, 0, None, &genesis_link, &ops, &[]);
-    let first_lock = container::first_lock(SUITE, &position, "precedence").unwrap();
+    let first_lock = container::first_lock(&vlad).unwrap();
     // the secondary key's companion: the lock program that serves that
     // state path, and the context attribute the root pattern rule reads
-    let secondary = companion_lock("/keys/secondary", SUITE, &position, "secondary companion");
-    let unlock = container::build_unlock(&key1, SUITE, &position).unwrap();
+    let position = proposed_position(&vlad, 0, None, &genesis_link, &ops, &[]);
+    let secondary = companion_lock("/keys/secondary", &position, "secondary companion");
+    let staged = entry::Builder::default()
+        .with_vlad(&vlad)
+        .with_seqno(SeqNo::FIRST)
+        .with_ops(&ops)
+        .with_locks(&[first_lock.clone(), secondary.clone()])
+        .with_unlock(&Multiproof::null())
+        .try_build(|_| Ok(std::collections::BTreeMap::new()))
+        .unwrap();
+    let update = proposal_position(&staged, &vlad, &genesis_link).unwrap();
+    let unlock =
+        container::build_unlock(&key1, &first_lock, &update, &SuppliedValues::new()).unwrap();
     let e1 = entry::Builder::default()
         .with_vlad(&vlad)
         .with_seqno(SeqNo::FIRST)
         .with_ops(&ops)
         .with_locks(&[first_lock.clone(), secondary.clone()])
-        .with_unlock(&unlock.proof)
-        .try_build(|_| Ok(BTreeMap::new()))
+        .with_unlock(&unlock.unlock)
+        .try_build(|_| Ok(entry_proofs(&unlock.material)))
         .unwrap();
 
     // The second entry carries the same governing set. The root key signs
@@ -141,7 +150,6 @@ fn test_lock_script_precedence() {
         &e2_ops,
         &[first_lock.clone(), secondary.clone()],
         &key1,
-        SUITE,
     );
 
     // The third entry carries the same governing set. The secondary key
@@ -160,12 +168,10 @@ fn test_lock_script_precedence() {
         &e3_ops,
         &[first_lock.clone(), secondary.clone()],
         &key2,
-        SUITE,
     );
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .append_entry(&e2)
         .append_entry(&e3)
@@ -201,7 +207,7 @@ fn test_multi_entry_verification_chain() {
         get_key_update_op("/vlad/key", &key1),
         get_key_update_op("/keys/primary", &key1),
     ];
-    let (first_lock, e1) = build_genesis(&vlad, &ops, &key1, SUITE, "multi entry chain");
+    let (first_lock, e1) = build_genesis(&vlad, &ops, &key1);
     let genesis_link = e1.address();
 
     // The second entry deletes the identity path and rotates the state key
@@ -218,7 +224,6 @@ fn test_multi_entry_verification_chain() {
         ],
         std::slice::from_ref(&first_lock),
         &key1,
-        SUITE,
     );
 
     // The third entry rotates again; the unlock signs with key2, which the
@@ -231,13 +236,11 @@ fn test_multi_entry_verification_chain() {
         &[get_key_update_op("/keys/primary", &key3)],
         std::slice::from_ref(&first_lock),
         &key2,
-        SUITE,
     );
 
     // Create log
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .append_entry(&e2)
         .append_entry(&e3)
@@ -267,7 +270,7 @@ fn test_verification_fails_on_broken_chain() {
         get_key_update_op("/vlad/key", &key1),
         get_key_update_op("/keys/primary", &key1),
     ];
-    let (first_lock, e1) = build_genesis(&vlad, &ops, &key1, SUITE, "broken chain");
+    let (first_lock, e1) = build_genesis(&vlad, &ops, &key1);
     let genesis_link = e1.address();
     let e2 = build_entry(
         &vlad,
@@ -277,7 +280,6 @@ fn test_verification_fails_on_broken_chain() {
         &[],
         std::slice::from_ref(&first_lock),
         &key1,
-        SUITE,
     );
 
     // A spliced third entry: its prev link names the genesis instead of
@@ -292,12 +294,10 @@ fn test_verification_fails_on_broken_chain() {
         &[],
         std::slice::from_ref(&first_lock),
         &key1,
-        SUITE,
     );
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .append_entry(&e2)
         .append_entry(&e3)
@@ -336,7 +336,7 @@ fn test_check_counter_mechanism() {
         get_key_update_op("/vlad/key", &key),
         get_key_update_op("/keys/primary", &key),
     ];
-    let (first_lock, e1) = build_genesis(&vlad, &ops, &key, SUITE, "counter");
+    let (first_lock, e1) = build_genesis(&vlad, &ops, &key);
     let genesis_link = e1.address();
 
     // The second entry carries the governing set twice
@@ -349,14 +349,12 @@ fn test_check_counter_mechanism() {
             Key::try_from("/counted").unwrap(),
             Value::Str("counted entry".to_string()),
         )],
-        &[first_lock.clone(), first_lock.clone()],
+        &[first_lock.clone(), first_lock],
         &key,
-        SUITE,
     );
 
     let log = log::Builder::new()
         .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
         .append_entry(&e1)
         .append_entry(&e2)
         .try_build()

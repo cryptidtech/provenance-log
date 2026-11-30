@@ -43,15 +43,15 @@
 //! resource constraints.
 
 use crate::{
-    container, engine::DeclarationBook, entry, error::EntryError, error::LogError, pairs::Kvp,
-    pairs::OneTimePairs, proposal::gate, proposal::proposal_position, proposal::ProposalInputs,
-    Entry, Error, Version,
+    container, entry, entry::ENTRY_FIELDS, error::EntryError, error::LogError,
+    error::ProposalError, pairs::Kvp, pairs::OneTimePairs, proposal::gate,
+    proposal::proposal_position, proposal::ProposalInputs, Entry, Error, Key, Version,
 };
 use core::fmt;
 use multi_base::Base;
 use multi_codec::Codec;
 use multi_hash::Multihash;
-use multi_proof::{Declaration, KvpValue, Multiproof, ScriptContext, SignStateGuard};
+use multi_proof::{AttrId, KvpValue, Multiproof, ScriptContext, SignStateGuard};
 use multi_trait::{EncodeInto, EncodeIntoBuffer, Null as _, TryDecodeFrom};
 use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varuint};
 use multi_vlad::Vlad;
@@ -122,19 +122,18 @@ pub type Entries = BTreeMap<Multihash, Entry>;
 ///
 /// # Builder Pattern
 ///
-/// Use [`Builder`] to construct logs:
+/// Use [`Builder`] to construct logs. The build seeds the log's first
+/// lock from the VLAD's message: the container the VLAD signs is the
+/// container the pairing runs for the log's first entry.
 ///
 /// ```rust,no_run
-/// use multi_proof::Multiproof;
 /// use multi_vlad::Vlad;
 /// use provenance_log::{log, Entry};
 ///
 /// # let vlad = Vlad::default();
-/// # let first_lock = Multiproof::default();
 /// # let entry = Entry::default();
 /// let log = log::Builder::new()
 ///     .with_vlad(&vlad)
-///     .with_first_lock(&first_lock)
 ///     .append_entry(&entry)
 ///     .try_build()
 ///     .unwrap();
@@ -157,10 +156,6 @@ pub struct Log {
     pub head: Multihash,
     /// Entry objects are stored in a map indexed by their content address
     pub entries: Entries,
-    /// The declaration book that files the lock containers' declarations the
-    /// runs resolve; the acceptance gate resolves each root lock container
-    /// against the root declaration pattern here
-    pub declares: DeclarationBook,
     /// The committed one-time-key consumption record of the log, in the
     /// canonical guard export form; the acceptance gate seeds its reuse
     /// checks with this record, and the consumption an admitted proposal's
@@ -169,9 +164,9 @@ pub struct Log {
 }
 
 impl PartialEq for Log {
-    /// Equality compares the log's encoded content alone: the declaration
-    /// book and the one-time-state record are site metadata, and carrying
-    /// them in the comparison would break content equality
+    /// Equality compares the log's encoded content alone: the one-time-state
+    /// record is site metadata, and carrying it in the comparison would
+    /// break content equality
     fn eq(&self, other: &Self) -> bool {
         self.version == other.version
             && self.vlad == other.vlad
@@ -310,7 +305,6 @@ impl<'a> TryDecodeFrom<'a> for Log {
                 foot,
                 head,
                 entries,
-                declares: DeclarationBook::default(),
                 consumed_one_time: Vec::new(),
             },
             ptr,
@@ -355,9 +349,10 @@ impl<'a> Iterator for EntryIter<'a> {
 /// the current and proposed key-value pair maps of one pairing run
 ///
 /// The current map carries the replay state the key-value data ids read,
-/// and the proposed map carries the state the pending entry's operations
-/// produce. Both maps key on the full key path strings the executor
-/// resolves under its context path.
+/// and the proposed map carries the entry field view of the pending entry:
+/// the entry's own fields, its locks, and its proofs, with no entry op
+/// applied before acceptance. Both maps key on the full key path strings
+/// the executor resolves under its context path.
 fn pair_maps(
     kvp: &Kvp<'_>,
     entry: &Entry,
@@ -367,6 +362,9 @@ fn pair_maps(
         current.insert(key.to_string(), pair_value(value));
     }
     let mut proposed = current.clone();
+    // the pending entry's own ops publish ahead of the replay apply: the
+    // pairing's state checks resolve the keys the entry publishes, and the
+    // replay state folds the same ops alone after the entry verifies
     for op in entry.ops() {
         match op {
             crate::Op::Update(path, value) => {
@@ -376,6 +374,20 @@ fn pair_maps(
                 proposed.remove(path.as_str());
             }
             crate::Op::Noop(_) => {}
+        }
+    }
+    // the entry's own field paths, locks, and named proofs resolve over
+    // the pending entry's view: the container regions the entry carries
+    // resolve before any replay apply reads them
+    let field_paths = ENTRY_FIELDS
+        .iter()
+        .map(|path| (*path).to_string())
+        .chain((0..entry.locks.len()).map(|index| format!("/locks/{index}")))
+        .chain(entry.proofs.keys().map(|name| format!("/proofs/{name}")));
+    for path in field_paths {
+        let field = Key::try_from(path.as_str()).expect("the entry field paths parse as key paths");
+        if let Some(value) = entry.get_value(&field) {
+            proposed.insert(path, pair_value(&value));
         }
     }
     (current, proposed)
@@ -428,9 +440,6 @@ struct VerifyIter<'a> {
     /// The genesis entry link of the verified log, which composes into the
     /// position records of the entries after the genesis one
     genesis_link: &'a Multihash,
-    /// The declaration book the pairing runs resolve their declarations
-    /// from
-    declares: &'a DeclarationBook,
     /// the committed one-time-state record of the pass, seeded from the
     /// log's record and grown by every admitted entry's consumption
     one_time_record: Vec<u8>,
@@ -581,6 +590,11 @@ impl<'a> Iterator for VerifyIter<'a> {
         let context_path = String::from("/");
         let log_vlad: Vec<u8> = Vec::from(self.vlad.clone());
         let update_content = update.update_content.clone();
+        // the VLAD's own combined commit: the genesis program's
+        // identity checks read the commit as the pushed material the
+        // `push-vlad-signature` step serves, so the seed installs the bare
+        // Multisig the VLAD carries
+        let vlad_signature = Vec::from(self.vlad.multisig());
         let (current, proposed) = pair_maps(&self.kvp, entry);
         // the committed one-time-state record at entry start seeds every
         // pair of this entry, so a failed pair's consumption never merges
@@ -592,22 +606,14 @@ impl<'a> Iterator for VerifyIter<'a> {
         let mut count = 0;
         let mut lock_fail_reason: Option<String> = None;
         for lock in &self.locks {
-            // the declaration the pairing resolves: the container the book
-            // files carries its declaration, and an unfiled container runs
-            // against the empty declaration
-            let declaration = self
-                .declares
-                .get(&Vec::from(lock.clone()))
-                .cloned()
-                .unwrap_or_else(Declaration::new);
             let mut host = ScriptContext::new(
                 current.clone(),
                 proposed.clone(),
                 context_path.clone(),
                 log_vlad.clone(),
                 update_content.clone(),
-                declaration,
             );
+            host.with_vlad_signature(vlad_signature.clone());
             let mut guard = match pair_guard(&entry_seed) {
                 Ok(guard) => guard,
                 Err(error) => {
@@ -750,7 +756,6 @@ impl Log {
             error: None,
             vlad: &self.vlad,
             genesis_link: &self.foot,
-            declares: &self.declares,
             one_time_record: self.consumed_one_time.clone(),
         }
     }
@@ -758,29 +763,48 @@ impl Log {
     /// Try to add an entry to the p.log
     ///
     /// The structural acceptance gate runs over the appended entry before
-    /// it joins the replay: the governing lock containers are the last
-    /// entry's, or the first lock while the log has no entries. A
-    /// version-differing entry rejects before the gate: the log plays only
-    /// its own current entry version. The one-time-state record the gate
-    /// reports commits only after the replay succeeds.
+    /// it joins the replay. A version-differing entry rejects before the
+    /// gate: the log plays only its own current entry version. The
+    /// one-time-state record the gate reports commits only after the
+    /// replay succeeds.
     pub fn try_append(&mut self, entry: &Entry) -> Result<(), Error> {
         // a version-differing entry rejects before the gate: the log plays
         // only its own current entry version
         if entry.version != Version::CURRENT {
             return Err(EntryError::InvalidVersion(entry.version.as_u64() as usize).into());
         }
+        // installation detection: the entry's own root lock container
+        // frames the standing root's program bytes. A root lock whose
+        // framed program bytes the log's first lock does not carry is an
+        // in-place root migration the append rejects before the gate and
+        // the replay run.
+        let entry_root = entry.locks.iter().find(|lock| {
+            lock.attributes
+                .get(&AttrId::Context)
+                .is_none_or(|value| value.as_slice() == b"/")
+        });
+        if let Some(entry_root) = entry_root {
+            let standing = container::decode_verifier_payload(self.first_lock.payload()).ok();
+            if standing
+                .as_ref()
+                .map(multi_transcript::Program::encode)
+                .as_deref()
+                != Some(entry_root.payload())
+            {
+                return Err(ProposalError::RootPattern {
+                    msg: "the entry's root lock container frames a program the log's first \
+                          lock does not carry: the root is installed through the genesis alone"
+                        .to_string(),
+                }
+                .into());
+            }
+        }
         // the gate runs over the pending current-version entry and reports
         // the merged one-time-state record of its verified containers
-        let governing = match self.entries.values().max() {
-            Some(head) => head.locks.clone(),
-            None => vec![self.first_lock.clone()],
-        };
         let outcome = gate(
             entry,
             &ProposalInputs {
-                governing_locks: &governing,
                 consumed: &self.consumed_one_time,
-                book: &self.declares,
                 genesis_link: &self.foot,
             },
         )?;
@@ -824,7 +848,6 @@ pub struct Builder {
     foot: Option<Multihash>,
     head: Option<Multihash>,
     entries: Entries,
-    declares: DeclarationBook,
 }
 
 impl Default for Builder {
@@ -836,7 +859,6 @@ impl Default for Builder {
             foot: None,
             head: None,
             entries: Entries::default(),
-            declares: DeclarationBook::default(),
         }
     }
 }
@@ -877,12 +899,6 @@ impl Builder {
         self
     }
 
-    /// File the lock containers' declarations the runs resolve
-    pub fn with_declarations(mut self, declares: &DeclarationBook) -> Self {
-        self.declares = declares.clone();
-        self
-    }
-
     /// Add an entry at the head of the log and adjust the head and possibly
     /// the foot if this is the only entry
     pub fn append_entry(mut self, entry: &Entry) -> Self {
@@ -897,9 +913,17 @@ impl Builder {
     }
 
     /// Try to build the Log
+    ///
+    /// The log's first lock is the verifier container the VLAD signs: when
+    /// the builder carries no explicit first lock, the build seeds it from
+    /// the VLAD's message, so the container the pairing runs for the log's
+    /// first entry is the container the VLAD signed, byte for byte.
     pub fn try_build(&self) -> Result<Log, Error> {
         let vlad = self.vlad.clone().ok_or(LogError::MissingVlad)?;
-        let first_lock = self.first_lock.clone().ok_or(LogError::MissingFirstLock)?;
+        let first_lock = match self.first_lock.clone() {
+            Some(lock) => lock,
+            None => container::first_lock(&vlad)?,
+        };
         let foot = self.foot.clone().ok_or(LogError::MissingFoot)?;
         let head = self.head.clone().ok_or(LogError::MissingHead)?;
         let entries = self.entries.clone();
@@ -934,7 +958,6 @@ impl Builder {
             foot,
             head,
             entries,
-            declares: self.declares.clone(),
             consumed_one_time: Vec::new(),
         })
     }
@@ -946,7 +969,7 @@ mod tests {
     use crate::{container, Key, Op, SeqNo, Value};
     use multi_hash::mh;
     use multi_key::{Multikey, ViewBuilder};
-    use multi_proof::PositionContext;
+    use multi_proof::SuppliedValues;
     use multi_vlad::Vlad as VladType;
     use std::collections::BTreeMap;
 
@@ -977,14 +1000,59 @@ mod tests {
             .unwrap()
     }
 
+    /// mint a vlad identity and its first-lock container of the test flows
+    ///
+    /// A throwaway seqno-0 position composes over the null vlad, the
+    /// canonical root lock seals over it, and the vlad mint signs the
+    /// container as its identity commit: the container the pairing runs
+    /// for the log's first entry is the container the vlad signed. The
+    /// flow's real entries stage under the returned vlad, whose bytes the
+    /// real positions bind, and the lock's own freshness stays out of
+    /// every pairing the lock governs.
+    fn mint_vlad(secret: &Multikey, suite: &str, message: Option<&str>) -> (VladType, Multiproof) {
+        let staged = entry::Builder::default()
+            .with_vlad(&VladType::default())
+            .with_seqno(SeqNo::FIRST)
+            .with_ops(&[])
+            .with_unlock(&Multiproof::default())
+            .try_build(|_| Ok(BTreeMap::new()))
+            .unwrap();
+        let update =
+            proposal_position(&staged, &VladType::default(), &Multihash::default()).unwrap();
+        let lock = container::seal_lock(
+            &container::canonical_verifier_program(),
+            suite,
+            &update.position(),
+            None,
+            message,
+        )
+        .unwrap();
+        let vlad = multi_vlad::vlad::Builder::default()
+            .with_signing_key(secret)
+            .with_message(&Vec::from(lock.clone()))
+            .try_build()
+            .unwrap();
+        (vlad, lock)
+    }
+
+    /// the proofs-map value of the test flows
+    ///
+    /// The entry's own authorization material at the canonical
+    /// `/proofs/entry/` name: the map name carries the trailing slash the
+    /// resolved path serves, so the pairing's push steps and the entry's
+    /// proofs map resolve the same id.
+    fn entry_proofs(material: &[u8]) -> BTreeMap<String, Vec<u8>> {
+        BTreeMap::from([(String::from("entry/"), Vec::from(material))])
+    }
+
     /// one staged entry of the test flows
     ///
     /// The staged build composes the entry's position over a placeholder
-    /// unlock, seals the unlock container the entry carries, and rebuilds
-    /// the entry around the real unlock. The build-time composition and the
-    /// replay composition agree because both exclude the unlock region from
-    /// the position's content bytes.
-    #[allow(clippy::too_many_arguments)]
+    /// unlock, mints the unlock container over the entry's governing lock,
+    /// and rebuilds the entry around the real unlock with the mint's
+    /// authorization material at the `/proofs/entry/` name. The build-time
+    /// composition and the replay composition agree because both exclude
+    /// the unlock region from the position's content bytes.
     fn build_entry(
         vlad: &VladType,
         seqno: SeqNo,
@@ -993,7 +1061,6 @@ mod tests {
         ops: &[Op],
         locks: &[Multiproof],
         secret: &Multikey,
-        suite: &str,
     ) -> Entry {
         let mut staged = entry::Builder::default()
             .with_vlad(vlad)
@@ -1005,21 +1072,22 @@ mod tests {
             staged = staged.with_prev(prev);
         }
         let staged = staged.try_build(|_| Ok(BTreeMap::new())).unwrap();
-        let position: PositionContext = proposal_position(&staged, vlad, genesis_link)
-            .unwrap()
-            .position();
-        let unlock = container::build_unlock(secret, suite, &position).unwrap();
+        let update = proposal_position(&staged, vlad, genesis_link).unwrap();
+        let unlock =
+            container::build_unlock(secret, &locks[0], &update, &SuppliedValues::new()).unwrap();
 
         let mut builder = entry::Builder::default()
             .with_vlad(vlad)
             .with_seqno(seqno)
             .with_ops(ops)
             .with_locks(locks)
-            .with_unlock(&unlock.proof);
+            .with_unlock(&unlock.unlock);
         if let Some(prev) = prev {
             builder = builder.with_prev(prev);
         }
-        builder.try_build(|_| Ok(BTreeMap::new())).unwrap()
+        builder
+            .try_build(|_| Ok(entry_proofs(&unlock.material)))
+            .unwrap()
     }
 
     #[test]
@@ -1032,7 +1100,7 @@ mod tests {
     #[test]
     fn test_builder() {
         let (secret, primary) = (ml_dsa_key(0x11), ml_dsa_key(0x12));
-        let vlad = VladType::default();
+        let (vlad, first_lock) = mint_vlad(&secret, SUITE, None);
 
         let vlad_key_op = get_key_update_op("/vlad/key", &secret);
         let pubkey_op = get_key_update_op("/keys/primary", &primary);
@@ -1048,28 +1116,26 @@ mod tests {
 
         // the genesis entry composes its position with the null genesis
         // link: the rule every seqno-0 composition follows
-        let position = proposal_position(&staged, &vlad, &Multihash::default())
-            .unwrap()
-            .position();
-        let first_lock = container::first_lock(SUITE, &position, "test log").unwrap();
+        let update = proposal_position(&staged, &vlad, &Multihash::default()).unwrap();
         // the unlock's signer is the key the canonical state path
         // publishes: the pairing's program resolution binds the state key
         // material to the evidence's key material
-        let unlock = container::build_unlock(&primary, SUITE, &position).unwrap();
+        let unlock =
+            container::build_unlock(&primary, &first_lock, &update, &SuppliedValues::new())
+                .unwrap();
 
         let entry_first = entry::Builder::default()
             .with_vlad(&vlad)
             .with_seqno(SeqNo::FIRST)
             .with_locks(std::slice::from_ref(&first_lock))
             .with_ops(&[vlad_key_op, pubkey_op])
-            .with_unlock(&unlock.proof)
-            .try_build(|_| Ok(BTreeMap::new()))
+            .with_unlock(&unlock.unlock)
+            .try_build(|_| Ok(entry_proofs(&unlock.material)))
             .unwrap();
         let foot = entry_first.address();
 
         let log = Builder::new()
             .with_vlad(&vlad)
-            .with_first_lock(&first_lock)
             .append_entry(&entry_first)
             .try_build()
             .unwrap();
@@ -1094,7 +1160,7 @@ mod tests {
         // carry over entry to entry, and the log replay verifies clean
         let author = ml_dsa_key(0x21);
         let secondary = ml_dsa_key(0x22);
-        let vlad = VladType::default();
+        let (vlad, first_lock) = mint_vlad(&author, SUITE, None);
 
         let staged_first = entry::Builder::default()
             .with_vlad(&vlad)
@@ -1106,11 +1172,10 @@ mod tests {
             .with_unlock(&Multiproof::default())
             .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
-        let position_first = proposal_position(&staged_first, &vlad, &Multihash::default())
-            .unwrap()
-            .position();
-        let first_lock = container::first_lock(SUITE, &position_first, "chain").unwrap();
-        let unlock_first = container::build_unlock(&author, SUITE, &position_first).unwrap();
+        let update_first = proposal_position(&staged_first, &vlad, &Multihash::default()).unwrap();
+        let unlock_first =
+            container::build_unlock(&author, &first_lock, &update_first, &SuppliedValues::new())
+                .unwrap();
         let ops_first = staged_first.ops.clone();
         let e_first = entry::Builder::default()
             .with_vlad(&vlad)
@@ -1120,8 +1185,8 @@ mod tests {
                 get_key_update_op("/vlad/key", &author),
                 get_key_update_op("/keys/primary", &author),
             ])
-            .with_unlock(&unlock_first.proof)
-            .try_build(|_| Ok(BTreeMap::new()))
+            .with_unlock(&unlock_first.unlock)
+            .try_build(|_| Ok(entry_proofs(&unlock_first.material)))
             .unwrap();
         let link_first = e_first.address();
         assert_eq!(ops_first.len(), 2);
@@ -1140,7 +1205,6 @@ mod tests {
             ],
             &governing,
             &author,
-            SUITE,
         );
         let link_second = e_second.address();
         let e_third = build_entry(
@@ -1151,7 +1215,6 @@ mod tests {
             &[Op::Noop(Key::try_from("/keys/primary").unwrap())],
             &e_second.locks.clone(),
             &secondary,
-            SUITE,
         );
         let link_third = e_third.address();
         let e_fourth = build_entry(
@@ -1162,7 +1225,6 @@ mod tests {
             &[Op::Delete(Key::try_from("/hash").unwrap())],
             &e_third.locks.clone(),
             &secondary,
-            SUITE,
         );
 
         let log = Builder::new()
@@ -1199,7 +1261,7 @@ mod tests {
         // entry carries the seqno-1 entry's link, and the replay verifies
         // the link against the target entry's content address
         let author = ml_dsa_key(0x31);
-        let vlad = VladType::default();
+        let (vlad, first_lock) = mint_vlad(&author, SUITE, None);
         let ops = vec![get_key_update_op("/keys/primary", &author)];
 
         let staged = entry::Builder::default()
@@ -1209,18 +1271,16 @@ mod tests {
             .with_unlock(&Multiproof::default())
             .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
-        let position = proposal_position(&staged, &vlad, &Multihash::default())
-            .unwrap()
-            .position();
-        let first_lock = container::first_lock(SUITE, &position, "").unwrap();
-        let unlock = container::build_unlock(&author, SUITE, &position).unwrap();
+        let update = proposal_position(&staged, &vlad, &Multihash::default()).unwrap();
+        let unlock =
+            container::build_unlock(&author, &first_lock, &update, &SuppliedValues::new()).unwrap();
         let e_first = entry::Builder::default()
             .with_vlad(&vlad)
             .with_seqno(SeqNo::FIRST)
             .with_locks(std::slice::from_ref(&first_lock))
             .with_ops(&ops)
-            .with_unlock(&unlock.proof)
-            .try_build(|_| Ok(BTreeMap::new()))
+            .with_unlock(&unlock.unlock)
+            .try_build(|_| Ok(entry_proofs(&unlock.material)))
             .unwrap();
         let link_first = e_first.address();
         assert_eq!(SeqNo::new(4).lipmaa().as_u64(), 1);
@@ -1235,7 +1295,6 @@ mod tests {
             &[],
             std::slice::from_ref(&first_lock),
             &author,
-            SUITE,
         );
         let e_third = build_entry(
             &vlad,
@@ -1245,7 +1304,6 @@ mod tests {
             &[],
             std::slice::from_ref(&first_lock),
             &author,
-            SUITE,
         );
         let e_fourth = build_entry(
             &vlad,
@@ -1255,7 +1313,6 @@ mod tests {
             &[],
             std::slice::from_ref(&first_lock),
             &author,
-            SUITE,
         );
 
         // the lipmaa position: the staged builder and the final build both
@@ -1271,10 +1328,10 @@ mod tests {
             .with_unlock(&Multiproof::default())
             .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
-        let position_lipmaa = proposal_position(&staged_lipmaa, &vlad, &link_first)
-            .unwrap()
-            .position();
-        let unlock_lipmaa = container::build_unlock(&author, SUITE, &position_lipmaa).unwrap();
+        let update_lipmaa = proposal_position(&staged_lipmaa, &vlad, &link_first).unwrap();
+        let unlock_lipmaa =
+            container::build_unlock(&author, &first_lock, &update_lipmaa, &SuppliedValues::new())
+                .unwrap();
         let e_lipmaa = entry::Builder::default()
             .with_vlad(&vlad)
             .with_seqno(SeqNo::new(4))
@@ -1282,13 +1339,12 @@ mod tests {
             .with_lipmaa(&e_second.address())
             .with_ops(&[])
             .with_locks(std::slice::from_ref(&first_lock))
-            .with_unlock(&unlock_lipmaa.proof)
-            .try_build(|_| Ok(BTreeMap::new()))
+            .with_unlock(&unlock_lipmaa.unlock)
+            .try_build(|_| Ok(entry_proofs(&unlock_lipmaa.material)))
             .unwrap();
 
         let log = Builder::new()
             .with_vlad(&vlad)
-            .with_first_lock(&e_first.locks().next().unwrap().clone())
             .append_entry(&e_first)
             .append_entry(&e_second)
             .append_entry(&e_third)
@@ -1313,10 +1369,10 @@ mod tests {
             .with_unlock(&Multiproof::default())
             .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
-        let position_wrong = proposal_position(&staged_wrong, &vlad, &link_first)
-            .unwrap()
-            .position();
-        let unlock_wrong = container::build_unlock(&author, SUITE, &position_wrong).unwrap();
+        let update_wrong = proposal_position(&staged_wrong, &vlad, &link_first).unwrap();
+        let unlock_wrong =
+            container::build_unlock(&author, &first_lock, &update_wrong, &SuppliedValues::new())
+                .unwrap();
         let e_wrong = entry::Builder::default()
             .with_vlad(&vlad)
             .with_seqno(SeqNo::new(4))
@@ -1324,8 +1380,8 @@ mod tests {
             .with_lipmaa(&e_fourth.address())
             .with_ops(&[])
             .with_locks(std::slice::from_ref(&first_lock))
-            .with_unlock(&unlock_wrong.proof)
-            .try_build(|_| Ok(BTreeMap::new()))
+            .with_unlock(&unlock_wrong.unlock)
+            .try_build(|_| Ok(entry_proofs(&unlock_wrong.material)))
             .unwrap();
         let bad = Builder::new()
             .with_vlad(&vlad)
@@ -1348,7 +1404,7 @@ mod tests {
         // a mid-log entry whose prev link stays null is a spliced chain the
         // replay rejects before any pairing runs
         let author = ml_dsa_key(0x41);
-        let vlad = VladType::default();
+        let (vlad, first_lock) = mint_vlad(&author, SUITE, None);
         let ops = vec![get_key_update_op("/keys/primary", &author)];
 
         let staged = entry::Builder::default()
@@ -1358,18 +1414,16 @@ mod tests {
             .with_unlock(&Multiproof::default())
             .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
-        let position = proposal_position(&staged, &vlad, &Multihash::default())
-            .unwrap()
-            .position();
-        let first_lock = container::first_lock(SUITE, &position, "").unwrap();
-        let unlock = container::build_unlock(&author, SUITE, &position).unwrap();
+        let update = proposal_position(&staged, &vlad, &Multihash::default()).unwrap();
+        let unlock =
+            container::build_unlock(&author, &first_lock, &update, &SuppliedValues::new()).unwrap();
         let e_first = entry::Builder::default()
             .with_vlad(&vlad)
             .with_seqno(SeqNo::FIRST)
             .with_locks(std::slice::from_ref(&first_lock))
             .with_ops(&ops)
-            .with_unlock(&unlock.proof)
-            .try_build(|_| Ok(BTreeMap::new()))
+            .with_unlock(&unlock.unlock)
+            .try_build(|_| Ok(entry_proofs(&unlock.material)))
             .unwrap();
 
         // the spliced entry: no prev link, its own unlock carries nothing,
@@ -1414,7 +1468,7 @@ mod tests {
         use crate::error::ProposalError;
 
         let author = ml_dsa_key(0x51);
-        let vlad = VladType::default();
+        let (vlad, first_lock) = mint_vlad(&author, SUITE, None);
         let ops = vec![get_key_update_op("/keys/primary", &author)];
 
         let staged = entry::Builder::default()
@@ -1424,33 +1478,40 @@ mod tests {
             .with_unlock(&Multiproof::default())
             .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
-        let position = proposal_position(&staged, &vlad, &Multihash::default())
-            .unwrap()
-            .position();
-        let first_lock = container::first_lock(SUITE, &position, "").unwrap();
-        let unlock = container::build_unlock(&author, SUITE, &position).unwrap();
+        let update = proposal_position(&staged, &vlad, &Multihash::default()).unwrap();
+        let unlock =
+            container::build_unlock(&author, &first_lock, &update, &SuppliedValues::new()).unwrap();
         let e_first = entry::Builder::default()
             .with_vlad(&vlad)
             .with_seqno(SeqNo::FIRST)
             .with_locks(std::slice::from_ref(&first_lock))
             .with_ops(&ops)
-            .with_unlock(&unlock.proof)
-            .try_build(|_| Ok(BTreeMap::new()))
+            .with_unlock(&unlock.unlock)
+            .try_build(|_| Ok(entry_proofs(&unlock.material)))
             .unwrap();
 
         let mut log = Builder::new()
             .with_vlad(&vlad)
-            .with_first_lock(&first_lock)
             .append_entry(&e_first)
             .try_build()
             .unwrap();
 
-        // the entry installs a new lock container: the gate resolves the
-        // root container's declaration through the log's declaration book,
-        // and the book is unfilled, so the gate rejects the append before
-        // the replay runs, naming the root pattern duty
-        let new_lock =
-            container::first_lock(SUITE, &position, "the replacement root lock").unwrap();
+        // the entry installs a new lock container: the entry's root lock
+        // frames the state-key program of another key path, whose framed
+        // bytes the standing root does not carry, so the installation
+        // detection rejects the append before the gate and the replay run,
+        // naming the root pattern duty
+        let new_lock = container::seal_lock(
+            &container::state_key_program(
+                &Key::try_from("/keys/rotation")
+                    .expect("the rotation key path parses as a key path"),
+            ),
+            SUITE,
+            &update.position(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_ne!(new_lock, first_lock);
         let e_second = entry::Builder::default()
             .with_vlad(&vlad)
@@ -1512,8 +1573,8 @@ mod tests {
             .unwrap()
             .try_build()
             .unwrap();
-        let vlad = VladType::default();
         let author = ml_dsa_key(0x61);
+        let (vlad, first_lock) = mint_vlad(&author, XMSS_SUITE, Some("reuse"));
         // the xmss stateful key is the log's authorization key at
         // /keys/primary, and the author key rides /vlad/key as the log
         // identity
@@ -1529,25 +1590,22 @@ mod tests {
             .with_unlock(&Multiproof::default())
             .try_build(|_| Ok(BTreeMap::new()))
             .unwrap();
-        let position = proposal_position(&staged, &vlad, &Multihash::default())
-            .unwrap()
-            .position();
-        let first_lock = container::first_lock(XMSS_SUITE, &position, "reuse").unwrap();
-        let unlock_valid = container::build_unlock(&xmss, XMSS_SUITE, &position).unwrap();
+        let update = proposal_position(&staged, &vlad, &Multihash::default()).unwrap();
+        let unlock_valid =
+            container::build_unlock(&xmss, &first_lock, &update, &SuppliedValues::new()).unwrap();
         let e_first = entry::Builder::default()
             .with_vlad(&vlad)
             .with_seqno(SeqNo::FIRST)
             .with_locks(std::slice::from_ref(&first_lock))
             .with_ops(&ops)
-            .with_unlock(&unlock_valid.proof)
-            .try_build(|_| Ok(BTreeMap::new()))
+            .with_unlock(&unlock_valid.unlock)
+            .try_build(|_| Ok(entry_proofs(&unlock_valid.material)))
             .unwrap();
         let link_first = e_first.address();
 
         // the valid pair verifies and reports the consumption it recorded
         let good = Builder::new()
             .with_vlad(&vlad)
-            .with_first_lock(&first_lock)
             .append_entry(&e_first)
             .try_build()
             .unwrap();
@@ -1588,7 +1646,7 @@ mod tests {
 
         // seqno 1: the unlock container signs from the stale original
         // state, which produces the leaf-0 signature again — a reuse
-        let stale_position = proposal_position(
+        let stale_update = proposal_position(
             &entry::Builder::default()
                 .with_vlad(&vlad)
                 .with_seqno(SeqNo::new(1))
@@ -1604,9 +1662,10 @@ mod tests {
             &vlad,
             &link_first,
         )
-        .unwrap()
-        .position();
-        let stale_unlock = container::build_unlock(&xmss, XMSS_SUITE, &stale_position).unwrap();
+        .unwrap();
+        let stale_unlock =
+            container::build_unlock(&xmss, &first_lock, &stale_update, &SuppliedValues::new())
+                .unwrap();
         let e_reuse = entry::Builder::default()
             .with_vlad(&vlad)
             .with_seqno(SeqNo::new(1))
@@ -1616,13 +1675,12 @@ mod tests {
                 get_key_update_op("/vlad/key", &author),
                 get_key_update_op("/keys/primary", &xmss),
             ])
-            .with_unlock(&stale_unlock.proof)
-            .try_build(|_| Ok(BTreeMap::new()))
+            .with_unlock(&stale_unlock.unlock)
+            .try_build(|_| Ok(entry_proofs(&stale_unlock.material)))
             .unwrap();
 
         let reuse_log = Builder::new()
             .with_vlad(&vlad)
-            .with_first_lock(&first_lock)
             .append_entry(&e_first)
             .append_entry(&e_reuse)
             .try_build()

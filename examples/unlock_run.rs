@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! An unlock container preparing the run state before the verifier executes.
+//! An unlock pair running the two-stage deposit handoff.
 //!
-//! The example walks the pre-log pairing the log replay drives: the unlock
-//! container is an explicit prover multiproof the author seals over the
-//! pending position, the executor derives the prover side of the lock's
-//! framed program, the prover run absorbs and seals the run state under the
-//! pairing's namespace, and the verifier run opens that state and executes
-//! the program's checks. The walk prints both stages and the winning pair's
-//! consumption record.
+//! The example walks the pre-log pairing the log replay drives: over a
+//! staged pending entry's position, the lock container is a verifier
+//! multiproof whose payload frames the canonical verifier program, the
+//! unlock container is the explicit push-only prover multiproof the author
+//! mints over that lock, the prover run resolves its pushes and records
+//! the deposit table under the pairing's namespace, and the verifier run
+//! opens that table and executes the program's checks. The walk prints
+//! both stages and the winning pair's consumption record.
 
 use multi_codec::Codec;
 use multi_hash::Multihash;
 use multi_key::{Builder as KeyBuilder, Multikey, ViewBuilder};
-use multi_proof::{Declaration, KvpValue, Multiproof, ScriptContext, SignStateGuard};
+use multi_proof::{KvpValue, Multiproof, ScriptContext, SignStateGuard, SuppliedValues};
 use multi_trait::Null as _;
-use multi_vlad::{verifier_container, vlad};
+use multi_vlad::Vlad;
 use provenance_log::{container, entry, proposal_position, Op, SeqNo, Value, RUN_NAMESPACE};
 use std::collections::BTreeMap;
 
@@ -45,32 +46,33 @@ fn published_key(secret: &Multikey) -> Vec<u8> {
     )
 }
 
-/// the proposed side of the run state, from the pending entry's ops
+/// the run state's key-value pairs, from the pending entry's publishes
 ///
-/// The verifier program resolves its signature keys from the proposed side
-/// of the pending entry: the map carries the entry's publishes the same way
-/// the log replay's pair maps compose them.
-fn proposed_side(ops: &[Op]) -> BTreeMap<String, KvpValue> {
+/// The verifier program resolves its signature key from the pending
+/// entry's own publishes over the pre-log state: the map carries the
+/// entry's ops the same way the pairing's key-value class resolves them,
+/// and it carries the entry's own authorization material at the
+/// `/proofs/entry/` path the program's push step names.
+fn run_state(ops: &[Op], material: &[u8]) -> BTreeMap<String, KvpValue> {
     let mut proposed: BTreeMap<String, KvpValue> = BTreeMap::new();
     for op in ops {
         if let Op::Update(path, Value::Data(bytes)) = op {
             proposed.insert(path.to_string(), KvpValue::Bin(bytes.clone()));
         }
     }
+    proposed.insert(
+        "/proofs/entry/".to_string(),
+        KvpValue::Bin(material.to_vec()),
+    );
     proposed
 }
 
 fn main() {
     let secret = author_key();
     let published = published_key(&secret);
-    let vlad = vlad::Builder::default()
-        .with_signing_key(&secret)
-        .with_message(&verifier_container(b"example pre-log unlock run"))
-        .try_build()
-        .expect("the example identity builds");
 
-    // the pending pre-log entry: a seqno-0 record with a null prev link whose
-    // position composes over the null genesis link
+    // the pending pre-log entry: a seqno-0 record over the null vlad with a
+    // null prev link whose position composes over the null genesis link
     let ops = [
         Op::Update(
             "/vlad/key".try_into().expect("the key path builds"),
@@ -82,46 +84,52 @@ fn main() {
         ),
     ];
     let staged = entry::Builder::default()
-        .with_vlad(&vlad)
+        .with_vlad(&Vlad::null())
         .with_seqno(SeqNo::FIRST)
         .with_ops(&ops)
-        .with_unlock(&Multiproof::null())
+        .with_unlock(&Multiproof::default())
         .try_build(|_| Ok(BTreeMap::new()))
         .expect("the staged entry builds");
-    let update = proposal_position(&staged, &vlad, &Multihash::default())
+    let update = proposal_position(&staged, &Vlad::null(), &Multihash::default())
         .expect("the pending position composes");
 
-    // the verifier container: the canonical lock program rides its framed
-    // payload, and the explicit prover container is the unlock the pairing
-    // resolves
-    let lock = container::first_lock(SUITE, &update.position(), "example pre-log run")
-        .expect("the verifier container seals");
-    let unlock = container::build_unlock(&secret, SUITE, &update.position())
+    // the containers: the lock seals over the staged position with the
+    // canonical verifier program in its framed payload, and the prover
+    // container is the unlock the pairing resolves
+    let lock = container::seal_lock(
+        &container::canonical_verifier_program(),
+        SUITE,
+        &update.position(),
+        None,
+        Some("example pre-log run"),
+    )
+    .expect("the verifier container seals");
+    let unlock = container::build_unlock(&secret, &lock, &update, &SuppliedValues::new())
         .expect("the prover container seals");
     println!(
         "containers: verifier carries {} framed program octets, prover sealed over the same position",
         lock.payload().len()
     );
 
-    // the run context: the pre-log state resolves the signature key from the
-    // proposed side the pending entry publishes, and the namespace binding
-    // starts empty
+    // the run context: the pre-log state resolves the signature key from
+    // the proposed side the pending entry publishes and the pushed
+    // Multisig from the mint's authorization material, and the namespace
+    // binding starts empty
     let mut host = ScriptContext::new(
         BTreeMap::new(),
-        proposed_side(&ops),
+        run_state(&ops, &unlock.material),
         "/".to_string(),
-        Vec::from(vlad),
+        update.log_vlad.clone(),
         update.update_content.clone(),
-        Declaration::new(),
     );
     let mut guard = SignStateGuard::new();
     let outcome =
-        container::run_two_stage(&unlock.proof, &lock, &update, &mut host, Some(&mut guard))
+        container::run_two_stage(&unlock.unlock, &lock, &update, &mut host, Some(&mut guard))
             .expect("the two-stage pairing verifies");
-    println!("stage one: the derived prover run sealed its run state under {RUN_NAMESPACE:?}");
-    println!("stage two: the verifier run opened that state and paired the history checkpoint");
+    println!("stage one: the prover run deposited its pushed material under {RUN_NAMESPACE:?}");
+    println!("stage two: the verifier run opened that deposit and paired the history checkpoint");
     println!(
-        "close: the unlock's proof verified for the recorded sign-message squeeze; \
+        "close: the unlock's pushed Multisig verified for the recorded sign-message squeeze; \
         the winning pair sealed a consumption record of {} octets",
         outcome.consumed.len()
     );
