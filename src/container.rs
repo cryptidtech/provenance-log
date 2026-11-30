@@ -837,6 +837,71 @@ pub struct CreatedUnlock {
     pub advanced_key: Option<multi_key::Multikey>,
 }
 
+/// compose the unlock carrier of one signed-challenge pairing
+///
+/// The prover container the entry's unlock field carries: the minted
+/// statement's attribute set with the framed push-only program
+/// ([`unlock_prover_program`]) as the family payload. The container carries
+/// the governing lock's own purpose, scheme suite, and context binding over
+/// the author the caller's public key names, and the pending entry's
+/// position freshness. The container is proof free: the mint signs the
+/// challenge and the material rides the entry's proofs map at the
+/// `/proofs/entry/` name.
+///
+/// A caller that needs the carrier bytes before
+/// [`build_unlock`](self::build_unlock) runs the mint — a genesis mint
+/// whose producing mirror mirrors the `/entry/` self-link the carrier's
+/// own bytes compose — composes the carrier first and mirrors it, and the
+/// recomposition inside the mint composes the same bytes.
+///
+/// # Arguments
+///
+/// * `lock` - the governing lock container, whose purpose, suite, and
+///   context binding the carrier carries
+/// * `update` - the pending entry's position record, whose derived
+///   freshness the carrier binds
+/// * `public_key` - the author's public key the carrier names
+///
+/// # Errors
+///
+/// Returns [`LogError::ProgramRejected`] for a governing lock that names
+/// no scheme suite or a suite that does not decode as UTF-8, and the
+/// statement-rule errors of the carrier build.
+pub fn compose_unlock_carrier(
+    lock: &Multiproof,
+    update: &UpdateContext,
+    public_key: &multi_key::Multikey,
+) -> Result<Multiproof, Error> {
+    // the suite the governing lock's own attribute set carries
+    let suite_bytes =
+        lock.attributes
+            .get(&AttrId::SchemeSuite)
+            .ok_or(LogError::ProgramRejected {
+                msg: "the governing lock statement carries no scheme suite".to_string(),
+            })?;
+    let suite =
+        String::from_utf8(suite_bytes.clone()).map_err(|error| LogError::ProgramRejected {
+            msg: format!("the scheme suite does not decode as UTF-8: {error}"),
+        })?;
+    let freshness = update.derived_freshness()?;
+    // the unlock carrier: the minted statement's attribute set, with the
+    // framed push-only program as the family payload
+    let program = unlock_prover_program();
+    let mut carrier = Builder::new(Role::Prover, Family::SignedChallenge, lock.purpose())
+        .with_payload(encode_prover_payload(&program))
+        .with_key_algorithm(public_key.codec())
+        .with_public_key(&Vec::from(public_key.clone()))
+        .with_subject(&update.subject)
+        .with_freshness(&freshness)
+        .with_scheme_suite(&suite)
+        .with_sponge_mode(SpongeMode::ACTIVE);
+    carrier = match lock.attributes.get(&AttrId::Context) {
+        Some(context) => carrier.with_context(context),
+        None => carrier.with_key_purpose(0),
+    };
+    Ok(carrier.try_build()?)
+}
+
 /// mint the unlock container and the authorization material of one entry
 ///
 /// The mint runs the producer builder of the statement protocol over the
@@ -878,19 +943,6 @@ pub fn build_unlock(
     update: &UpdateContext,
     supplied: &SuppliedValues,
 ) -> Result<CreatedUnlock, Error> {
-    // the suite and context the mint and the carrier compose their
-    // statements over: the governing lock's own attribute set
-    let suite_bytes =
-        lock.attributes
-            .get(&AttrId::SchemeSuite)
-            .ok_or(LogError::ProgramRejected {
-                msg: "the governing lock statement carries no scheme suite".to_string(),
-            })?;
-    let suite =
-        String::from_utf8(suite_bytes.clone()).map_err(|error| LogError::ProgramRejected {
-            msg: format!("the scheme suite does not decode as UTF-8: {error}"),
-        })?;
-    let freshness = update.derived_freshness()?;
     let public_key = multi_key::ViewBuilder::new(secret_key)
         .conv()
         .build()
@@ -904,23 +956,11 @@ pub fn build_unlock(
 
     // the unlock carrier: the minted statement's attribute set, with the
     // framed push-only program as the family payload
-    let program = unlock_prover_program();
-    let mut carrier = Builder::new(Role::Prover, Family::SignedChallenge, lock.purpose())
-        .with_payload(encode_prover_payload(&program))
-        .with_key_algorithm(public_key.codec())
-        .with_public_key(&Vec::from(public_key.clone()))
-        .with_subject(&update.subject)
-        .with_freshness(&freshness)
-        .with_scheme_suite(&suite)
-        .with_sponge_mode(SpongeMode::ACTIVE);
-    carrier = match lock.attributes.get(&AttrId::Context) {
-        Some(context) => carrier.with_context(context),
-        None => carrier.with_key_purpose(0),
-    };
-    let unlock = carrier.try_build()?;
+    let unlock = compose_unlock_carrier(lock, update, &public_key)?;
 
     // the mint: the unlock carrier's own bytes ride the producing mirror
     // under the /entry/unlock id the genesis program absorbs
+    let program = unlock_prover_program();
     let mut supplied = supplied.clone();
     supplied.insert(Vec::from(b"/entry/unlock"), Vec::from(unlock.clone()));
     let created = ProverMultiproof::builder(lock)

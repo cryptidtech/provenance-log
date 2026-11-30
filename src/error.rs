@@ -41,6 +41,9 @@ pub enum Error {
     /// Proposal gate error
     #[error(transparent)]
     Proposal(#[from] ProposalError),
+    /// Genesis ceremony error
+    #[error(transparent)]
+    Genesis(#[from] GenesisError),
     /// Operation error
     #[error(transparent)]
     Value(#[from] ValueError),
@@ -465,6 +468,79 @@ pub enum ProposalError {
     RootPattern {
         /// The rule failure
         msg: String,
+    },
+}
+
+/// Errors of the genesis ceremony
+///
+/// The ceremony aborts before it publishes anything: the entry point
+/// builds the whole genesis set in memory, so a rejected step leaves the
+/// caller with the error alone. **Recovery**: rerun the ceremony, which
+/// mints fresh keys; a ceremony's key material never survives an abort.
+#[derive(Clone, Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum GenesisError {
+    /// The threshold share count is below the two-share floor
+    ///
+    /// The recovery tier backs the log's root program with a threshold
+    /// set of at least two shares: a t-of-n set with `t < 2` carries no
+    /// threshold property, and a single-share set is the single-signer
+    /// tier the `/keys/primary` anchor already serves.
+    ///
+    /// **Recovery**: run the ceremony with a threshold of two or more.
+    #[error("the recovery threshold {threshold} is below the two-share floor")]
+    ThresholdTooLow {
+        /// The requested threshold
+        threshold: usize,
+    },
+
+    /// The offered share count is below the requested threshold
+    ///
+    /// A t-of-n set with `n < t` verifies nothing: the threshold check of
+    /// the root program needs `t` shares to back any recovery entry.
+    ///
+    /// **Recovery**: run the ceremony with at least `threshold` shares.
+    #[error("the recovery share count {count} is below the threshold {threshold}")]
+    ShareCountBelowThreshold {
+        /// The requested threshold
+        threshold: usize,
+        /// The requested share count
+        count: usize,
+    },
+
+    /// The ceremony failed at one of its steps
+    ///
+    /// The step names the part of the construction that failed, and the
+    /// message carries the underlying error. An aborted ceremony
+    /// publishes nothing and keeps no key material: the minted secrets
+    /// drop out of scope with the call.
+    ///
+    /// **Recovery**: rerun the ceremony with fresh material; check the
+    /// message for the step's own cause.
+    #[error("the genesis ceremony failed at the {step} step: {msg}")]
+    CeremonyFailed {
+        /// The ceremony step that failed
+        step: &'static str,
+        /// The underlying error of the step
+        msg: String,
+    },
+
+    /// A recovery share replays a one-time leaf the holder already holds
+    ///
+    /// The holder's record carries the leaf the share's signature consumed,
+    /// and the replayed share names the pair again: the signature share
+    /// under the recorded position is a replay, and the holder's threshold
+    /// entry that carries it rejects before any combine runs.
+    ///
+    /// **Recovery**: reject the replayed share, and hold the threshold set
+    /// short: a log whose holders replay share leaves loses its recovery
+    /// tier's remaining signatures.
+    #[error("share {identifier} reused the one-time leaf {leaf}")]
+    ShareLeafReuse {
+        /// The share identifier whose material reused the leaf
+        identifier: u8,
+        /// The reused one-time leaf
+        leaf: u64,
     },
 }
 

@@ -111,7 +111,7 @@ fn lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// the proposal content bytes of an entry
+/// the proposal content bytes of an entry, the crate-visible form
 ///
 /// The canonical encoding of the entry's ops region in the entry's binary
 /// layout order, with the container regions and the proofs map excluded,
@@ -120,8 +120,10 @@ fn lower_hex(bytes: &[u8]) -> String {
 /// these bytes compose, and including it in the composition would make
 /// the container's own bytes part of the value it binds. The lock
 /// containers speak through the pairing that runs their framed programs
-/// over the composed record.
-fn update_content(entry: &Entry) -> Vec<u8> {
+/// over the composed record. The ceremony composes its own publication
+/// target records over the same bytes, so every record of the genesis
+/// proposal derives its freshness over one shared content rule.
+pub(crate) fn update_content(entry: &Entry) -> Vec<u8> {
     let mut content = Vec::new();
     Varuint(entry.ops.len()).encode_into_buffer(&mut content);
     entry

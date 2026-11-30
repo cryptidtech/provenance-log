@@ -161,6 +161,19 @@
 //! }
 //! ```
 //!
+//! ## The Genesis Ceremony
+//!
+//! The canonical genesis ceremony mints the log-foot genesis as one
+//! construction: the two-leaf standing keys of the crate's `GENESIS_SUITE`
+//! suite, the ephemeral two-leaf pair of the genesis binding, the VLAD
+//! identity commit over the canonical genesis verifier container, the t-of-n
+//! recovery share set, and the genesis entry the structural gate and the
+//! first-lock run validate before anything returns. An aborted ceremony
+//! publishes nothing. The [`genesis`] module carries the entry point `run`
+//! and the returned [`Genesis`] set, [`record_recovery_share`] records a
+//! consumed recovery-share leaf, and the `genesis` example target walks the
+//! ceremony plus its replay.
+//!
 //! ## Security
 //!
 //! This crate implements several security measures:
@@ -221,7 +234,14 @@ pub use entry::{EncodedEntry, Entry};
 
 /// Errors produced by this library
 pub mod error;
-pub use error::Error;
+pub use error::{Error, GenesisError};
+
+/// The canonical genesis ceremony of the container-era genesis class
+///
+/// The module's entry point mints the whole genesis set as one
+/// construction and validates it before anything returns.
+pub mod genesis;
+pub use genesis::{record_recovery_share, Genesis, SUITE as GENESIS_SUITE};
 
 /// Key-path used in the Kvp
 pub mod key;

@@ -46,12 +46,40 @@ provenance-log crate by path:
   entry carries the two-purpose evidence the affected path's duties demand, and
   the engine's verify iterator replays the whole log and reads the rotated
   authorization key back.
+- `genesis`: the canonical genesis ceremony and its replay walk. The ceremony
+  mints the published set, the adopted set prints, and a fresh verifier replays
+  the log from the pinned foot.
 
 ```sh
 cargo run --example log_foot
 cargo run --example unlock_run
 cargo run --example update_flow
+cargo run --example genesis
 ```
+
+## Genesis ceremony
+
+The `genesis` module carries the canonical genesis ceremony. One call to
+`provenance_log::genesis::run(threshold, share_count, rng)` mints the
+log-foot genesis as one construction: the two-leaf standing keys of the
+`lamport-merkle-blake3-256-v1` suite, the ephemeral two-leaf binding pair, the
+VLAD identity commit over the canonical genesis verifier container, the t-of-n
+recovery share set, and the genesis entry the structural gate and the
+first-lock run validate before anything returns. An aborted ceremony publishes
+nothing, and the published `Genesis` set returns as one unit — the log, the
+VLAD, the first lock, the genesis entry, the advanced primary key, and the
+recovery shares. Each standing key spends leaf 0 on its own key-publication
+proof, so the returned key states carry the leaves their proofs left for the
+log's later signatures. The site's acceptance record pins the leaves the
+publication evidence consumed at adoption, while every replay re-verifies the
+genesis binding's leaves fresh. Recovery holders record each consumed share
+leaf through `genesis::record_recovery_share`, which rejects a repeated leaf
+position.
+
+See [`docs/genesis.md`](docs/genesis.md) for the ceremony steps, the
+leaf-budget cadence, and the pairing and record semantics, and the
+specification's "The Canonical Genesis Construction" section for the
+normative text.
 
 ## License
 

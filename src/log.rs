@@ -348,12 +348,12 @@ impl<'a> Iterator for EntryIter<'a> {
 
 /// the current and proposed key-value pair maps of one pairing run
 ///
-/// The current map carries the replay state the key-value data ids read,
+/// the current map carries the replay state the key-value data ids read,
 /// and the proposed map carries the entry field view of the pending entry:
 /// the entry's own fields, its locks, and its proofs, with no entry op
 /// applied before acceptance. Both maps key on the full key path strings
 /// the executor resolves under its context path.
-fn pair_maps(
+pub(crate) fn pair_maps(
     kvp: &Kvp<'_>,
     entry: &Entry,
 ) -> (BTreeMap<String, KvpValue>, BTreeMap<String, KvpValue>) {
@@ -773,27 +773,57 @@ impl Log {
         if entry.version != Version::CURRENT {
             return Err(EntryError::InvalidVersion(entry.version.as_u64() as usize).into());
         }
-        // installation detection: the entry's own root lock container
-        // frames the standing root's program bytes. A root lock whose
-        // framed program bytes the log's first lock does not carry is an
-        // in-place root migration the append rejects before the gate and
-        // the replay run.
+        // installation detection: the entry's root lock either re-carries
+        // the standing root's framed program or frames a new one. The
+        // standing root is the root lock the entry's locks replace: the
+        // head entry's root lock, or the log's first lock while the head
+        // entry carries no locks. The comparison reads the framed
+        // programs' instruction lists: the lock containers re-seal per
+        // authorized entry over the position block, so the instruction
+        // list is the value that stays stable across the entries. A root
+        // lock whose framed instruction list differs from the standing
+        // one rejects: no in-place migration entry exists, and a root
+        // installs its own structure through a genesis class only. A
+        // root lock that frames no decodable program rejects with the
+        // named root-pattern error.
         let entry_root = entry.locks.iter().find(|lock| {
             lock.attributes
                 .get(&AttrId::Context)
                 .is_none_or(|value| value.as_slice() == b"/")
         });
         if let Some(entry_root) = entry_root {
-            let standing = container::decode_verifier_payload(self.first_lock.payload()).ok();
-            if standing
-                .as_ref()
-                .map(multi_transcript::Program::encode)
-                .as_deref()
-                != Some(entry_root.payload())
-            {
+            let entry_program =
+                container::decode_verifier_payload(entry_root.payload()).map_err(|error| {
+                    ProposalError::RootPattern {
+                        msg: format!(
+                            "the entry's root lock container frames no decodable \
+                        verifier program: {error}"
+                        ),
+                    }
+                })?;
+            let standing_lock = self
+                .entries
+                .get(&self.head)
+                .and_then(|head| {
+                    head.locks.iter().find(|lock| {
+                        lock.attributes
+                            .get(&AttrId::Context)
+                            .is_none_or(|value| value.as_slice() == b"/")
+                    })
+                })
+                .unwrap_or(&self.first_lock);
+            let standing_program = container::decode_verifier_payload(standing_lock.payload())
+                .map_err(|error| ProposalError::RootPattern {
+                    msg: format!(
+                        "the standing root lock container frames no decodable \
+                        verifier program: {error}"
+                    ),
+                })?;
+            if entry_program.instructions() != standing_program.instructions() {
                 return Err(ProposalError::RootPattern {
-                    msg: "the entry's root lock container frames a program the log's first \
-                          lock does not carry: the root is installed through the genesis alone"
+                    msg: "the entry's root lock container frames a program the standing root \
+                          does not carry: the root installs its own structure through a genesis \
+                          class only"
                         .to_string(),
                 }
                 .into());
