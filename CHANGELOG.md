@@ -5,6 +5,109 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.0] - 2026-12-15
+
+The two-role stack release. The crate rides the `multi-proof` 0.6.0
+two-role container core and the `multi-transcript` 0.3.0 command stacks:
+every entry evaluates through exactly one entry-authorization run and
+one leaf run per published key, the run layer executes the canonical
+standing lock pairs, and the site ledger persists the one-time leaves
+the runs consumed. The 4.0.0 container-era surface — the unlock
+containers, the paired container model, the deposit-table handoff, the
+pairing runs, and the position contexts — retires whole. Entries and
+logs of the 4.0.0 wire stop decoding. No compatibility path ships.
+
+### Added
+
+- **The two-role evaluation layer.** The `proof` module carries the
+  crate's container types (`Multiproof`, `Purpose` with the
+  `EventAuthorization` and `KeyPublication` purposes, `Family` with the
+  `Signature` and `Mpcith` families). The `context` module is the run
+  interpreter over the two roles, with the caps, the role rules, the
+  static stack-shape check, the committed-state resolution rule, the
+  squeeze-only `sign` rule, the two-check rule, and the fail-closed
+  wildcard arm.
+- **The canonical standing pairs and the runners.** The `transcripts`
+  module carries the standing entry-authorization lock and the standing
+  key-publication lock, the genesis verifier and prover pair, the
+  prover builders per purpose, and the runners `prove`,
+  `verify_lock`, and `verify_genesis_lock` whose outcomes evaluate to
+  `CheckCount`.
+- **The provider.** `provider::PlogProvider` is the purpose-scoped
+  `CryptoProvider` for the runs: `new(purpose, keys)` plus
+  `persist_with` for the stateful-key advance, `with_seed` for the
+  declared one-time pairs, and `consumed_snapshot` for the export. The
+  provider enforces the purpose allowlist (which key codecs each
+  purpose authorizes) and the one-time leaf rules through the
+  `SignStateGuard` guard and its `LeafViolation` rejections. The
+  classic-signature authorization and the XEdDSA codecs ride the
+  `compat` feature.
+- **The node namespace and the winner ladder.** The `node` module
+  carries the node model (`Node`, `NodeKind`, `NodeUpdate`, and the
+  `LockAddress` digests) the ops apply over, and the `ladder` module
+  carries the winner rules that order two competing entries at the same
+  sequence number (the threshold classes, the lower count, the later
+  one-time position, and the lower content address).
+- **The site ledger API.** `OneTimePairs` carries the canonical
+  ledger record (`parse`, `export`, `insert`, `merge`, `positions`,
+  `latest`), and `ReportedEntry { count, entry, state, consumed }`
+  reports each verified entry with the positions its runs consumed.
+  `Log::consumed_one_time` carries the committed record that
+  `try_append` seeds from.
+
+### Changed
+
+- **Breaking — the wire moves to entry and log version 3.** An entry
+  carries exactly the evaluated container locks (the
+  entry-authorization lock and the leaf lock of each key publication)
+  and the proofs map named after the reserved nodes the proofs serve
+  (`/proofs/entry`, `/proofs/<path>`), and its content address is the
+  canonical multihash of the entry frames. The container-era address
+  forms and the `entry_cid_compat` surface retire, and a version-2
+  entry or log rejects at decode. No re-encoder exists.
+- **Breaking — the container-era API retires.** The `container`
+  module and `proposal_position`, the `PositionContext`,
+  `SuppliedValues`, and `ScriptContext` run-state surfaces,
+  `entry::Builder::with_unlock`, `log::Builder::with_first_lock`,
+  `run_two_stage` with the deposit-table namespaces, and the unlock-mint
+  producer-builder flow all leave the crate. The examples
+  `unlock_run` and `log_foot` go with them.
+- **Breaking — the ops and the namespace rules.** `Op::Noop` retires.
+  `Op::Update` carries a `NodeUpdate` (the optional kind, value, and
+  lock fields) over the node namespace, whose create, update, delete,
+  kind-change, and lock rules the reserved nodes (`/entry`, `/keys`,
+  the `/ctx` names, the reserved node list) bound. An update that binds
+  a lock names a lock address, and the entry-authorization lock of the
+  next entry resolves from the `/entry` node of the committed state.
+- **Breaking — the acceptance gate.** The `proposal::gate` structural
+  duties reject an entry whose locks do not form the exact set its
+  evaluation resolves, whose publication op binds a foreign lock, or
+  whose publication op updates a node the committed lock already
+  serves, fail-closed before any run starts.
+- **The genesis ceremony and the ledger.** The ceremony construction
+  stays canonical (the standing pairs, the ephemeral binding, the VLAD,
+  the genesis entry, the recovery shares), and it now seeds the
+  returned log's committed ledger with the one-time leaves its own
+  validation walk consumed, so an adopted log appends through
+  `try_append` directly and a replayed leaf rejects at once.
+  `record_recovery_share(&mut SignStateGuard, share_material)` records
+  each consumed share leaf, and `GenesisError` carries the
+  `ShareLeafReuse`, `ThresholdTooLow`, `ShareCountBelowThreshold`, and
+  `CeremonyFailed` arms.
+- **The feature surface.** `fips` swaps the sponge duplex to the
+  Shake256 duplex and the lock-address digest to the SHA2-512 multihash
+  (the challenge values differ between the modes, so a proof verifies
+  only in the mode that built it), `compat` authorizes six classic
+  signature codecs for both purposes alongside the XEdDSA codecs, the
+  new `mpcith` feature carries the MPC-in-the-head check through the
+  `multi-mpcith` engine, and `slow-tests` opts the XMSS suites into the
+  test runs.
+- **Dependencies**: `multi-proof` 0.6, `multi-transcript` 0.3,
+  `multi-vlad` 0.6, `multi-mpcith` 0.4 (behind `mpcith`),
+  `multi-sponge` 0.4, `multi-hash` 4.0, `multi-key` 3.0,
+  `multi-sig` 3.0, `multi-trait` 1.1, `multi-util` 2.0, and
+  `thiserror` 2.0. The `once_cell` dependency is gone.
+
 ## [4.0.0] - 2026-11-29
 
 The genesis ceremony and deposit handoff release. This release moves
