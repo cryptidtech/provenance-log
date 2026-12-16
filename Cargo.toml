@@ -1,6 +1,6 @@
 [package]
 name = "provenance-log"
-version = "4.0.0"
+version = "5.0.0"
 edition = "2021"
 rust-version = "1.99"
 authors = ["Dave Grantham <dwg@linuxprogrammer.org>"]
@@ -13,13 +13,18 @@ license = "Apache-2.0"
 
 [features]
 default = []
-# SHA2-256 program digest pins and a SHAKE256 sponge duplex instead of the
-# blake3 and Keccak-f1600 defaults. Challenge and checkpoint values differ
+# The Shake256 sponge duplex through multi-sponge and the SHA2-512
+# lock-address digest through multi-hash, instead of the Keccak-f1600
+# duplex and the blake3 multihash defaults. Challenge values differ
 # between modes, so proofs verify only in the mode they were built in.
-fips = ["multi-proof/fips"]
+fips = ["multi-sponge/fips", "multi-hash/fips"]
 # Six classic signature codecs additionally authorized for both protocol
 # purposes. Post-quantum remains the default set in every build.
-compat = ["multi-proof/compat"]
+compat = []
+# The MPC-in-the-head check through the multi-mpcith engine. The
+# MPC-in-the-head family stays optional, so the default build carries no
+# circuit engine.
+mpcith = ["dep:multi-mpcith"]
 # Slow tests (run with `cargo test --features slow-tests`). These take more
 # than 30 seconds and are excluded from the default `cargo test` run.
 slow-tests = []
@@ -29,15 +34,21 @@ multi-base = { version = "1.1", default-features = false }
 multi-codec = "2.0"
 multi-hash = "4.0"
 multi-key = "3.0"
-multi-proof = { path = "../multi-proof" }
+multi-proof = { path = "../multi-proof", version = "0.6" }
 multi-sig = "3.0"
 multi-sponge = "0.4"
-multi-transcript = "0.2"
+multi-transcript = { version = "0.3" }
 multi-trait = { version = "1.1", default-features = false }
 multi-util = "2.0"
-multi-vlad = "0.5"
+multi-vlad = { version = "0.6" }
+multi-mpcith = { version = "0.4", optional = true }
+serde = { version = "1.0", default-features = false, features = [
+    "alloc",
+    "derive",
+] }
+curve25519-dalek = "5.0"
+zeroize = "1"
 rand_core = "0.10"
-once_cell = "1.21"
 thiserror = "2.0"
 
 [dev-dependencies]
@@ -64,12 +75,16 @@ multiple_crate_versions = { level = "allow", priority = 1 }
 
 # Temporary path patch:
 #
-# - multi-vlad, multi-sponge, multi-transcript: the local trees ride the
-#   multi-codec 2.0.0 graph; multi-vlad is versioned 0.5.0, the multi-proof
-#   workspace members 0.4.0 and 0.2.0, so the "0.5", "0.4", and "0.2"
-#   requirements above resolve through these patches until the crates.io
-#   releases of each catch up.
+# - multi-proof: the 5.0.0 release rides the 0.6.0 multiproof core, which
+#   predates the crates.io release.
+# - multi-transcript, multi-sponge, multi-mpcith, multi-vlad: the local
+#   trees ride the multi-codec 2.0.0 graph; the workspace members are
+#   versioned 0.3.0 and 0.4.0, and multi-vlad is versioned 0.6.0, so the
+#   "0.3", "0.4", and "0.6" requirements above resolve through these
+#   patches until the crates.io releases of each catch up.
 [patch.crates-io]
-multi-vlad = { path = "../multi-vlad" }
-multi-sponge = { path = "../multi-proof/multi-sponge" }
+multi-proof = { path = "../multi-proof" }
 multi-transcript = { path = "../multi-proof/multi-transcript" }
+multi-sponge = { path = "../multi-proof/multi-sponge" }
+multi-mpcith = { path = "../multi-proof/multi-mpcith" }
+multi-vlad = { path = "../multi-vlad" }

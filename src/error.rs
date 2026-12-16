@@ -16,7 +16,7 @@
 /// Many errors indicate problems that can be fixed:
 ///
 /// - [`EntryError::MissingVlad`]: Ensure you call `with_vlad()` on the builder
-/// - [`LogError::ProgramRejected`]: Check that the entry's authorization containers satisfy their programs
+/// - [`ProposalError::ProverLock`]: Check that every lock container carries the verifier role
 /// - [`KeyError::PathTooLong`]: Use shorter key paths or increase limits
 ///
 /// See individual error variant documentation for specific recovery suggestions.
@@ -26,6 +26,9 @@ pub enum Error {
     /// Entry error
     #[error(transparent)]
     Entry(#[from] EntryError),
+    /// Evaluation error of one transcript run
+    #[error(transparent)]
+    Eval(#[from] crate::context::EvalError),
     /// Key error
     #[error(transparent)]
     Key(#[from] KeyError),
@@ -100,33 +103,12 @@ pub enum EntryError {
     /// **Recovery**: Call `builder.with_vlad(&vlad)` before building.
     #[error("missing vlad")]
     MissingVlad,
-    /// Missing lipmaa link
-    #[error("missing lipmaa link")]
-    MissingLipmaaLink,
-    /// Missing lock container
-    #[error("missing lock container")]
-    MissingLock,
-    /// Missing unlock container
-    #[error("missing unlock container")]
-    MissingUnlock,
-    /// Proof generator error
-    #[error("proof generation failed: {source}")]
-    ProofGenerationFailed {
-        /// The underlying formatting error
-        #[source]
-        source: std::fmt::Error,
-    },
-    /// Entries are read-only
-    #[error("Entry objects are read-only")]
-    ReadOnly,
-    /// Signing the entry failed
-    #[error("signing the entry failed: {msg}")]
-    SignFailed {
-        /// Error message describing the signing failure
-        msg: String,
-        /// The sequence number of the entry that failed to sign, if known
-        seqno: Option<u64>,
-    },
+    /// A link of the entry is neither the null link nor the address form
+    #[error("entry link carries {0} bytes, neither the null form nor the 66-byte address form")]
+    InvalidLink(usize),
+    /// The proofs map of the wire is not in ascending name order
+    #[error("the proofs map of the wire is not in ascending name order")]
+    UnorderedProofs,
     /// Too many operations in entry
     #[error("entry has {0} operations, maximum allowed is {1}")]
     TooManyOps(usize, usize),
@@ -142,12 +124,6 @@ pub enum EntryError {
     /// Too many proofs in entry
     #[error("entry has {0} proofs, maximum allowed is {1}")]
     TooManyProofs(usize, usize),
-}
-
-impl From<std::fmt::Error> for EntryError {
-    fn from(source: std::fmt::Error) -> Self {
-        Self::ProofGenerationFailed { source }
-    }
 }
 
 /// Key errors created by this library
@@ -171,25 +147,87 @@ pub enum KeyError {
     PathTooDeep(usize, usize),
 }
 
-/// Errors created by this library
+/// Errors the name-path node state of the log reports
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum KvpError {
-    /// Sequence number must be zero
-    #[error("seqno must be zero")]
-    NonZeroSeqNo,
-    /// Invalid sequence number
-    #[error("invalid seqno")]
-    InvalidSeqNo,
-    /// Empty undo stack
+    /// The undo stack is empty
     #[error("empty undo stack")]
     EmptyUndoStack,
-    /// No Entry Attributes on the undo stack
-    #[error("no entry attributes on undo stack")]
-    NoEntryAttributes,
-    /// Failed to insert kvp
-    #[error("kvp insert failed")]
-    FailedInsert,
+    /// A `create` names a parent path that does not exist
+    #[error("create under missing parent path {path:?}")]
+    MissingParent {
+        /// the created path whose parent is missing
+        path: String,
+    },
+    /// A `create` names a parent path that is a file
+    #[error("create under file parent path {path:?}")]
+    ParentNotFolder {
+        /// the created path whose parent is a file
+        path: String,
+    },
+    /// An op names a path that does not exist
+    #[error("no node at path {path:?}")]
+    MissingPath {
+        /// the missing path
+        path: String,
+    },
+    /// A `create` names a path that already exists
+    #[error("create on existing path {path:?}")]
+    CreateOnExistingPath {
+        /// the existing path
+        path: String,
+    },
+    /// An op targets a reserved node of the entry mapping
+    #[error("reserved node op on path {path:?}")]
+    ReservedNodeOp {
+        /// the reserved path the op touched
+        path: String,
+    },
+    /// An op creates or changes a node under the `/ctx` prefix
+    #[error("op under the ctx prefix on path {path:?}")]
+    UnderCtx {
+        /// the path under `/ctx`
+        path: String,
+    },
+    /// A created or updated folder carries a value
+    #[error("folder carries a value on path {path:?}")]
+    FolderWithValue {
+        /// the folder path with the value
+        path: String,
+    },
+    /// A created file carries no value
+    #[error("created file without a value on path {path:?}")]
+    FileWithoutValue {
+        /// the file path without the value
+        path: String,
+    },
+    /// A created node carries no lock
+    #[error("created node without a lock on path {path:?}")]
+    NodeWithoutLock {
+        /// the node path without the lock
+        path: String,
+    },
+    /// An update changes the kind of an existing node
+    #[error("kind change on path {path:?}")]
+    KindChange {
+        /// the path whose kind changed
+        path: String,
+    },
+    /// A delete removes a folder that has children
+    #[error("delete of folder with {children} children on path {path:?}")]
+    NonEmptyFolderDelete {
+        /// the folder path
+        path: String,
+        /// the count of children the delete would orphan
+        children: usize,
+    },
+    /// An update on the standing `/entry` node carries a kind or a value
+    #[error("non lock-only update on {path:?}")]
+    EntryNotLockOnly {
+        /// the `/entry` path of the update
+        path: String,
+    },
 }
 
 /// ProvenanceLog Errors created by this library
@@ -200,39 +238,28 @@ pub enum LogError {
     #[error("missing provenance log sigil")]
     MissingSigil,
     /// Missing vlad
+    ///
+    /// The log carries no VLAD identifier, or the identifier it carries is
+    /// the null VLAD the log rules reject.
     #[error("missing vlad")]
     MissingVlad,
-    /// Missing foot
-    #[error("missing foot")]
-    MissingFoot,
-    /// Missing head
-    #[error("missing head")]
-    MissingHead,
-    /// Missing entries
-    #[error("missing entries")]
-    MissingEntries,
-    /// Broken entry links
-    #[error("broken entry links")]
-    BrokenEntryLinks,
-    /// Broken prev link
-    #[error("broken prev link")]
-    BrokenPrevLink,
     /// Entry link mismatch
     ///
-    /// The content address of an entry does not match the link its
-    /// predecessor names, which the log runtime recomputes from the
-    /// entry's canonical bytes at admission.
+    /// The content address of an entry does not match the link the entry
+    /// map or its predecessor names, which the log runtime recomputes from
+    /// the entry's canonical bytes at admission.
     #[error("entry link mismatch")]
     EntryLinkMismatch,
     /// Invalid seqno
+    ///
+    /// The sequence number of an entry is not the sequence number of the
+    /// previous entry plus one, which a gap, a duplicate entry, and a
+    /// competing entry all break.
     #[error("invalid seqno")]
     InvalidSeqno,
     /// Duplicate log entry
     #[error("duplicate log entry")]
-    DuplicateEntry(crate::entry::Multihash),
-    /// Missing lock container for the first entry
-    #[error("missing lock container for the first entry")]
-    MissingFirstLock,
+    DuplicateEntry(multi_hash::Multihash),
     /// Verify failed
     #[error("log verify failed: {msg}")]
     VerifyFailed {
@@ -241,7 +268,7 @@ pub enum LogError {
         /// The sequence number of the entry that failed verification, if known
         seqno: Option<u64>,
         /// The content address of the entry that failed verification, if known
-        entry_link: Option<crate::entry::Multihash>,
+        entry_link: Option<multi_hash::Multihash>,
     },
     /// Updating kvp failed
     #[error("updating kvp failed: {msg}")]
@@ -251,15 +278,7 @@ pub enum LogError {
         /// The sequence number of the entry being processed when update failed, if known
         seqno: Option<u64>,
         /// The content address of the entry being processed when update failed, if known
-        entry_link: Option<crate::entry::Multihash>,
-    },
-    /// Kvp set entry failed
-    #[error("kvp set entry failed: {msg}")]
-    KvpSetEntryFailed {
-        /// Error message describing the KVP set entry failure
-        msg: String,
-        /// The content address of the entry that failed to be set in the KVP, if known
-        entry_link: Option<crate::entry::Multihash>,
+        entry_link: Option<multi_hash::Multihash>,
     },
     /// Too many entries in log
     #[error("log has {0} entries, maximum allowed is {1}")]
@@ -299,46 +318,6 @@ pub enum LogError {
     /// version of this library.
     #[error("Invalid provenance log version {0}")]
     InvalidVersion(usize),
-    /// The lock container carries no verifier role
-    ///
-    /// A lock container is a verifier-role statement container: the
-    /// executor runs its framed program over the verifier surface, and a
-    /// container whose role names another side rejects closed.
-    #[error("the lock container carries no verifier role")]
-    NotVerifierContainer,
-    /// The unlock container carries no prover role
-    ///
-    /// An unlock container is an explicit prover-role statement container:
-    /// its family payload frames the pairing's push-only prover program,
-    /// and a container whose role names another side rejects closed.
-    #[error("the unlock container carries no prover role")]
-    NotProverContainer,
-    /// The lock container's family payload frames no program
-    ///
-    /// The framed verifier program payload of a lock container carries the
-    /// program's canonical wire bytes; a payload whose bytes decode to no
-    /// program, or whose program carries another role, rejects closed.
-    #[error("the lock container's family payload frames no program")]
-    InvalidVerifierProgram,
-    /// The unlock container's family payload frames no push-only program
-    ///
-    /// The framed prover program payload of an unlock container carries
-    /// the program's canonical wire bytes; a payload whose bytes decode to
-    /// no program, a program whose role carries the verifier side, and a
-    /// program whose steps carry an instruction outside the push steps all
-    /// reject closed.
-    #[error("the unlock container's family payload frames no push-only program")]
-    InvalidProverProgram,
-    /// The program run rejected
-    ///
-    /// The executor's reason rides the message: a run fails on an
-    /// unresolved data id, a host bound, a host rule over the run's
-    /// ordering, or a failed check the program carries.
-    #[error("the program run rejected: {msg}")]
-    ProgramRejected {
-        /// The executor's failure reason
-        msg: String,
-    },
 }
 
 /// Errors created by this library
@@ -351,121 +330,97 @@ pub enum OpError {
     /// Invalid operation name
     #[error("invalid operation name {0}")]
     InvalidOperationName(String),
+    /// An op does not decode from the wire
+    #[error("invalid op encoding: {reason}")]
+    InvalidEncoding {
+        /// what failed to decode
+        reason: String,
+    },
 }
 
-/// Errors the structural acceptance gate reports for a proposed entry
+/// Errors the acceptance gate and the pass report for a proposed entry
 ///
-/// The gate of the provenance-log specification runs before a proposal
-/// enters a log: its evidence containers must verify, the containers must
-/// cover the keys it publishes, the entry must carry the authorization
-/// material its own lock containers verify, and its root lock containers
-/// must carry the root lock rules. Each variant names the duty the proposal
-/// failed.
+/// The structural duties of the provenance-log specification name every
+/// rejection: the lock rules reject a prover container that arrives as a
+/// lock, a thin entry-authorization lock, and a leaf lock with a foreign
+/// purpose, and the locks rule rejects a carried container the entry does
+/// not evaluate and an evaluated lock the entry carries no container for.
+/// Each variant names the rule the proposal failed.
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProposalError {
-    /// The pending entry's position record does not compose
-    ///
-    /// **Recovery**: check that the entry's update ops carry one published
-    /// key material per path, and that the entry's link fields decode
-    /// canonically.
-    #[error("the proposed entry's position record does not compose: {msg}")]
-    PositionCompose {
-        /// The composition failure
-        msg: String,
-    },
-
     /// The site's committed one-time-state record does not import
     ///
     /// A record bytes blob the stateful-key guard rejects is malformed.
     ///
     /// **Recovery**: rebuild the record from the guard export the last
-    /// admitted proposal reported.
+    /// admitted entry reported.
     #[error("the committed one-time-state record does not import: {msg}")]
     ConsumedState {
         /// The import failure
         msg: String,
     },
 
-    /// A named entry proof that decodes as a container does not verify
+    /// A prover container arrived as a lock
     ///
-    /// **Recovery**: regenerate the proof-of-possession over the pending
-    /// entry's position values with the codec the container names.
-    #[error("evidence {name} does not verify: {msg}")]
-    UnverifiedEvidence {
-        /// The name of the entry proof the failure rides
-        name: String,
-        /// The verification failure
+    /// Every lock an entry evaluates is a verifier container, and a
+    /// container whose role names the prover side gives the lock run
+    /// nothing to run.
+    ///
+    /// **Recovery**: check that every container the entry's locks list
+    /// carries was built with the verifier role.
+    #[error("a prover container arrived as a lock")]
+    ProverLock,
+
+    /// An `EventAuthorization` lock carries fewer than two check commands
+    ///
+    /// A plain check and a verify form each count as one check command,
+    /// and the entry-authorization rule rejects a lock whose run can
+    /// reach a success with fewer than two of them.
+    ///
+    /// **Recovery**: build the entry-authorization lock over a transcript
+    /// that carries two or more checks.
+    #[error(
+        "the event-authorization lock carries only {checks} checks, fewer than the required two"
+    )]
+    ThinAuthorization {
+        /// the number of check commands the lock carries
+        checks: usize,
+    },
+
+    /// The leaf lock of a key-publishing op carries a foreign purpose
+    ///
+    /// The key-publication rule requires the purpose `KeyPublication` on
+    /// the lock of every key-publishing op.
+    ///
+    /// **Recovery**: check that the lock the published node binds was
+    /// built with the `KeyPublication` purpose.
+    #[error("the leaf lock of a key-publishing op carries a purpose other than key-publication")]
+    LeafPurposeNotKeyPublication,
+
+    /// The entry evaluates a lock no carried container resolves
+    ///
+    /// The state binds a content address the entry's locks list fills
+    /// with no container: the entry misses an evaluated lock, an op
+    /// publishes at a node the proposed state binds no lock at, or the
+    /// genesis container of the VLAD does not decode.
+    ///
+    /// **Recovery**: carry the container whose content address the state
+    /// binds, and check the op binds the lock of the container it carries.
+    #[error("the entry evaluates a lock no carried container resolves: {msg}")]
+    MissingEvaluatedLock {
+        /// The rule failure
         msg: String,
     },
 
-    /// A published key carries no verified publication evidence
+    /// The entry carries a lock container it does not evaluate
     ///
-    /// **Recovery**: attach one key-publication container whose public key
-    /// equals the material the entry's update op stores.
-    #[error("the published key {key} carries no verified publication evidence")]
-    MissingKeyPublication {
-        /// The published key path without coverage
-        key: String,
-    },
-
-    /// A publication container proves possession of no key the entry
-    /// publishes
+    /// The locks rule holds `Entry.locks` to exactly the evaluated locks,
+    /// so a container outside the resolution's set rejects.
     ///
-    /// The proven key material rides the message in lowercase hex.
-    #[error("evidence proves possession of key {key}, which the entry does not publish")]
-    UnpublishedEvidence {
-        /// The proven key material in lowercase hex
-        key: String,
-    },
-
-    /// A named entry proof carries an authorization container without a
-    /// context attribute
-    ///
-    /// The gate collects evidence against key paths, so an authorization
-    /// container names the path it speaks for through its context attribute:
-    /// a container that names none fails closed.
-    ///
-    /// **Recovery**: rebuild the container with the context attribute of the
-    /// affected key path it authorizes.
-    #[error("evidence {name} carries an authorization container without a context attribute")]
-    UnattributedEvidence {
-        /// The name of the entry proof the container rides
-        name: String,
-    },
-
-    /// A verified container consumed a one-time position the site already
-    /// holds
-    ///
-    /// The key material rides the message in lowercase hex.
-    #[error("key {key} reused the one-time position {position}")]
-    ReusedOneTimePosition {
-        /// The key material whose position was reused, in lowercase hex
-        key: String,
-        /// The reused one-time position
-        position: u64,
-    },
-
-    /// The entry carries no `/proofs/entry/` authorization material
-    ///
-    /// Every entry's own lock containers verify the authorization material
-    /// the proofs map carries at the `/proofs/entry/` name; an entry
-    /// without the material gives its lock runs nothing to verify.
-    ///
-    /// **Recovery**: attach the authorization material the entry's lock
-    /// programs push and verify at the `/proofs/entry/` name.
-    #[error("the entry carries no authorization material at /proofs/entry/")]
-    MissingEntryAuthorization,
-
-    /// The entry's root lock containers do not carry the root lock rules
-    ///
-    /// The root path carries exactly one lock container, and the lock
-    /// frames a verifier program that decodes.
-    ///
-    /// **Recovery**: carry exactly one root lock container whose family
-    /// payload frames a decodable verifier program.
-    #[error("the entry's root lock containers do not carry the root lock rules: {msg}")]
-    RootPattern {
+    /// **Recovery**: remove every container the entry does not evaluate.
+    #[error("the entry carries a lock container it does not evaluate: {msg}")]
+    ExtraEvaluatedLock {
         /// The rule failure
         msg: String,
     },
@@ -476,7 +431,8 @@ pub enum ProposalError {
 /// The ceremony aborts before it publishes anything: the entry point
 /// builds the whole genesis set in memory, so a rejected step leaves the
 /// caller with the error alone. **Recovery**: rerun the ceremony, which
-/// mints fresh keys; a ceremony's key material never survives an abort.
+/// mints fresh keys, because a ceremony's key material never survives an
+/// abort.
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum GenesisError {
@@ -515,8 +471,8 @@ pub enum GenesisError {
     /// publishes nothing and keeps no key material: the minted secrets
     /// drop out of scope with the call.
     ///
-    /// **Recovery**: rerun the ceremony with fresh material; check the
-    /// message for the step's own cause.
+    /// **Recovery**: rerun the ceremony with fresh material, and check
+    /// the message for the step's own cause.
     #[error("the genesis ceremony failed at the {step} step: {msg}")]
     CeremonyFailed {
         /// The ceremony step that failed

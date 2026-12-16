@@ -1,162 +1,99 @@
 // SPDX-License-Identifier: Apache-2.0
-use crate::{error::EntryError, Error, Key, Op, SeqNo, Value, Version};
+
+//! The entry of a provenance log
+//!
+//! An entry is one authenticated state change of the log. The fields sit
+//! in the wire in one order: the version, the VLAD, the previous link, the
+//! lipmaa link, the sequence number, the operations, the locks, and the
+//! proofs.
+//!
+//! Three canonical encodings serve the runs of the log:
+//!
+//! - [`Entry::encode_canonical`] is the complete wire, including the
+//!   proofs.
+//! - [`Entry::encode_without_proof`] drops one named proof from the
+//!   proofs map. The `/entry` value is this wire with
+//!   [`ENTRY_PROOF_NAME`] dropped.
+//! - [`Entry::encode_body`] stops before the proofs section. The
+//!   `/ctx/entry/body` value is this wire.
+//!
+//! The entry address is the 64-octet multihash digest of
+//! [`Entry::encode_canonical`]. The previous link and the lipmaa link
+//! carry the same address form, and the null link of a genesis entry is
+//! the null multihash.
+//!
+//! The build order of one entry runs at
+//! [`Builder::try_build`]: stage the body, run the prover of each
+//! key publication, and run the entry-authorization prover over the
+//! `/entry` value that includes the publication proofs.
+
+use crate::error::{EntryError, Error};
+use crate::key::Key;
+use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY, MAX_PROOFS_PER_ENTRY, MAX_PROOF_SIZE};
+use crate::op::Op;
+use crate::pairs::Kvp;
+use crate::proof::Multiproof;
+use crate::transcripts;
+use crate::types::{SeqNo, Version};
+use core::cmp::Ordering;
 use core::fmt;
 use multi_base::Base;
 use multi_codec::Codec;
-use multi_hash::{mh, EncodedMultihash};
-use multi_proof::Multiproof;
-use multi_trait::{EncodeInto, EncodeIntoBuffer, Null as _, TryDecodeFrom};
-use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varbytes, Varuint};
+use multi_hash::{Builder as MultihashBuilder, Multihash};
+use multi_proof::CryptoProvider;
+use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
+use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varbytes};
 use multi_vlad::Vlad;
-use once_cell::sync::OnceCell;
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
-
-/// the multicodec sigil for a provenance entry
-pub const SIGIL: Codec = Codec::ProvenanceLogEntry;
-
-/// the current version of provenance entries this supports
-pub const ENTRY_VERSION: u64 = 2;
-
-/// the list of keys for the fields in an entry
-///
-/// Note: individual proofs are accessed via dynamic `/proofs/<name>` paths,
-/// not through this static list.
-pub const ENTRY_FIELDS: &[&str] = &[
-    "/entry/",
-    "/entry/version",
-    "/entry/vlad",
-    "/entry/prev",
-    "/entry/lipmaa",
-    "/entry/seqno",
-    "/entry/ops",
-    "/entry/unlock",
-];
+use std::collections::BTreeMap;
 
 /// a base encoded provenance entry
 pub type EncodedEntry = BaseEncoded<Entry>;
 
-/// An Entry represents a single state change in a provenance log
+/// the multicodec sigil for a provenance entry
+pub const SIGIL: Codec = Codec::ProvenanceLogEntry;
+
+/// the digest length of the entry address, in octets
+pub const ENTRY_ADDRESS_DIGEST_LEN: usize = 64;
+
+/// the complete byte form of the entry address: the multihash prefix
+/// octets and the digest
+pub const ENTRY_ADDRESS_LEN: usize = 2 + ENTRY_ADDRESS_DIGEST_LEN;
+
+/// the proof name of the entry-authorization proof
+pub const ENTRY_PROOF_NAME: &str = "entry";
+
+/// An Entry holds one authenticated state change of a provenance log
 ///
-/// Each entry contains:
-/// - **Operations** (`ops`): State mutations (create, update, delete) on the virtual key-value namespace
-/// - **Lock Containers** (`locks`): The verifier multiproof containers that authorize future entries
-/// - **Unlock Container** (`unlock`): A prover multiproof container that proves authorization from the previous entry
-/// - **Proof** (`proof`): Cryptographic proof data (signatures, ZK proofs, hash preimages) used by the containers
-/// - **Links**: The multihash references to previous entries and lipmaa back-links
+/// The operations apply to the name-path namespace. The locks hold
+/// exactly the containers the entry evaluates: the committed entry
+/// authorization, and the leaf container of each key publication. The
+/// proofs map holds the proof data of those runs, named after the reserved
+/// node the proof serves.
 ///
-/// # Verification Process
-///
-/// When an entry is verified:
-/// 1. The unlock container is an explicit prover multiproof container whose
-///    push-only prover program records the deposit table
-/// 2. The lock containers run over the deposit through the multi-proof
-///    executor's two-stage pairing: the verifier run opens the deposit
-///    fail-closed as its first instruction and re-traces its own absorb
-///    history
-/// 3. If verification succeeds, the entry's operations are applied to the key-value store
-/// 4. The entry's lock containers become the authorization for the next entry
-///
-/// # Thread Safety
-///
-/// `Entry` is `Send + Sync`. The internal `cached_address` field uses `OnceCell` for
-/// thread-safe lazy initialization of the computed address.
-///
-/// # Builder Pattern
-///
-/// Entries should be constructed using the [`Builder`] pattern, which ensures all required
-/// fields are present and handles proof generation:
-///
-/// ```rust,no_run
-/// use multi_proof::Multiproof;
-/// use multi_trait::Null as _;
-/// use multi_vlad::Vlad;
-/// use provenance_log::{Entry, entry, Op, SeqNo, Key, Value};
-///
-/// let vlad = Vlad::default();
-/// let entry = entry::Builder::default()
-///     .with_vlad(&vlad)
-///     .with_seqno(SeqNo::FIRST)
-///     .with_unlock(&Multiproof::null())
-///     .add_op(&Op::Update(
-///         Key::try_from("/data").unwrap(),
-///         Value::Str("value".into())
-///     ))
-///     .try_build(|entry| {
-///         // Generate named proofs (signatures, etc.) from the entry
-///         Ok(std::collections::BTreeMap::new())
-///     })
-///     .unwrap();
-/// ```
-///
-/// # Examples
-///
-/// Accessing entry data:
-///
-/// ```rust,no_run
-/// # use provenance_log::{Entry, SeqNo};
-/// # let entry = Entry::default();
-/// // Get the sequence number
-/// let seqno: SeqNo = entry.seqno();
-///
-/// // Get the content address of this entry
-/// let link = entry.address();
-///
-/// // Iterate over operations
-/// for op in entry.ops() {
-///     println!("Operation: {:?}", op);
-/// }
-///
-/// // Get the entry's branch context (longest common key prefix)
-/// let context = entry.context();
-/// ```
+/// The locks of an entry and the proofs of an entry never name keys or
+/// handles of the provider, so a complete entry is public data.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Entry {
-    /// the entry version
+    /// the entry wire version
     pub(crate) version: Version,
     /// long lived address for this provenance log
     pub(crate) vlad: Vlad,
-    /// the multihash link of the previous entry
-    pub(crate) prev: Multihash,
-    /// lipmaa link provides O(log n) traversal between entries
-    pub(crate) lipmaa: Multihash,
+    /// the framed multihash bytes of the previous entry address
+    pub(crate) prev: Vec<u8>,
+    /// lipmaa link provides O(log n) traversal between entries, in the
+    /// framed multihash byte form
+    pub(crate) lipmaa: Vec<u8>,
     /// sequence numbering of entries
     pub(crate) seqno: SeqNo,
     /// operations on the namespace in this entry
     pub(crate) ops: Vec<Op>,
-    /// the verifier multiproof containers associated with keys
+    /// the containers the entry evaluates, in evaluation order
     pub(crate) locks: Vec<Multiproof>,
-    /// the prover multiproof container that unlocks this entry, must include
-    /// all fields except itself
-    pub(crate) unlock: Multiproof,
-    /// named proofs that this entry is valid. each proof is a named cryptographic
-    /// proof (digital signature, zkp, hash preimage, etc.) referenced by the lock
-    /// containers of the previous Entry.
-    /// this data is generated using the Entry Builder by passing a closure to
-    /// the `try_build` function that gets called with the complete serialized
-    /// Entry to generate this data.
+    /// the proof data of the evaluated locks, named after the reserved
+    /// node each proof serves
     pub(crate) proofs: BTreeMap<String, Vec<u8>>,
-    /// Cached content address to avoid recomputation (not serialized)
-    pub(crate) cached_address: OnceCell<Multihash>,
-}
-
-/// the canonical multihash link type of the entries
-///
-/// Every entry link is a plain multihash over the target entry's canonical
-/// bytes: the null link is [`Multihash::default()`], and the null encoding
-/// is the two-octet identity form.
-pub use multi_hash::Multihash;
-
-impl Ord for Entry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.seqno.cmp(&other.seqno)
-    }
-}
-
-impl PartialOrd for Entry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+    /// the entry address of the complete canonical wire
+    pub(crate) address: Multihash,
 }
 
 impl CodecInfo for Entry {
@@ -181,6 +118,30 @@ impl EncodingInfo for Entry {
     }
 }
 
+impl Ord for Entry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.seqno.cmp(&other.seqno)
+    }
+}
+
+impl PartialOrd for Entry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Entry")
+            .field("version", &self.version.as_u64())
+            .field("seqno", &self.seqno.as_u64())
+            .field("ops", &self.ops.len())
+            .field("locks", &self.locks.len())
+            .field("proofs", &self.proofs.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl From<Entry> for Vec<u8> {
     fn from(val: Entry) -> Self {
         let mut v = Vec::default();
@@ -191,37 +152,15 @@ impl From<Entry> for Vec<u8> {
 
 impl EncodeIntoBuffer for Entry {
     fn encode_into_buffer(&self, v: &mut Vec<u8>) {
-        // add in the entry sigil
-        u64::from(SIGIL).encode_into_buffer(v);
-        // add in the version
-        Varuint(self.version.as_u64()).encode_into_buffer(v);
-        // add in the vlad
-        self.vlad.encode_into_buffer(v);
-        // add in the prev link, the canonical multihash encoding
-        v.extend_from_slice(&Vec::from(&self.prev));
-        // add in the lipmaa link, the canonical multihash encoding
-        v.extend_from_slice(&Vec::from(&self.lipmaa));
-        // add in the seqno
-        Varuint(self.seqno.as_u64()).encode_into_buffer(v);
-        // add in the number of ops
-        Varuint(self.ops.len()).encode_into_buffer(v);
-        // add in the ops
-        self.ops.iter().for_each(|op| op.encode_into_buffer(v));
-        // first add the number of locks
-        Varuint(self.locks.len()).encode_into_buffer(v);
-        // add in the lock containers, each one a canonical multiproof
-        self.locks
-            .iter()
-            .for_each(|lock| v.extend_from_slice(&Vec::from(lock.clone())));
-        // add in the unlock container
-        v.extend_from_slice(&Vec::from(self.unlock.clone()));
-        // add in the proofs map
-        Varuint(self.proofs.len()).encode_into_buffer(v);
-        for (name, sig_bytes) in &self.proofs {
-            name.len().encode_into_buffer(v);
+        self.encode_body_into(v);
+        // add in the number of proofs
+        wire_count(self.proofs.len()).encode_into_buffer(v);
+        // add in the proofs, in ascending name order
+        for (name, proof_bytes) in &self.proofs {
+            wire_count(name.len()).encode_into_buffer(v);
             v.extend_from_slice(name.as_bytes());
-            sig_bytes.len().encode_into_buffer(v);
-            v.extend_from_slice(sig_bytes);
+            wire_count(proof_bytes.len()).encode_into_buffer(v);
+            v.extend_from_slice(proof_bytes);
         }
     }
 }
@@ -234,12 +173,12 @@ impl EncodeInto for Entry {
     }
 }
 
-impl<'a> TryFrom<&'a [u8]> for Entry {
+impl TryFrom<&[u8]> for Entry {
     type Error = Error;
 
-    fn try_from(bytes: &'a [u8]) -> Result<Self, Self::Error> {
-        let (pe, _) = Self::try_decode_from(bytes)?;
-        Ok(pe)
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let (entry, _) = Self::try_decode_from(bytes)?;
+        Ok(entry)
     }
 }
 
@@ -247,99 +186,84 @@ impl<'a> TryDecodeFrom<'a> for Entry {
     type Error = Error;
 
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
+        let total = bytes.len();
         // decode the sigil
         let (sigil, ptr) = Codec::try_decode_from(bytes)?;
         if sigil != SIGIL {
             return Err(EntryError::MissingSigil.into());
         }
         // decode the version
-        let (version, ptr) = Varuint::<u64>::try_decode_from(ptr)?;
-        let version = Version::new(version.to_inner());
+        let (version_raw, ptr) = u64::try_decode_from(ptr)?;
+        let version = Version::new(version_raw);
         if !version.is_supported() {
-            return Err(EntryError::InvalidVersion(version.as_u64() as usize).into());
+            return Err(EntryError::InvalidVersion(version_raw as usize).into());
         }
         // decode the vlad
         let (vlad, ptr) = Vlad::try_decode_from(ptr)?;
-        // decode the prev link
+        // decode the links and validate their form
         let (prev, ptr) = Multihash::try_decode_from(ptr)?;
-        // decode the lipmaa link
+        let prev = entry_link(&prev)?;
         let (lipmaa, ptr) = Multihash::try_decode_from(ptr)?;
+        let lipmaa = entry_link(&lipmaa)?;
         // decode the seqno
-        let (seqno, ptr) = Varuint::<u64>::try_decode_from(ptr)?;
-        let seqno = SeqNo::new(seqno.to_inner());
-        // decode the number of ops
-        let (num_ops, ptr) = Varuint::<usize>::try_decode_from(ptr)?;
-        if *num_ops > crate::limits::MAX_OPS_PER_ENTRY {
-            return Err(EntryError::TooManyOps(*num_ops, crate::limits::MAX_OPS_PER_ENTRY).into());
+        let (seqno, ptr) = u64::try_decode_from(ptr)?;
+        let seqno = SeqNo::new(seqno);
+        // decode the number of ops and the ops
+        let (num_ops, rest) = u64::try_decode_from(ptr)?;
+        let num_ops = wire_len(num_ops, MAX_OPS_PER_ENTRY)
+            .map_err(|count| EntryError::TooManyOps(count, MAX_OPS_PER_ENTRY))?;
+        let mut ptr = rest;
+        let mut ops = Vec::new();
+        for _ in 0..num_ops {
+            let (op, rest) = Op::try_decode_from(ptr)?;
+            ops.push(op);
+            ptr = rest;
         }
-        // decode the ops
-        let (ops, ptr) = if *num_ops == 0 {
-            (Vec::default(), ptr)
-        } else {
-            let mut ops = Vec::with_capacity(*num_ops);
-            let mut p = ptr;
-            for _ in 0..*num_ops {
-                let (op, ptr) = Op::try_decode_from(p)?;
-                ops.push(op);
-                p = ptr;
+        // decode the number of lock containers and the containers
+        let (num_locks, rest) = u64::try_decode_from(ptr)?;
+        let num_locks = wire_len(num_locks, MAX_LOCKS_PER_ENTRY)
+            .map_err(|count| EntryError::TooManyLocks(count, MAX_LOCKS_PER_ENTRY))?;
+        let mut ptr = rest;
+        let mut locks = Vec::new();
+        for _ in 0..num_locks {
+            // each container rides one length-framed lock: the container
+            // decode is strict, so the frame bounds its slice
+            let (frame, rest) = Varbytes::try_decode_from(ptr)?;
+            let inner = frame.to_inner();
+            let (lock, _) = Multiproof::try_decode_from(inner.as_slice())?;
+            locks.push(lock);
+            ptr = rest;
+        }
+        // decode the number of proofs and the proofs
+        let (num_proofs, rest) = u64::try_decode_from(ptr)?;
+        let num_proofs = wire_len(num_proofs, MAX_PROOFS_PER_ENTRY)
+            .map_err(|count| EntryError::TooManyProofs(count, MAX_PROOFS_PER_ENTRY))?;
+        let mut ptr = rest;
+        let mut proofs = BTreeMap::new();
+        let mut previous_name: Option<String> = None;
+        for _ in 0..num_proofs {
+            let (name_bytes, rest) = Varbytes::try_decode_from(ptr)?;
+            let name = String::from_utf8(name_bytes.to_inner())?;
+            if name.is_empty() {
+                return Err(EntryError::InvalidProofName.into());
             }
-            (ops, p)
-        };
-        // decode the number of lock containers
-        let (num_locks, ptr) = Varuint::<usize>::try_decode_from(ptr)?;
-        if *num_locks > crate::limits::MAX_LOCKS_PER_ENTRY {
-            return Err(
-                EntryError::TooManyLocks(*num_locks, crate::limits::MAX_LOCKS_PER_ENTRY).into(),
-            );
-        }
-        // decode the lock containers
-        let (locks, ptr) = if *num_locks == 0 {
-            (Vec::default(), ptr)
-        } else {
-            let mut locks = Vec::with_capacity(*num_locks);
-            let mut p = ptr;
-            for _ in 0..*num_locks {
-                let (lock, ptr) = Multiproof::try_decode_from(p)?;
-                locks.push(lock);
-                p = ptr;
-            }
-            (locks, p)
-        };
-        // decode the unlock container
-        let (unlock, ptr) = Multiproof::try_decode_from(ptr)?;
-        // decode the proofs map
-        let (num_proofs, ptr) = Varuint::<usize>::try_decode_from(ptr)?;
-        if *num_proofs > crate::limits::MAX_PROOFS_PER_ENTRY {
-            return Err(EntryError::TooManyProofs(
-                *num_proofs,
-                crate::limits::MAX_PROOFS_PER_ENTRY,
-            )
-            .into());
-        }
-        let (proofs, ptr) = {
-            let mut proofs = BTreeMap::new();
-            let mut p = ptr;
-            for _ in 0..*num_proofs {
-                let (name_bytes, ptr) = Varbytes::try_decode_from(p)?;
-                let name = String::from_utf8(name_bytes.to_inner())?;
-                if name.is_empty() {
-                    return Err(EntryError::InvalidProofName.into());
+            if let Some(previous) = previous_name.as_ref() {
+                if name.as_bytes() <= previous.as_bytes() {
+                    return Err(EntryError::UnorderedProofs.into());
                 }
-                let (proof_bytes, ptr) = Varbytes::try_decode_from(ptr)?;
-                let proof = proof_bytes.to_inner();
-                if proof.len() > crate::limits::MAX_PROOF_SIZE {
-                    return Err(EntryError::ProofTooLarge(
-                        proof.len(),
-                        crate::limits::MAX_PROOF_SIZE,
-                    )
-                    .into());
-                }
-                proofs.insert(name, proof);
-                p = ptr;
             }
-            (proofs, p)
-        };
-
+            previous_name = Some(name.clone());
+            let (proof_bytes, rest) = Varbytes::try_decode_from(rest)?;
+            let proof_bytes = proof_bytes.to_inner();
+            if proof_bytes.len() > MAX_PROOF_SIZE {
+                return Err(EntryError::ProofTooLarge(proof_bytes.len(), MAX_PROOF_SIZE).into());
+            }
+            proofs.insert(name, proof_bytes);
+            ptr = rest;
+        }
+        // digest the complete consumed span into the entry address
+        let consumed = total - ptr.len();
+        let address = entry_address(&bytes[..consumed])?;
         Ok((
             Self {
                 version,
@@ -349,624 +273,735 @@ impl<'a> TryDecodeFrom<'a> for Entry {
                 seqno,
                 ops,
                 locks,
-                unlock,
                 proofs,
-                cached_address: OnceCell::new(),
+                address,
             },
             ptr,
         ))
     }
 }
 
-impl fmt::Debug for Entry {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "{:?} - #{}\n\t{}\n\t{}",
-            SIGIL,
-            self.seqno,
-            EncodedMultihash::new(Base::Base32Lower, self.address()),
-            EncodedMultihash::new(Base::Base32Lower, self.prev())
-        )
+/// the varuint count of one capped wire section
+///
+/// The counts that enter the wire sit at or under the section caps in
+/// both wire directions, so the fallback never carries a real section.
+fn wire_count(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+/// the section length under one cap, or the count that exceeded it
+fn wire_len(count: u64, cap: usize) -> Result<usize, usize> {
+    let len = usize::try_from(count).map_err(|_| usize::MAX)?;
+    if len > cap {
+        return Err(len);
+    }
+    Ok(len)
+}
+
+/// the entry address of canonical entry bytes
+///
+/// The digest is the 64-octet blake3 output under the default build and
+/// the SHA2-512 digest under the `fips` build, so the address carries the
+/// two multihash prefix octets and a 64-octet digest, 66 bytes in total.
+///
+/// # Errors
+///
+/// Returns the multihash rejection of the builder.
+fn entry_address(canonical: &[u8]) -> Result<Multihash, multi_hash::Error> {
+    #[cfg(feature = "fips")]
+    {
+        let mut builder = MultihashBuilder::new(Codec::Sha2512)?;
+        builder.update(canonical);
+        builder.try_build()
+    }
+    #[cfg(not(feature = "fips"))]
+    {
+        let mut builder = MultihashBuilder::new(Codec::Blake3)?;
+        builder.update(canonical);
+        builder.output_len(ENTRY_ADDRESS_DIGEST_LEN);
+        builder.try_build()
     }
 }
 
-impl Default for Entry {
-    fn default() -> Self {
-        Builder::default()
-            .with_vlad(&Vlad::default())
-            .with_seqno(SeqNo::FIRST)
-            .with_unlock(&Multiproof::null())
-            .try_build(|_| Ok(BTreeMap::new()))
-            .expect("hardcoded default entry components are valid")
+/// the content address of canonical entry bytes
+///
+/// The digest covers every field of the entry, including the proofs. The
+/// verification of the log recomputes addresses of the links through this
+/// rule.
+///
+/// # Errors
+///
+/// Returns the multihash rejection of the builder.
+pub fn canonical_address(canonical: &[u8]) -> Result<Multihash, Error> {
+    Ok(entry_address(canonical)?)
+}
+
+/// the entry link form, or a rejection
+///
+/// A link is either the null link, or the entry address form of
+/// [`ENTRY_ADDRESS_LEN`] bytes. The returned vector holds the framed
+/// multihash bytes the wire carries.
+///
+/// # Errors
+///
+/// Returns [`EntryError::InvalidLink`] for every other byte length.
+fn entry_link(multihash: &Multihash) -> Result<Vec<u8>, EntryError> {
+    let canonical = Vec::from(multihash);
+    if canonical == null_link() || canonical.len() == ENTRY_ADDRESS_LEN {
+        return Ok(canonical);
     }
+    Err(EntryError::InvalidLink(canonical.len()))
+}
+
+/// the byte form of the null link
+fn null_link() -> Vec<u8> {
+    Vec::from(&Multihash::default())
 }
 
 impl Entry {
-    /// get an iterator over the keys and values
-    pub fn iter(&self) -> impl Iterator<Item = (Key, Value)> + '_ {
-        ENTRY_FIELDS.iter().filter_map(|k| {
-            let key = Key::try_from(*k).ok()?;
-            let value = self.get_value(&key)?;
-            Some((key, value))
-        })
-    }
-
-    /// get the Entry's values by Key
+    /// the complete canonical wire of the entry, including the proofs
     ///
-    /// Alongside the fixed entry fields, the view resolves the dynamic
-    /// per-position lock paths and per-name proof paths: `/locks/<n>` is
-    /// the canonical byte encoding of the lock position `n`, and
-    /// `/proofs/<name>` is the bytes of the named proof.
-    pub fn get_value(&self, key: &Key) -> Option<Value> {
-        match key.as_str() {
-            "/entry/" => {
-                let mut e = self.clone();
-                e.proofs = BTreeMap::new();
-                Some(Value::Data(e.into()))
-            }
-            "/entry/version" => Some(Value::Data(Varuint(self.version.as_u64()).into())),
-            "/entry/vlad" => Some(Value::Data(self.vlad.clone().into())),
-            "/entry/prev" => Some(Value::Data(Vec::from(&self.prev))),
-            "/entry/lipmaa" => Some(Value::Data(Vec::from(&self.lipmaa))),
-            "/entry/seqno" => Some(Value::Data(Varuint(self.seqno.as_u64()).into())),
-            "/entry/ops" => {
-                let mut v = Vec::new();
-                v.append(&mut Varuint(self.ops.len()).into());
-                self.ops
-                    .iter()
-                    .for_each(|op| v.append(&mut op.clone().into()));
-                Some(Value::Data(v))
-            }
-            key if key.starts_with("/locks/") => {
-                let index = key["/locks/".len()..].parse::<usize>().ok()?;
-                self.locks
-                    .get(index)
-                    .map(|lock| Value::Data(Vec::from(lock.clone())))
-            }
-            "/entry/unlock" => Some(Value::Data(Vec::from(self.unlock.clone()))),
-            key if key.starts_with("/proofs/") => {
-                let name = &key["/proofs/".len()..];
-                self.proofs.get(name).map(|v| Value::Data(v.clone()))
-            }
-            _ => None,
+    /// The entry address digests these bytes.
+    #[must_use]
+    pub fn encode_canonical(&self) -> Vec<u8> {
+        self.encode_into()
+    }
+
+    /// the canonical wire with one proof dropped from the proofs map
+    ///
+    /// The `/entry` value of the reserve names is this wire with
+    /// [`ENTRY_PROOF_NAME`] dropped, so the entry proof commits to the
+    /// publication proofs without committing to itself.
+    #[must_use]
+    pub fn encode_without_proof(&self, exclude: Option<&str>) -> Vec<u8> {
+        let mut out = Vec::new();
+        let proofs = self
+            .proofs
+            .iter()
+            .filter(|(name, _)| Some(name.as_str()) != exclude);
+        let counts = proofs.clone().count();
+        self.encode_body_into(&mut out);
+        wire_count(counts).encode_into_buffer(&mut out);
+        for (name, proof_bytes) in proofs {
+            wire_count(name.len()).encode_into_buffer(&mut out);
+            out.extend_from_slice(name.as_bytes());
+            wire_count(proof_bytes.len()).encode_into_buffer(&mut out);
+            out.extend_from_slice(proof_bytes);
         }
+        out
     }
 
-    /// Get the multihash link of the previous entry
-    pub fn prev(&self) -> Multihash {
-        self.prev.clone()
+    /// the canonical wire to and including the locks, with no proofs
+    /// section
+    ///
+    /// The `/ctx/entry/body` value is this wire. It carries the version,
+    /// the VLAD, the links, the sequence number, the operations, and the
+    /// locks.
+    #[must_use]
+    pub fn encode_body(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_body_into(&mut out);
+        out
     }
 
-    /// Get the multihash lipmaa link of the entry
-    pub fn lipmaa(&self) -> Multihash {
-        self.lipmaa.clone()
+    /// the body fields into one buffer
+    fn encode_body_into(&self, out: &mut Vec<u8>) {
+        // add in the entry sigil
+        u64::from(SIGIL).encode_into_buffer(out);
+        // add in the version
+        self.version.as_u64().encode_into_buffer(out);
+        // add in the vlad
+        self.vlad.encode_into_buffer(out);
+        // add in the prev link, the canonical multihash encoding
+        out.extend_from_slice(&self.prev);
+        // add in the lipmaa link, the canonical multihash encoding
+        out.extend_from_slice(&self.lipmaa);
+        // add in the seqno
+        self.seqno.as_u64().encode_into_buffer(out);
+        // add in the number of ops and the ops, in entry order
+        wire_count(self.ops.len()).encode_into_buffer(out);
+        self.ops.iter().for_each(|op| op.encode_into_buffer(out));
+        // add in the number of locks and the framed containers
+        wire_count(self.locks.len()).encode_into_buffer(out);
+        self.locks.iter().for_each(|lock| {
+            let container = lock.encode();
+            wire_count(container.len()).encode_into_buffer(out);
+            out.extend_from_slice(&container);
+        });
     }
 
-    /// Get the version of the entry
-    pub fn version(&self) -> Version {
+    /// the version of the entry
+    #[must_use]
+    pub const fn version(&self) -> Version {
         self.version
     }
 
-    /// Get the sequence number of the entry
-    pub fn seqno(&self) -> SeqNo {
+    /// the sequence number of the entry
+    #[must_use]
+    pub const fn seqno(&self) -> SeqNo {
         self.seqno
     }
 
-    /// Get the vlad for the whole p.log
-    pub fn vlad(&self) -> Vlad {
-        self.vlad.clone()
+    /// the canonical byte form of the VLAD of the log
+    #[must_use]
+    pub fn vlad_bytes(&self) -> Vec<u8> {
+        self.vlad.encode_into()
     }
 
-    /// get an iterator over the operations in the entry
-    pub fn ops(&self) -> impl Iterator<Item = &Op> {
-        self.ops.iter()
-    }
-
-    /// get an iterator over the lock containers
-    pub fn locks(&self) -> impl Iterator<Item = &Multiproof> {
-        self.locks.iter()
-    }
-
-    /// get the unlock container that proves who authored this entry
-    pub fn unlock(&self) -> &Multiproof {
-        &self.unlock
-    }
-
-    /// get the content address of this entry
+    /// the wire bytes of the previous link
     ///
-    /// The address is the blake3-256 multihash over the entry's canonical
-    /// bytes. The computation runs once per entry and caches through the
-    /// thread-safe cell.
-    pub fn address(&self) -> Multihash {
-        self.cached_address
-            .get_or_init(|| {
-                let mut entry_bytes = Vec::new();
-                self.encode_into_buffer(&mut entry_bytes);
-                canonical_address(&entry_bytes)
-            })
-            .clone()
+    /// The null link of a genesis entry carries the null multihash form.
+    #[must_use]
+    pub fn prev_bytes(&self) -> &[u8] {
+        &self.prev
     }
 
-    /// get the longest common branch context from the ops
-    pub fn context(&self) -> Key {
-        if self.ops.is_empty() {
-            Key::default()
-        } else {
-            // get the first branch - safe because we checked is_empty() above
-            let mut ctx = self
-                .ops
-                .first()
-                .expect("ops vector should not be empty after is_empty() check")
-                .clone()
-                .path()
-                .branch();
+    /// the wire bytes of the lipmaa link
+    #[must_use]
+    pub fn lipmaa_bytes(&self) -> &[u8] {
+        &self.lipmaa
+    }
 
-            // got through the rest looking for the shortest one
-            for k in self.ops.iter() {
-                ctx = k.path().branch().longest_common_branch(&ctx);
-            }
-            ctx
+    /// the operations of the entry, in entry order
+    #[must_use]
+    pub fn ops(&self) -> &[Op] {
+        &self.ops
+    }
+
+    /// the containers the entry evaluates, in evaluation order
+    #[must_use]
+    pub fn locks(&self) -> &[Multiproof] {
+        &self.locks
+    }
+
+    /// the proof data of one named proof
+    #[must_use]
+    pub fn proof(&self, name: &str) -> Option<&[u8]> {
+        self.proofs.get(name).map(Vec::as_slice)
+    }
+
+    /// the named proofs of the entry, in ascending name order
+    pub fn proofs(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.proofs
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+    }
+
+    /// the proof names of the entry, in ascending order
+    pub fn proof_names(&self) -> impl Iterator<Item = &str> {
+        self.proofs.keys().map(String::as_str)
+    }
+
+    /// the entry address of the complete canonical wire
+    #[must_use]
+    pub const fn address(&self) -> &Multihash {
+        &self.address
+    }
+
+    /// whether the entry is the genesis entry of its log
+    ///
+    /// The genesis entry carries no previous link and the first sequence
+    /// number.
+    #[must_use]
+    pub fn is_genesis(&self) -> bool {
+        self.seqno == SeqNo::FIRST && self.prev == null_link()
+    }
+
+    /// one staged entry for the runs of the build
+    ///
+    /// The staged entry carries the empty proofs map until the build adds
+    /// them, and the build recomputes the address when the entry is
+    /// complete.
+    pub(crate) fn staged(
+        version: Version,
+        vlad: Vlad,
+        prev: Vec<u8>,
+        lipmaa: Vec<u8>,
+        seqno: SeqNo,
+        ops: Vec<Op>,
+        locks: Vec<Multiproof>,
+    ) -> Self {
+        Self {
+            version,
+            vlad,
+            prev,
+            lipmaa,
+            seqno,
+            ops,
+            locks,
+            proofs: BTreeMap::new(),
+            address: Multihash::default(),
         }
     }
 
-    /// Collect the key paths this entry's operations affect, deduplicated and
-    /// in sorted order.
-    ///
-    /// Every op contributes its path: [`Op::Update`] creates or overwrites the
-    /// value stored at the path, [`Op::Delete`] removes it, and [`Op::Noop`]
-    /// touches the path so the authorization containers evaluate the policy
-    /// that governs it. The acceptance gate of the provenance-log
-    /// specification requires one authorization evidence for each affected
-    /// key path.
-    pub fn affected_paths(&self) -> BTreeSet<Key> {
-        self.ops.iter().map(Op::path).collect()
+    /// add one named proof to a staged entry
+    pub(crate) fn insert_proof(&mut self, name: String, proof_bytes: Vec<u8>) {
+        self.proofs.insert(name, proof_bytes);
     }
 
-    /// Collect the key paths this entry publishes, deduplicated and in sorted
-    /// order.
+    /// take the fields of a staged entry and seal it with the address
     ///
-    /// Only [`Op::Update`] publishes a key: it stores a value at the path, and
-    /// the stored value is the published key. [`Op::Delete`] removes a value
-    /// and publishes nothing, and [`Op::Noop`] touches a path without storing
-    /// one. The acceptance gate of the provenance-log specification requires
-    /// one key-publication evidence for each published key.
-    pub fn published_keys(&self) -> BTreeSet<Key> {
-        self.ops
-            .iter()
-            .filter_map(|op| match op {
-                Op::Update(path, _) => Some(path.clone()),
-                _ => None,
-            })
-            .collect()
+    /// The address digests the complete canonical wire, including the
+    /// proofs.
+    pub(crate) fn seal(mut self) -> Result<Self, Error> {
+        let canonical = self.encode_canonical();
+        self.address = entry_address(&canonical)?;
+        Ok(self)
     }
 }
 
-/// the canonical content address of canonical entry bytes
+/// the canonical build inputs of one entry
 ///
-/// The blake3-256 multihash over the bytes the caller supplies. The entry
-/// addresses compute over their canonical encoding the same way, so the
-/// alleged-address recompute of the log runtime and this helper share one
-/// rule.
+/// The build runs the prover of the entry authorization at the
+/// `/proofs/entry` name, and the prover of each publication at the
+/// `/proofs/<path>` name of its path. The caller stages the operations
+/// first and computes the proposed state with those operations applied,
+/// because a publication prover resolves the published key against the
+/// proposed state.
+#[derive(Clone)]
+pub struct BuildInputs {
+    /// the verifier container of the entry authorization
+    ///
+    /// The build carries it in `locks`, unless `genesis` is set: the VLAD
+    /// carries the genesis lock, so a genesis entry does not.
+    pub authorization_lock: Multiproof,
+    /// the prover container that produces the entry proof
+    pub authorization_prover: Multiproof,
+    /// the key publications of the entry, in entry order
+    pub publications: Vec<Publication>,
+    /// whether the authorization is the genesis lock of the VLAD
+    pub genesis: bool,
+}
+
+impl fmt::Debug for BuildInputs {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("BuildInputs")
+            .field("authorization_carried", &!self.genesis)
+            .field("publications", &self.publications.len())
+            .field("genesis", &self.genesis)
+            .finish_non_exhaustive()
+    }
+}
+
+/// one key publication of an entry
 ///
-/// # Examples
-///
-/// ```
-/// use multi_hash::Multihash;
-/// use provenance_log::entry::canonical_address;
-///
-/// let address = canonical_address(b"entry bytes");
-/// assert_ne!(address, Multihash::default());
-/// ```
-#[must_use]
-pub fn canonical_address(bytes: &[u8]) -> Multihash {
-    let mut hash_builder = mh::Builder::new(Codec::Blake3)
-        .expect("Blake3 is a hashing codec, a builder for it should always be created");
-    hash_builder.update(bytes);
-    // Blake3 is an extendable-output codec in the multihash table and the
-    // address policy pins a 32-byte digest, so the output length is set
-    // explicitly.
-    hash_builder.output_len(32);
-    hash_builder
-        .try_build()
-        .expect("a Blake3 multihash with a 32 byte digest should always build")
+/// A key publication is one operation that stores the published key,
+/// together with the leaf container that runs over the publication proof
+/// and the prover that produces it.
+#[derive(Clone, Debug)]
+pub struct Publication {
+    /// the name-path of the published key, for example `/keys/primary`
+    pub path: Key,
+    /// the leaf container the publication runs
+    pub lock: Multiproof,
+    /// the prover container that produces the publication proof
+    pub prover: Multiproof,
 }
 
 /// Builder for Entry objects
 ///
-/// The `Builder` pattern ensures all required fields are present before constructing an `Entry`.
-/// It also handles the proof generation process, allowing you to sign or otherwise prove the
-/// entry's contents.
-///
-/// # Required Fields
-///
-/// - **vlad**: The log's VLAD identifier (set via `with_vlad`)
-/// - **unlock**: The unlock container (set via `with_unlock`)
-/// - **seqno**: Sequence number (optional, defaults to 0)
-///
-/// # Proof Generation
-///
-/// The `try_build` method takes a closure that receives a mutable reference to the entry
-/// (with all fields except `proof` populated) and must return the entry's named proofs:
-///
-/// ```rust,no_run
-/// # use provenance_log::{entry, SeqNo};
-/// # use multi_proof::Multiproof;
-/// # use multi_trait::Null as _;
-/// # use multi_vlad::Vlad;
-/// # use multi_key::Multikey;
-/// let vlad = Vlad::default();
-/// let signing_key = Multikey::default(); // Your signing key
-///
-/// let entry = entry::Builder::default()
-///     .with_vlad(&vlad)
-///     .with_seqno(SeqNo::FIRST)
-///     .with_unlock(&Multiproof::null())
-///     .try_build(|entry| {
-///         // Serialize the entry
-///         let entry_bytes: Vec<u8> = entry.clone().into();
-///
-///         // Sign it and return named proofs
-///         // let signature = signing_key.sign(&entry_bytes)?;
-///         Ok(std::collections::BTreeMap::new()) // Return named proofs
-///     })
-///     .unwrap();
-/// ```
-///
-/// # Chaining Entries
-///
-/// To build a subsequent entry, use `Builder::from(&previous_entry)`:
-///
-/// ```rust,no_run
-/// # use provenance_log::{Entry, entry};
-/// # use multi_proof::Multiproof;
-/// # use multi_trait::Null as _;
-/// # let previous_entry = Entry::default();
-/// let next_entry = entry::Builder::from(&previous_entry)
-///     .with_unlock(&Multiproof::null())
-///     .try_build(|_| Ok(std::collections::BTreeMap::new()))
-///     .unwrap();
-/// ```
-#[derive(Clone)]
+/// The builder carries the body fields of the entry. The build order runs
+/// in [`Builder::try_build`]: the build stages the body, runs the prover
+/// of each publication, and runs the entry-authorization prover over the
+/// `/entry` value that includes the publication proofs.
+#[derive(Debug, Default)]
 pub struct Builder {
-    version: Version,
+    version: Option<Version>,
     vlad: Option<Vlad>,
     prev: Option<Multihash>,
     lipmaa: Option<Multihash>,
     seqno: Option<SeqNo>,
     ops: Vec<Op>,
-    locks: Vec<Multiproof>,
-    unlock: Option<Multiproof>,
-}
-
-impl Default for Builder {
-    fn default() -> Self {
-        Self {
-            version: Version::CURRENT,
-            vlad: None,
-            prev: None,
-            lipmaa: None,
-            seqno: None,
-            ops: Vec::default(),
-            locks: Vec::default(),
-            unlock: None,
-        }
-    }
-}
-
-// this initializes a builder for the next entry after this one
-impl From<&Entry> for Builder {
-    fn from(entry: &Entry) -> Self {
-        Self {
-            version: Version::CURRENT,
-            vlad: Some(entry.vlad()),
-            prev: Some(entry.address()),
-            lipmaa: None,
-            seqno: Some(entry.seqno().next()),
-            ops: Vec::default(),
-            locks: entry.locks.clone(),
-            unlock: None,
-        }
-    }
 }
 
 impl Builder {
-    /// Set the version
+    /// Start a builder with the default staged fields
     ///
-    /// [`Self::try_build`] rejects unsupported versions; the current version
-    /// is the only supported one.
+    /// The VLAD stays required through [`Builder::try_build`], every other
+    /// field keeps its default: the current version, the null links, the
+    /// first sequence number, and no operations.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the wire version of the entry
+    #[must_use]
     pub fn with_version(mut self, version: Version) -> Self {
-        self.version = version;
+        self.version = Some(version);
         self
     }
 
-    /// Set the Vlad
+    /// Set the VLAD of the log
+    #[must_use]
     pub fn with_vlad(mut self, vlad: &Vlad) -> Self {
         self.vlad = Some(vlad.clone());
         self
     }
 
-    /// Set the previous entry's link
+    /// Set the previous link
+    #[must_use]
     pub fn with_prev(mut self, prev: &Multihash) -> Self {
         self.prev = Some(prev.clone());
         self
     }
 
-    /// Set the sequence number
-    pub fn with_seqno(mut self, seqno: SeqNo) -> Self {
-        self.seqno = Some(seqno);
-        self
-    }
-
     /// Set the lipmaa link
+    #[must_use]
     pub fn with_lipmaa(mut self, lipmaa: &Multihash) -> Self {
         self.lipmaa = Some(lipmaa.clone());
         self
     }
 
-    /// Set the ops
-    pub fn with_ops(mut self, ops: &[Op]) -> Self {
-        ops.clone_into(&mut self.ops);
+    /// Set the sequence number
+    #[must_use]
+    pub fn with_seqno(mut self, seqno: &SeqNo) -> Self {
+        self.seqno = Some(*seqno);
         self
     }
 
-    /// Add an op
-    pub fn add_op(mut self, op: &Op) -> Self {
+    /// Append one operation, in entry order
+    #[must_use]
+    pub fn with_op(mut self, op: &Op) -> Self {
         self.ops.push(op.clone());
         self
     }
 
-    /// Set the lock containers
-    pub fn with_locks(mut self, locks: &[Multiproof]) -> Self {
-        locks.clone_into(&mut self.locks);
+    /// Set the operations, in entry order
+    #[must_use]
+    pub fn with_ops(mut self, ops: &[Op]) -> Self {
+        self.ops = ops.to_vec();
         self
     }
 
-    /// Add a lock container
-    pub fn add_lock(mut self, lock: &Multiproof) -> Self {
-        self.locks.push(lock.clone());
-        self
-    }
-
-    /// Set the unlock container
-    pub fn with_unlock(mut self, unlock: &Multiproof) -> Self {
-        self.unlock = Some(unlock.clone());
-        self
-    }
-
-    /// Build the Entry from the provided data and then call the `gen_proofs`
-    /// closure to generate named proofs (signatures, ZK proofs, etc.)
-    pub fn try_build<F>(&self, mut gen_proofs: F) -> Result<Entry, Error>
-    where
-        F: FnMut(&mut Entry) -> Result<BTreeMap<String, Vec<u8>>, Error>,
-    {
-        let version = self.version;
+    /// Build the entry in the canonical build order
+    ///
+    /// The build stages the body, runs the publication provers, and runs
+    /// the entry-authorization prover over the entry that carries the
+    /// publication proofs. The proofs map of the staged entry fills in
+    /// that order, so the `/entry` value the authorization prover absorbs
+    /// commits to every publication proof. The build then seals the
+    /// complete entry with its address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EntryError::MissingVlad`] when no VLAD is staged, the
+    /// entry cap errors when a staged section exceeds its cap, and the
+    /// evaluation errors of the prover runs through [`Error::Eval`].
+    pub fn try_build<C: CryptoProvider>(
+        self,
+        committed: &Kvp,
+        proposed: &Kvp,
+        provider: &C,
+        inputs: &BuildInputs,
+    ) -> Result<Entry, Error> {
+        // resolve the staged body fields
+        let version = self.version.unwrap_or(Version::CURRENT);
         if !version.is_supported() {
             return Err(EntryError::InvalidVersion(version.as_u64() as usize).into());
         }
-        let vlad = self.vlad.clone().ok_or(EntryError::MissingVlad)?;
-        // the null link of a genesis position is the multihash default
-        // encoding, the two-octet identity form
-        let prev = self.prev.clone().unwrap_or_default();
+        let vlad = self.vlad.ok_or(EntryError::MissingVlad)?;
         let seqno = self.seqno.unwrap_or(SeqNo::FIRST);
-        let lipmaa = if seqno.is_lipmaa() {
-            self.lipmaa.clone().ok_or(EntryError::MissingLipmaaLink)?
-        } else {
-            Multihash::default()
-        };
-        let unlock = self.unlock.clone().ok_or(EntryError::MissingUnlock)?;
-
-        // first construct an entry with every field except the proofs
-        let mut entry = Entry {
-            version,
-            vlad,
-            prev,
-            seqno,
-            lipmaa,
-            ops: self.ops.clone(),
-            locks: self.locks.clone(),
-            unlock,
-            proofs: BTreeMap::new(),
-            cached_address: OnceCell::new(),
-        };
-
-        // call the gen_proofs closure to create and store the proof data
-        entry.proofs = gen_proofs(&mut entry)?;
-
-        Ok(entry)
+        let prev = self.prev.map_or_else(null_link, |link| Vec::from(&link));
+        let lipmaa = self.lipmaa.map_or_else(null_link, |link| Vec::from(&link));
+        if self.ops.len() > MAX_OPS_PER_ENTRY {
+            return Err(EntryError::TooManyOps(self.ops.len(), MAX_OPS_PER_ENTRY).into());
+        }
+        if inputs.publications.len() > MAX_PROOFS_PER_ENTRY {
+            return Err(
+                EntryError::TooManyProofs(inputs.publications.len(), MAX_PROOFS_PER_ENTRY).into(),
+            );
+        }
+        // stage the locks: the authorization, then the publication leaves
+        let mut locks: Vec<Multiproof> = Vec::new();
+        if !inputs.genesis {
+            locks.push(inputs.authorization_lock.clone());
+        }
+        for publication in &inputs.publications {
+            let carried = locks
+                .iter()
+                .any(|lock| lock.encode() == publication.lock.encode());
+            if !carried {
+                locks.push(publication.lock.clone());
+            }
+        }
+        if locks.len() > MAX_LOCKS_PER_ENTRY {
+            return Err(EntryError::TooManyLocks(locks.len(), MAX_LOCKS_PER_ENTRY).into());
+        }
+        // stage the body, with the empty proofs map
+        let mut staged = Entry::staged(version, vlad, prev, lipmaa, seqno, self.ops, locks);
+        // run the publication provers, in entry order
+        for publication in &inputs.publications {
+            let name = publication.path.as_str().trim_start_matches('/');
+            if name.is_empty() {
+                return Err(EntryError::InvalidProofName.into());
+            }
+            let bytes = transcripts::prove(
+                &publication.prover,
+                committed,
+                proposed,
+                &staged,
+                provider,
+                Some(publication.path.as_str()),
+            )?;
+            staged.insert_proof(String::from(name), bytes);
+        }
+        // run the entry-authorization prover over the complete /entry value
+        let bytes = transcripts::prove(
+            &inputs.authorization_prover,
+            committed,
+            proposed,
+            &staged,
+            provider,
+            None,
+        )?;
+        staged.insert_proof(String::from(ENTRY_PROOF_NAME), bytes);
+        // seal the complete entry with its address
+        staged.seal()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::container::test_container;
+    use super::{
+        canonical_address, entry_link, null_link, BuildInputs, Builder, Entry, ENTRY_ADDRESS_LEN,
+        ENTRY_PROOF_NAME,
+    };
+    use crate::error::Error;
+    use crate::pairs::Kvp;
+    use crate::transcripts::{entry_authorization_prover, ENTRY_AUTHORIZATION_LOCK};
+    use crate::types::{SeqNo, Version};
+    use core::fmt;
+    use multi_codec::Codec;
+    use multi_hash::Multihash;
+    use multi_proof::{CryptoProvider, MpcithInputs, Verdict};
+    use multi_trait::TryDecodeFrom;
+    use multi_vlad::Vlad;
 
-    #[test]
-    fn test_builder() {
-        let vlad = Vlad::default();
-        let op = Op::default();
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&Multiproof::null())
-            .add_op(&op)
-            .add_op(&op)
-            .add_op(&op)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
+    /// the error of the null provider
+    #[derive(Debug)]
+    struct NullError;
 
-        assert_eq!(entry.seqno(), SeqNo::FIRST);
-        assert!(entry.prev().is_null());
-        assert!(entry.lipmaa().is_null());
-        for op in entry.ops() {
-            assert_eq!(Op::default(), op.clone());
-        }
-        assert_eq!(format!("{}", entry.context()), "/".to_string());
-    }
-
-    #[test]
-    fn test_builder_next() {
-        let vlad = Vlad::default();
-        let op = Op::default();
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&Multiproof::null())
-            .add_op(&op)
-            .add_op(&op)
-            .add_op(&op)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        assert_eq!(entry.seqno(), SeqNo::FIRST);
-        for op in entry.ops() {
-            assert_eq!(Op::default(), op.clone());
-        }
-        assert_eq!(format!("{}", entry.context()), "/".to_string());
-
-        let entry2 = Builder::from(&entry)
-            .with_unlock(&Multiproof::null())
-            .add_op(&op)
-            .add_op(&op)
-            .add_op(&op)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-        assert_eq!(entry2.seqno(), SeqNo::new(1));
-        assert_eq!(entry2.prev(), entry.address());
-        assert!(entry2.lipmaa().is_null());
-        for op in entry2.ops() {
-            assert_eq!(Op::default(), op.clone());
+    impl fmt::Display for NullError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "the null provider does no work")
         }
     }
 
-    #[test]
-    fn test_entry_iter() {
-        let vlad = Vlad::default();
-        let op = Op::default();
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&Multiproof::null())
-            .add_op(&op)
-            .add_op(&op)
-            .add_op(&op)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
+    impl std::error::Error for NullError {}
 
-        assert_eq!(entry.seqno(), SeqNo::FIRST);
-        for (key, _value) in entry.iter() {
-            assert!(ENTRY_FIELDS.contains(&key.as_str()));
+    /// the check verdict of the null provider, always failed
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct NullVerdict;
+
+    impl Verdict for NullVerdict {
+        fn passed(&self) -> bool {
+            false
         }
     }
 
-    #[test]
-    fn test_round_trip() {
-        let vlad = Vlad::default();
-        let lock = test_container("lock one");
-        let op = Op::Update("/move".try_into().unwrap(), Value::Str("zig!".into()));
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .add_lock(&lock)
-            .with_unlock(&Multiproof::null())
-            .add_op(&op)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
+    /// the provider that does no work
+    ///
+    /// The provider of the build only signs, so the null provider returns
+    /// one fixed byte string from `sign` and fails every check.
+    #[derive(Default)]
+    struct NullProvider;
 
-        let bytes: Vec<u8> = entry.clone().into();
-        let decoded = Entry::try_from(bytes.as_slice()).unwrap();
+    impl CryptoProvider for NullProvider {
+        type Check = NullVerdict;
+        type Error = NullError;
+
+        fn hash(&self, data: &[u8], _codec: &[u8]) -> Result<Vec<u8>, Self::Error> {
+            Ok(data.to_vec())
+        }
+
+        fn sign(&self, _challenge: &[u8], _key_handle: &[u8]) -> Result<Vec<u8>, Self::Error> {
+            Ok([0xaa, 0xbb].to_vec())
+        }
+
+        fn encapsulate(
+            &self,
+            _plaintext: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok(Vec::new())
+        }
+
+        fn check_decapsulate(
+            &self,
+            _sealed: &[u8],
+            _expected: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NullVerdict)
+        }
+
+        fn check_combined_signature(
+            &self,
+            _signature: &[u8],
+            _expected_msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NullVerdict)
+        }
+
+        fn check_detached_signature(
+            &self,
+            _signature: &[u8],
+            _msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NullVerdict)
+        }
+
+        fn check_preimage(
+            &self,
+            _preimage: &[u8],
+            _digest: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NullVerdict)
+        }
+
+        fn check_mpcith(&self, _inputs: &MpcithInputs) -> Result<Self::Check, Self::Error> {
+            Ok(NullVerdict)
+        }
+    }
+
+    /// one build with no publications under the null provider
+    fn test_entry(genesis: bool) -> Result<Entry, Error> {
+        Builder::default()
+            .with_vlad(&Vlad::default())
+            .with_seqno(&SeqNo::FIRST)
+            .try_build(
+                &Kvp::new(),
+                &Kvp::new(),
+                &NullProvider,
+                &BuildInputs {
+                    authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+                    authorization_prover: entry_authorization_prover(&[7u8; 8]),
+                    publications: Vec::new(),
+                    genesis,
+                },
+            )
+    }
+
+    /// the built entry carries the authorization lock, the entry proof,
+    /// and the address of its complete canonical wire
+    #[test]
+    fn test_build_carries_the_locks_and_the_address() {
+        let entry = test_entry(false).expect("the build carries the entry proof");
+        assert_eq!(entry.locks().len(), 1);
+        assert_eq!(entry.proof(ENTRY_PROOF_NAME), Some(&[0xaa, 0xbb][..]));
+        assert_eq!(entry.ops().len(), 0);
+        assert!(entry.proof("keys/primary").is_none());
+        // the entry address covers every field, including the proofs
+        let address = canonical_address(&entry.encode_canonical())
+            .expect("the address of a built entry digests");
+        assert_eq!(*entry.address(), address);
+        // the genesis build carries no authorization lock
+        let genesis = test_entry(true).expect("the genesis build carries no lock");
+        assert_eq!(genesis.locks().len(), 0);
+        assert!(genesis.is_genesis());
+    }
+
+    /// the composable encodings of one entry compose
+    #[test]
+    fn test_composable_encodings() {
+        let entry = test_entry(false).expect("the build carries the entry proof");
+        let canonical = entry.encode_canonical();
+        let without = entry.encode_without_proof(Some(ENTRY_PROOF_NAME));
+        let body = entry.encode_body();
+        // the body is a prefix of both, and the proofs section of the
+        // /entry value holds no entry proof
+        assert_eq!(&canonical[..body.len()], &body[..]);
+        assert_eq!(&without[..body.len()], &body[..]);
+        // the entry proof contributes the count varuint, the name
+        // varuint, the name, the data varuint, and the data
+        assert_eq!(canonical.len(), body.len() + 10);
+        assert_eq!(without.len(), body.len() + 1);
+    }
+
+    /// one entry round-trips through the wire
+    #[test]
+    fn test_wire_round_trip() {
+        let entry = test_entry(false).expect("the build carries the entry proof");
+        let wire = entry.encode_canonical();
+        let (decoded, rest) = Entry::try_decode_from(&wire).expect("the wire decodes");
+        assert!(rest.is_empty());
         assert_eq!(decoded, entry);
-        assert_eq!(decoded.address(), entry.address());
+        assert_eq!(decoded.encode_canonical(), wire);
     }
 
+    /// the proofs map encodes in ascending name order for any insert
+    /// order
     #[test]
-    fn test_address_matches_recompute() {
-        let vlad = Vlad::default();
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&Multiproof::null())
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        let bytes: Vec<u8> = entry.clone().into();
-        assert_eq!(entry.address(), canonical_address(&bytes));
-        // the same content carries one address
-        assert_eq!(entry.address(), entry.clone().address());
+    fn test_sorted_proofs_encodings() {
+        // one staged entry builds its proofs in one name order...
+        let mut entry = Entry::staged(
+            Version::CURRENT,
+            Vlad::default(),
+            null_link(),
+            null_link(),
+            SeqNo::FIRST,
+            Vec::new(),
+            Vec::new(),
+        );
+        entry.insert_proof(String::from(ENTRY_PROOF_NAME), Vec::new());
+        entry.insert_proof(String::from("keys/recovery"), Vec::new());
+        entry.insert_proof(String::from("keys/primary"), Vec::new());
+        let one = entry.seal().expect("the sealed entry digests");
+        // ...and its double builds them in the reverse name order
+        let mut double = Entry::staged(
+            Version::CURRENT,
+            Vlad::default(),
+            null_link(),
+            null_link(),
+            SeqNo::FIRST,
+            Vec::new(),
+            Vec::new(),
+        );
+        double.insert_proof(String::from(ENTRY_PROOF_NAME), Vec::new());
+        double.insert_proof(String::from("keys/primary"), Vec::new());
+        double.insert_proof(String::from("keys/recovery"), Vec::new());
+        let double = double.seal().expect("the sealed entry digests");
+        // both encode the same canonical bytes in ascending name order
+        assert_eq!(one.encode_canonical(), double.encode_canonical());
+        let names: Vec<&str> = one.proof_names().collect();
+        assert_eq!(
+            names,
+            vec![ENTRY_PROOF_NAME, "keys/primary", "keys/recovery"]
+        );
+        assert_eq!(
+            one.proofs().map(|(name, _)| name).collect::<Vec<&str>>(),
+            names
+        );
     }
 
+    /// the address form carries the two prefix octets and the digest
     #[test]
-    fn test_null_link_rule() {
-        // the null link is the two-octet identity form of the multihash
-        let encoded = Vec::from(&Multihash::default());
-        assert_eq!(encoded, vec![0x00, 0x00]);
-        let decoded = Multihash::try_from(encoded.as_slice()).unwrap();
-        assert!(decoded.is_null());
+    fn test_address_form() {
+        let entry = test_entry(false).expect("the build carries the entry proof");
+        assert_ne!(*entry.address(), Multihash::default());
+        assert_eq!(Vec::from(entry.address()).len(), ENTRY_ADDRESS_LEN);
     }
 
+    /// the entry link is the null form or the address form
     #[test]
-    fn test_affected_paths() {
-        let vlad = Vlad::default();
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&Multiproof::null())
-            .add_op(&Op::Noop(Key::try_from("/forks/").unwrap()))
-            .add_op(&Op::Update(
-                Key::try_from("/foo/bar").unwrap(),
-                Value::default(),
-            ))
-            // a repeated path must appear only once
-            .add_op(&Op::Update(
-                Key::try_from("/foo/bar").unwrap(),
-                Value::Str("again".into()),
-            ))
-            .add_op(&Op::Delete(Key::try_from("/baz").unwrap()))
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        let affected: Vec<String> = entry
-            .affected_paths()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(affected, vec!["/baz", "/foo/bar", "/forks/"]);
-    }
-
-    #[test]
-    fn test_published_keys() {
-        let vlad = Vlad::default();
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&Multiproof::null())
-            .add_op(&Op::Noop(Key::try_from("/forks/").unwrap()))
-            .add_op(&Op::Update(
-                Key::try_from("/foo/bar").unwrap(),
-                Value::default(),
-            ))
-            // a repeated path must appear only once
-            .add_op(&Op::Update(
-                Key::try_from("/foo/bar").unwrap(),
-                Value::Str("again".into()),
-            ))
-            .add_op(&Op::Delete(Key::try_from("/baz").unwrap()))
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        let published: Vec<String> = entry
-            .published_keys()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(published, vec!["/foo/bar"]);
-    }
-
-    #[test]
-    fn test_no_ops_affect_nothing() {
-        let entry = Entry::default();
-        assert!(entry.affected_paths().is_empty());
-        assert!(entry.published_keys().is_empty());
+    fn test_entry_link_gates() {
+        let null = null_link();
+        assert_eq!(
+            entry_link(&Multihash::default()).expect("the null link takes"),
+            null
+        );
+        // one blake3-256 multihash carries 34 bytes, neither the null
+        // form nor the 66-byte address form
+        let mut builder =
+            multi_hash::Builder::new(Codec::Blake3).expect("blake3 is a hashing codec");
+        builder.update(&[7u8; 32]);
+        builder.output_len(32);
+        let short = builder
+            .try_build()
+            .expect("the blake3-256 multihash builds");
+        assert!(entry_link(&short).is_err());
     }
 }
-
-/*
-in wild's embrace, hearts find their rest,
-nature's gifts, for the loving, are best.
-in every leaf, in each bird's song,
-the wilderness, where souls belong.
-*/

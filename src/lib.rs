@@ -27,160 +27,69 @@
     clippy::struct_field_names,
     clippy::collection_is_never_read
 )]
-//! # provenance-log - Container-Authorized Cryptographic Provenance Logs
+//! # provenance-log - Authorized Provenance Logs over Two-Role Containers
 //!
 //! This crate provides a tamper-evident, cryptographically verifiable log
-//! system for tracking state changes over time. Each entry in the log
-//! represents a state transition that must be cryptographically authorized
-//! through the multi-proof statement protocol: the entry's unlock container
-//! pairs with the governing lock containers in a two-stage executor run.
+//! system for tracking state change over time. The authorization of one
+//! entry is the run of two-role stack-transcript containers: the
+//! entry-authorization lock of the committed `/entry` node, or the genesis
+//! lock the VLAD carries, plus one key-publication leaf lock per
+//! key-publishing op. Every run is a `Multiproof` transcript the crate's
+//! own contexts evaluate over the committed and proposed node states.
 //!
 //! ## Features
 //!
 //! - **Cryptographic Verification**: Each entry is linked via content-addressed multihashes
-//! - **Container Authorization**: Lock and unlock multiproof containers control state transitions
-//! - **Efficient Traversal**: Lipmaa links provide O(log n) random access to historical entries
-//! - **Virtual Key-Value Store**: Entries contain operations that modify a virtual namespace
-//! - **Delegation Support**: Fine-grained authority delegation via hierarchical key paths
+//! - **Lock Authorization**: Verifier containers authorize state transitions
+//! - **Canonical Prover Pairs**: The build order of an entry runs the canonical
+//!   provers of the locks the entry evaluates
+//! - **Efficient Traversal**: Lipmaa links provide O(log n) random access to
+//!   historical entries
+//! - **Name-Path Namespace**: Entries carry ops that modify a node tree
+//! - **One-Time Ledger**: The stateful-key leaf positions each entry's runs
+//!   consumed thread through the verification, and the site persists the
+//!   positions the admission grew
 //! - **Forking Support**: Multiple logs can share history via VLAD identifiers
 //!
-//! ## Basic Usage
+//! ## The Verification of an Entry
 //!
-//! ```rust,no_run
-//! use multi_codec::Codec;
-//! use multi_hash::Multihash;
-//! use multi_key::{Builder as KeyBuilder, Multikey};
-//! use multi_proof::{Multiproof, SuppliedValues};
-//! use multi_trait::Null as _;
-//! use multi_vlad::{Vlad, vlad};
-//! use provenance_log::{Key, Op, SeqNo, Value, container, entry, log, proposal_position};
+//! A log replays its entries in sequence-number order, from an empty
+//! replay state and an empty ledger. Every entry runs in this order, and
+//! the first failure rejects it:
 //!
-//! // The author key that the log's ops publish and the pairing resolves
-//! let author: Multikey = KeyBuilder::new(Codec::MlDsa65Priv)
-//!     .with_key_bytes(&[0x07u8; 32])
-//!     .try_build()
-//!     .unwrap();
+//! 1. the entry-authorization run: the committed `/entry` lock, or the
+//!    genesis lock of the VLAD for a genesis entry
+//! 2. one leaf run per key-publishing op, over the lock the proposed
+//!    state binds at the path of the op
+//! 3. the locks rule: `Entry.locks` carries exactly the evaluated locks
+//! 4. the ops of the entry, which the replay state applies
 //!
-//! // Mint the VLAD (Verifiable Log Address) over its first-lock container:
-//! // a throwaway seqno-0 position composes over the null VLAD, the
-//! // canonical root lock seals over it with the log's message as the lock
-//! // comment, and the VLAD mint signs the container bytes commit
-//! let seed = entry::Builder::default()
-//!     .with_vlad(&Vlad::null())
-//!     .with_seqno(SeqNo::FIRST)
-//!     .with_ops(&[])
-//!     .with_unlock(&Multiproof::default())
-//!     .try_build(|_| Ok(std::collections::BTreeMap::new()))
-//!     .unwrap();
-//! let seed_position = proposal_position(&seed, &Vlad::null(), &Multihash::default())
-//!     .unwrap();
-//! let root_lock = container::seal_lock(
-//!     &container::canonical_verifier_program(),
-//!     "ml-dsa-65-v1",
-//!     &seed_position.position(),
-//!     None,
-//!     Some("hello log"),
-//! )
-//! .unwrap();
-//! let vlad = vlad::Builder::default()
-//!     .with_signing_key(&author)
-//!     .with_message(&Vec::from(root_lock.clone()))
-//!     .try_build()
-//!     .unwrap();
-//!
-//! // The first lock is the container the VLAD signed, read back from its
-//! // message; the log builder seeds the same container from the message
-//! let first_lock = container::first_lock(&vlad).unwrap();
-//!
-//! // Stage the genesis entry over a placeholder unlock: the staged build
-//! // composes the position the unlock container seals
-//! let author_public: Vec<u8> = Vec::from(
-//!     multi_key::ViewBuilder::new(&author)
-//!         .conv()
-//!         .build()
-//!         .unwrap()
-//!         .to_public_key()
-//!         .unwrap(),
-//! );
-//! let ops = [
-//!     Op::Update(Key::try_from("/vlad/key").unwrap(), Value::Data(author_public.clone())),
-//!     Op::Update(Key::try_from("/keys/primary").unwrap(), Value::Data(author_public)),
-//!     Op::Update(Key::try_from("/data").unwrap(), Value::Str("hello".into())),
-//! ];
-//! let staged = entry::Builder::default()
-//!     .with_vlad(&vlad)
-//!     .with_seqno(SeqNo::FIRST)
-//!     .with_ops(&ops)
-//!     .with_unlock(&Multiproof::default())
-//!     .try_build(|_| Ok(std::collections::BTreeMap::new()))
-//!     .unwrap();
-//! let update = proposal_position(&staged, &vlad, &Multihash::default()).unwrap();
-//!
-//! // Mint the unlock container over the governing first lock: the mint
-//! // returns the prover container, the authorization material the entry's
-//! // proofs map carries at the entry/ name, and the advanced key of a
-//! // stateful signing codec
-//! let unlock =
-//!     container::build_unlock(&author, &first_lock, &update, &SuppliedValues::new())
-//!         .unwrap();
-//!
-//! // Rebuild the entry around the mint: the unlock field carries the
-//! // prover container and the proofs map carries the material
-//! let genesis = entry::Builder::default()
-//!     .with_vlad(&vlad)
-//!     .with_seqno(SeqNo::FIRST)
-//!     .with_ops(&ops)
-//!     .with_locks(std::slice::from_ref(&first_lock))
-//!     .with_unlock(&unlock.unlock)
-//!     .try_build(|_| {
-//!         Ok(std::collections::BTreeMap::from([(
-//!             "entry/".to_string(),
-//!             unlock.material.clone(),
-//!         )]))
-//!     })
-//!     .unwrap();
-//!
-//! // Build a log containing the entry
-//! let log = log::Builder::new()
-//!     .with_vlad(&vlad)
-//!     .append_entry(&genesis)
-//!     .try_build()
-//!     .unwrap();
-//!
-//! // Verify all entries in the log
-//! for result in log.verify() {
-//!     match result {
-//!         Ok((run_count, entry, kvp)) => {
-//!             println!("Entry #{} verified with {} pairing runs", entry.seqno(), run_count);
-//!         }
-//!         Err(e) => {
-//!             eprintln!("Verification failed: {}", e);
-//!             break;
-//!         }
-//!     }
-//! }
-//! ```
+//! [`Log::verify`] reports one item per entry: the check count of the
+//! entry-authorization run, the entry, the state the ops leave, and the
+//! one-time positions the runs consumed. [`Log::try_append`](crate::log::Log) re-verifies the
+//! whole log over a copy with the entry inserted, seeds the appended
+//! entry's runs from the threaded ledger and the site's committed record,
+//! and commits the entry only after every step passes.
 //!
 //! ## The Genesis Ceremony
 //!
-//! The canonical genesis ceremony mints the log-foot genesis as one
-//! construction: the two-leaf standing keys of the crate's `GENESIS_SUITE`
+//! The canonical genesis ceremony mints the log's genesis set as one
+//! construction: the two-leaf standing keys of the [`genesis::SUITE`]
 //! suite, the ephemeral two-leaf pair of the genesis binding, the VLAD
-//! identity commit over the canonical genesis verifier container, the t-of-n
-//! recovery share set, and the genesis entry the structural gate and the
-//! first-lock run validate before anything returns. An aborted ceremony
-//! publishes nothing. The [`genesis`] module carries the entry point `run`
-//! and the returned [`Genesis`] set, [`record_recovery_share`] records a
-//! consumed recovery-share leaf, and the `genesis` example target walks the
-//! ceremony plus its replay.
+//! identity commit over the genesis lock, the `t`-of-`n` recovery share
+//! set, and the genesis entry, which the log replay validates before
+//! anything returns. An aborted ceremony publishes nothing. The
+//! [`genesis`] module carries the entry point [`genesis::run`] and the
+//! returned [`Genesis`] set, and [`genesis::record_recovery_share`]
+//! records a consumed recovery-share leaf.
 //!
 //! ## Security
 //!
 //! This crate implements several security measures:
 //!
 //! - **Resource Limits**: Configurable limits on entry count, operations per entry, and proof sizes
-//! - **Statement Bounds**: Every authorization pairing runs through the multi-proof executor's
-//!   fail-closed statement rules and program caps
+//! - **Codec Allowlists**: The provider gates every signature codec by the protocol purpose
+//! - **One-Time Leaf Rules**: Distinct leaves in one run, no reuse, and record-before-release
 //! - **Input Validation**: All key paths, operation counts, and data sizes are validated
 //!
 //! See the [`limits`] module for specific resource constraints.
@@ -221,22 +130,24 @@ pub mod limits {
     pub const MAX_KEY_PATH_DEPTH: usize = 32;
 }
 
-/// The multiproof container carriers of the entry's lock and unlock fields
-pub mod container;
-pub use container::{
-    build_unlock, canonical_verifier_program, decode_verifier_payload, encode_verifier_payload,
-    first_lock, run_two_stage, seal_lock, RunOutcome, RUN_NAMESPACE,
-};
+/// The shared interpreter of the three validation kinds
+pub mod context;
 
 /// Provenance log entry related functions
 pub mod entry;
-pub use entry::{EncodedEntry, Entry};
+pub use entry::{BuildInputs, EncodedEntry, Entry, Publication};
+
+/// The winner ladder of competing entries
+pub mod ladder;
+
+/// The name-path nodes of the log namespace
+pub mod node;
 
 /// Errors produced by this library
 pub mod error;
 pub use error::{Error, GenesisError};
 
-/// The canonical genesis ceremony of the container-era genesis class
+/// The canonical genesis ceremony of the log
 ///
 /// The module's entry point mints the whole genesis set as one
 /// construction and validates it before anything returns.
@@ -265,15 +176,24 @@ pub use pairs::{Kvp, OneTimePairs};
 
 /// The structural acceptance gate of a proposed entry
 pub mod proposal;
-pub use proposal::{gate, proposal_position, GateOutcome, ProposalInputs};
+pub use proposal::gate;
 
 /// Entry Value related functions
 pub mod value;
 pub use value::{Value, ValueId};
 
+/// The proof data of one entry and its verification
+pub mod proof;
+
+/// The runtime crypto provider of the log and the container user
+pub mod provider;
+
 /// Type-safe wrappers
 pub mod types;
-pub use types::{SeqNo, Version};
+pub use types::{CheckCount, SeqNo, StackValue, Version};
+
+/// The canonical prover and verifier transcript pairs
+pub mod transcripts;
 
 /// Prelude module for convenient imports
 ///
