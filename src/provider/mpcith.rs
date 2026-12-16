@@ -886,7 +886,7 @@ mod tests {
             vec![false, true, false, false, false, false, false, false]
         );
         assert_eq!(committed_bits(&[0x80, 0x01]).len(), 16);
-        assert_eq!(committed_bits(&[0x80])[6], false);
-        assert_eq!(committed_bits(&[0x80])[7], true);
+        assert!(!committed_bits(&[0x80])[6]);
+        assert!(committed_bits(&[0x80])[7]);
     }
 }

@@ -60,13 +60,13 @@ const ENTRY_NODE: &str = "/entry";
 /// the lock runs of one entry
 pub(crate) struct Runs {
     /// the entry-authorization run of the entry
-    pub authorization: RunLock,
+    pub authorization: RunAuthority,
     /// one leaf run per key-publishing op, in op order
     pub leaves: Vec<LeafRun>,
 }
 
 /// the entry-authorization lock an entry runs
-pub(crate) enum RunLock {
+pub(crate) enum RunAuthority {
     /// the carried container whose content address the committed `/entry`
     /// node binds
     Authorization(Multiproof),
@@ -163,7 +163,7 @@ pub(crate) fn resolve_runs(
         })?;
         let vlad_multisig = vlad_multisig_bytes(&vlad_wire)?;
         check_authorization_form(&genesis)?;
-        RunLock::Genesis(genesis, vlad_multisig)
+        RunAuthority::Genesis(genesis, vlad_multisig)
     } else {
         let entry_path = Key::try_from(ENTRY_NODE)?;
         let binding = committed.node_lock(&entry_path).ok_or_else(|| {
@@ -173,7 +173,7 @@ pub(crate) fn resolve_runs(
         })?;
         let lock = carried_by_address(entry, binding)?;
         check_authorization_form(&lock)?;
-        RunLock::Authorization(lock)
+        RunAuthority::Authorization(lock)
     };
 
     // the key publications of the entry, in op order, one run per op
@@ -301,7 +301,7 @@ fn check_commands(lock: &Multiproof) -> usize {
 pub(crate) fn check_carried(entry: &Entry, runs: &Runs) -> Result<(), crate::Error> {
     // the content addresses the entry evaluates
     let mut required = BTreeSet::new();
-    if let RunLock::Authorization(lock) = &runs.authorization {
+    if let RunAuthority::Authorization(lock) = &runs.authorization {
         required.insert(LockAddress::of_lock(lock)?);
     }
     for leaf in &runs.leaves {

@@ -745,7 +745,7 @@ mod tests {
     };
     use crate::error::KvpError;
     use crate::key::Key;
-    use crate::node::{LockAddress, NodeKind, NodeUpdate};
+    use crate::node::{LockAddress, Node, NodeKind, NodeUpdate};
     use crate::op::Op;
     use crate::types::{SeqNo, Version};
     use crate::{Entry, Value};
@@ -846,19 +846,16 @@ mod tests {
         let kvp = Kvp::new();
         assert_eq!(kvp, Kvp::default());
         let root = key("/");
-        assert!(kvp.node(&root).map_or(false, |node| node.is_folder()));
+        assert!(kvp.node(&root).is_some_and(Node::is_folder));
         assert_eq!(kvp.node_lock(&root), None);
         assert_eq!(kvp.get_value(&root), None);
         assert!(!kvp.is_empty());
         assert_eq!(kvp.undo_len(), 0);
         assert_eq!(kvp.iter().count(), 1);
         // the standing root carries no lock
-        assert!(kvp
-            .node(&root)
-            .map(|node| matches!(node.lock(), None))
-            .unwrap_or(false));
+        assert!(kvp.node(&root).is_some_and(|node| node.lock().is_none()));
         // the entries of the reserved list answer the path rules
-        assert!(reserved_node_op(&RESERVED_PATHS[0].to_string()));
+        assert!(reserved_node_op(RESERVED_PATHS[0]));
         assert!(under_ctx_path("/ctx"));
         assert!(under_ctx_path("/ctx/one"));
         assert!(!under_ctx_path("/ctxx"));
@@ -899,9 +896,8 @@ mod tests {
         // edge 16: a delete of the standing root and of the standing
         // entry rejects as a reserved node op
         for path in ["/", "/entry"] {
-            let mut kvp;
+            let mut kvp = Kvp::new();
             if path == "/entry" {
-                kvp = Kvp::new();
                 kvp.apply_op(&update(
                     path,
                     NodeUpdate {
@@ -911,8 +907,6 @@ mod tests {
                     },
                 ))
                 .unwrap();
-            } else {
-                kvp = Kvp::new();
             }
             assert!(matches!(
                 kvp.apply_op(&delete(path)),
@@ -938,7 +932,7 @@ mod tests {
         kvp.apply_op(&bound).unwrap();
         assert!(kvp
             .node(&key("/"))
-            .map_or(false, |node| node.is_folder() && node.lock().is_some()));
+            .is_some_and(|node| node.is_folder() && node.lock().is_some()));
         // a folder with a value rejects
         let with_value = update(
             "/",
@@ -1009,9 +1003,7 @@ mod tests {
         // trailing separator
         kvp.apply_op(&create_folder("/group/", 2)).unwrap();
         assert!(kvp.node(&key("/group")).unwrap().is_folder());
-        assert!(kvp
-            .node(&key("/group"))
-            .map_or(false, |node| node.is_folder()));
+        assert!(kvp.node(&key("/group")).is_some_and(Node::is_folder));
         // a create that names no kind creates a folder
         let bare_folder = update(
             "/other",
@@ -1022,9 +1014,7 @@ mod tests {
             },
         );
         kvp.apply_op(&bare_folder).unwrap();
-        assert!(kvp
-            .node(&key("/other"))
-            .map_or(false, |node| node.is_folder()));
+        assert!(kvp.node(&key("/other")).is_some_and(Node::is_folder));
         // a folder create with a value rejects
         let folder_value = update(
             "/wrong",
@@ -1093,7 +1083,7 @@ mod tests {
             Err(KvpError::ParentNotFolder { path }) if path == "/one/child"
         ));
         // the file keep its own content
-        assert!(kvp.node(&key("/one")).map_or(false, |node| node.is_file()));
+        assert!(kvp.node(&key("/one")).is_some_and(Node::is_file));
     }
 
     #[test]
@@ -1266,9 +1256,7 @@ mod tests {
             },
         ))
         .unwrap();
-        assert!(kvp2
-            .node(&key("/entry"))
-            .map_or(false, |node| node.is_file()));
+        assert!(kvp2.node(&key("/entry")).is_some_and(Node::is_file));
         assert_eq!(kvp2.get_value(&key("/entry")), None);
         // the create without a lock rejects
         let mut kvp3 = Kvp::new();
@@ -1321,7 +1309,7 @@ mod tests {
         let op = create_file("/one", 1);
         kvp.apply_op(&op).unwrap();
         assert_eq!(kvp.undo_len(), 1);
-        assert!(kvp.node(&key("/one")).map_or(false, |node| node.is_file()));
+        assert!(kvp.node(&key("/one")).is_some_and(Node::is_file));
         // the rewind restores the prior state: the node with no key
         let rewound = kvp.undo_entry().unwrap();
         assert_eq!(rewound, Some(()));

@@ -927,7 +927,7 @@ mod tests {
         let entry = test_entry(false).expect("the build carries the entry proof");
         let wire = entry.encode_canonical();
         let (decoded, rest) = Entry::try_decode_from(&wire).expect("the wire decodes");
-        assert!(rest.is_empty());
+        assert_eq!(rest, []);
         assert_eq!(decoded, entry);
         assert_eq!(decoded.encode_canonical(), wire);
     }
@@ -997,7 +997,7 @@ mod tests {
         // form nor the 66-byte address form
         let mut builder =
             multi_hash::Builder::new(Codec::Blake3).expect("blake3 is a hashing codec");
-        builder.update(&[7u8; 32]);
+        builder.update([7u8; 32]);
         builder.output_len(32);
         let short = builder
             .try_build()

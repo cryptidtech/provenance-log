@@ -508,13 +508,13 @@ impl<'a> VerifyIter<'a> {
 
         // the entry-authorization run
         let counted = match &runs.authorization {
-            crate::proposal::RunLock::Authorization(lock) => {
+            crate::proposal::RunAuthority::Authorization(lock) => {
                 let provider = run_provider(Purpose::EventAuthorization, &ledger);
                 let counted = verify_lock(lock, committed, proposed, entry, &provider, None)?;
                 ledger = provider.consumed_snapshot();
                 counted
             }
-            crate::proposal::RunLock::Genesis(lock, vlad_multisig) => {
+            crate::proposal::RunAuthority::Genesis(lock, vlad_multisig) => {
                 let provider = run_provider(Purpose::EventAuthorization, &ledger);
                 let counted = verify_genesis_lock(
                     lock,

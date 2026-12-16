@@ -639,7 +639,7 @@ mod tests {
         assert_eq!(empty, vec![0]);
         let (decoded, rest) = NodeUpdate::try_decode_from(empty.as_slice()).unwrap();
         assert_eq!(decoded, NodeUpdate::EMPTY);
-        assert!(rest.is_empty());
+        assert_eq!(rest, []);
 
         // every one-field and two-field combination, and the full frame
         let updates = [
@@ -672,7 +672,7 @@ mod tests {
             let frame = original.encode_into();
             let (decoded, rest) = NodeUpdate::try_decode_from(frame.as_slice()).unwrap();
             assert_eq!(decoded, original);
-            assert!(rest.is_empty());
+            assert_eq!(rest, []);
         }
     }
 
@@ -699,7 +699,7 @@ mod tests {
         frame.extend_from_slice(&value);
         let (decoded, rest) = NodeUpdate::try_decode_from(frame.as_slice()).unwrap();
         assert_eq!(decoded, NodeUpdate::value(Value::Str("one".into())));
-        assert!(rest.is_empty());
+        assert_eq!(rest, []);
 
         let mut frame = Vec::new();
         1u8.encode_into_buffer(&mut frame);
@@ -709,7 +709,7 @@ mod tests {
         frame.extend_from_slice(address_bytes);
         let (decoded, rest) = NodeUpdate::try_decode_from(frame.as_slice()).unwrap();
         assert_eq!(decoded, NodeUpdate::lock(address));
-        assert!(rest.is_empty());
+        assert_eq!(rest, []);
     }
 
     #[test]
@@ -738,7 +738,7 @@ mod tests {
                 lock: Some(address),
             }
         );
-        assert!(rest.is_empty());
+        assert_eq!(rest, []);
     }
 
     #[test]

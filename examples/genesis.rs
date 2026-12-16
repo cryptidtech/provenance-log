@@ -4,19 +4,24 @@
 //!
 //! The ceremony mints the whole genesis set as one unit: the two-leaf
 //! stateful standing keys, the ephemeral two-leaf pair of the genesis
-//! binding, the canonical genesis verifier container over the throwaway
-//! position, the VLAD whose identity commit is leaf 0, the t-of-n
-//! recovery share set, the leaf-1 detached authorization, the genesis
-//! entry, and the site-side acceptance record. An aborted ceremony
-//! publishes nothing, and the entry point returns the set only after its
-//! own structural gate and first-lock run validated it.
+//! binding, the genesis lock whose bytes value is the ephemeral public
+//! key, the VLAD whose combined commit is leaf 0 of that pair, the t-of-n
+//! recovery share set, the key-publication proofs at the two leaf paths,
+//! the genesis proof at `/proofs/entry`, and the genesis entry. An aborted
+//! ceremony publishes nothing, and the entry point returns the set only
+//! after its own replay validated the assembled log.
 //!
 //! The walk prints the adopted set and replays the log from a fresh
-//! verifier: the log's first entry pairs over the first lock the VLAD
-//! signed, the standing keys install, and the replay state carries the
-//! installed key values.
+//! verifier. The replay carries no one-time record, because the genesis
+//! binding re-verifies fresh in every pass, and the set stays the
+//! caller's to persist.
 
+use multi_base::Base;
+use multi_key::ViewBuilder as KeyViewBuilder;
 use provenance_log::genesis;
+use provenance_log::key::Key;
+use provenance_log::log::ReportedEntry;
+use provenance_log::value::Value;
 
 /// the recovery tier the example splits: two of three shares
 const THRESHOLD: usize = 2;
@@ -28,17 +33,16 @@ fn main() {
     let set =
         genesis::run(THRESHOLD, SHARE_COUNT, &mut rand_010::rng()).expect("the ceremony runs");
 
-    // the adoption: the log the site pins carries the VLAD, the first
-    // lock, the genesis entry, and the leaves the publication evidence
-    // consumed in its acceptance record
+    // the adoption: the log the site pins carries the VLAD, the genesis
+    // entry, the leaf-1 primary state, and the recovery shares
     println!("=== the adopted genesis set ===");
     println!(
-        "identity: the VLAD signs a verifier container of {} octets",
+        "identity: the VLAD carries a genesis lock of {} octets",
         set.vlad.message().len()
     );
     println!(
-        "first lock: a verifier container of {} octets, framing the canonical genesis program",
-        Vec::from(set.first_lock.clone()).len(),
+        "foot: the genesis entry address {}",
+        Base::Base16Lower.encode(Vec::from(&set.log.foot))
     );
     println!(
         "recovery tier: {} shares of the {}-of-{} split",
@@ -47,17 +51,17 @@ fn main() {
         SHARE_COUNT,
     );
 
-    // the replay: a fresh verifier walks the log from the foot the genesis
-    // set pins, and each entry reports its pairing verdict
+    // the replay: a fresh verifier walks the log from the pinned foot,
+    // and each entry reports its pass over a fresh one-time record
     println!("=== the replay from the pinned foot ===");
     for result in set.log.verify() {
         match result {
-            Ok((runs, entry, _kvp)) => {
+            Ok(report) => {
                 println!(
-                    "replay: entry #{}, verified under {} pairing run(s), with {} installed key value(s)",
-                    entry.seqno().as_u64(),
-                    runs,
-                    entry.ops().count(),
+                    "replay: entry #{}, {} check(s), {}",
+                    report.entry.seqno().as_u64(),
+                    report.count.as_u32(),
+                    install_summary(&report)
                 );
             }
             Err(err) => {
@@ -67,7 +71,34 @@ fn main() {
         }
     }
 
-    // the set stays the caller's to persist: the primary's advanced state
-    // signs the log's next primary signature at its leaf 1, and the
-    // recovery shares stay each holder's own material
+    // the set stays the caller's to persist: the primary's next
+    // signature is its leaf 1, and after it spends that leaf the log's
+    // key rotation entry renews the budget
+    let state = KeyViewBuilder::new(&set.primary_key)
+        .merkle_state()
+        .build()
+        .expect("the state view builds");
+    println!(
+        "budget: the primary's next signature is its leaf {}",
+        state.next_index().expect("the state reads")
+    );
+}
+
+/// the installed values the replayed state carries at the standing keys
+///
+/// The two files the genesis ops create sit at `/keys/primary` and
+/// `/keys/recovery`, so the summary names the value kind the replay
+/// state carries at each path.
+fn install_summary(report: &ReportedEntry) -> String {
+    let mut parts = Vec::new();
+    for path in ["/keys/primary", "/keys/recovery"] {
+        let key = Key::try_from(path).expect("the path builds");
+        let kind = match report.state.get_value(&key) {
+            Some(Value::Data(bytes)) => format!("{} octets of key material", bytes.len()),
+            Some(Value::Str(text)) => format!("the text {text:?}"),
+            _ => "no value".to_string(),
+        };
+        parts.push(format!("{path} holds {kind}"));
+    }
+    parts.join(", ")
 }

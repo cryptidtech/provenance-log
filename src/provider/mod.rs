@@ -802,7 +802,7 @@ mod tests {
         fn test_stateful_sign_records_then_rejects_reuse() {
             let (persisted, provider, handle) = xmss_fixture();
             let first = provider.sign(b"one", &handle).expect("the sign runs");
-            assert!(!first.is_empty());
+            assert_ne!(first, Vec::<u8>::new());
             assert_eq!(persisted.load(Ordering::SeqCst), 1);
 
             let error = provider.sign(b"two", &handle).unwrap_err();
@@ -822,6 +822,7 @@ mod tests {
                 .consumed()
                 .get(&handle)
                 .is_some_and(|leaves| leaves.len() == 1));
+            drop(ledger);
         }
     }
 }

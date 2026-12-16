@@ -335,7 +335,7 @@ mod tests {
             let wire = purpose.encode_into();
             let (decoded, rest) = Purpose::try_decode_from(&wire).unwrap();
             assert_eq!(decoded, purpose);
-            assert!(rest.is_empty());
+            assert_eq!(rest, []);
         }
     }
 
@@ -358,7 +358,7 @@ mod tests {
             let wire = family.encode_into();
             let (decoded, rest) = Family::try_decode_from(&wire).unwrap();
             assert_eq!(decoded, family);
-            assert!(rest.is_empty());
+            assert_eq!(rest, []);
         }
     }
 

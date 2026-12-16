@@ -530,8 +530,8 @@ mod tests {
             acceptable_key_codecs(Codec::Rs256Msig),
             &[Codec::Rsa2048Pub, Codec::Rsa3072Pub, Codec::Rsa4096Pub,][..]
         );
-        assert!(acceptable_key_codecs(Codec::Identity).is_empty());
-        assert!(acceptable_key_codecs(Codec::X25519Pub).is_empty());
+        assert_eq!(acceptable_key_codecs(Codec::Identity), []);
+        assert_eq!(acceptable_key_codecs(Codec::X25519Pub), []);
     }
 
     /// the pairing consult reports the registered and unregistered codecs

@@ -58,6 +58,26 @@ proptest = "1.11"
 rand_010 = { package = "rand", version = "0.10" }
 test-log = { version = "0.2", features = ["trace", "color"] }
 
+[[test]]
+name = "signature"
+path = "tests/kat/signature.rs"
+
+[[test]]
+name = "xeddsa_kat"
+path = "tests/kat/xeddsa_kat.rs"
+
+[[test]]
+name = "scheme_suite"
+path = "tests/kat/scheme_suite.rs"
+
+[[test]]
+name = "transcript"
+path = "tests/kat/transcript.rs"
+
+[[test]]
+name = "kat_regen"
+path = "tests/kat/kat_regen.rs"
+
 [[bench]]
 name = "provenance-log_bench"
 harness = false

@@ -1,131 +1,129 @@
 # The Genesis Ceremony
 
-The canonical genesis ceremony is the construction behind the log-foot
-genesis: one call to `provenance_log::genesis::run` mints the standing
-keys, the ephemeral binding pair, the genesis container, the VLAD, the
-recovery shares, and the genesis entry, and returns the published set
-only after the assembled entry passed its own structural gate and its
-first-lock pairing run.
+The canonical genesis ceremony is the trust root of a provenance log.
+One call to `provenance_log::genesis::run` mints the standing keys, the
+ephemeral binding pair, the genesis lock, the VLAD, the recovery shares,
+and the genesis entry, and returns the published set only after the
+assembled log passed its own replay.
 
-The construction is one unit. Every key, container, and entry builds in
-memory before the call returns anything, so an aborted ceremony publishes
-nothing: the caller keeps the error alone, and the minted secrets drop
-out of scope with the call. The returned set publishes as one unit a
-site adopts — the log, the VLAD, the first lock, the genesis entry, the
+The construction is one unit. Every key, lock, and entry builds in
+memory before the call returns anything, so an aborted ceremony
+publishes nothing: the caller keeps the error alone, and the minted
+secrets drop out of scope with the call. The returned set publishes as
+one unit a site adopts — the log, the VLAD, the genesis entry, the
 advanced primary key, and the t-of-n recovery shares.
 
 ## The ceremony steps
 
 The ceremony runs the construction's steps over the caller's entropy
-source. The suite of every ceremony signature is
+source. The suite of every ceremony key is
 `lamport-merkle-blake3-256-v1`, the constant the crate re-exports as
 `GENESIS_SUITE`:
 
 1. Mint the standing keys: the depth-1 two-leaf stateful primary pair
    and the depth-1 two-leaf stateful recovery pair, both of the
    ceremony suite.
-2. Mint the ephemeral depth-1 two-leaf pair of the genesis binding. Its
-   two leaves are leaf 0 and leaf 1 of the construction, and it signs
-   exactly two signatures.
-3. Compose the entry ops the ceremony fixes: one `update` op per
-   standing key path, which installs the `/keys/recovery` value and the
-   `/keys/primary` value into the log state.
-4. Seal the canonical genesis verifier container over a throwaway
-   genesis position. The container is the future VLAD's identity
-   message, so the seal runs before the VLAD exists: the throwaway
-   record shares its position values with the real record, because the
-   record's content rule frames the ops region alone.
-5. Mint the VLAD: leaf 0 signs the container's canonical
-   verifier-container bytes combined, so the combined signature embeds
-   the message bytes. Leaf 0 is the combined identity commit, the VLAD
-   is its byte form, and the container bytes are `vlad.message()` — the
-   log's first lock. The signing call leaves the pair's advanced
-   leaf-1 state for the second signature.
-6. Stage the real genesis entry over the real VLAD and compose its
-   position record.
-7. Prove possession of each standing key: one key-publication proof
-   per standing key path, over the record the path names. Each proof
-   consumes its key's leaf 0 and leaves the advanced leaf-1 state.
-8. Split the recovery tier into its t-of-n secret-key shares right
-   after its possession proof, over the advanced state the proof left,
-   so every share's next signature is the leaf the split carried —
-   leaf 1.
-9. Seal the standing root lock the genesis entry presents, over the
-   real record: the canonical standing program whose block pins the
-   genesis entry's own position set and the `/keys/recovery` and
-   `/keys/primary` anchor keys.
-10. Mint the leaf-1 detached genesis authorization: the producer
-    builder traces the container's absorb list over the producing
-    mirror of the genesis pairing, squeezes the `genesis` challenge,
-    and leaf 1 signs the traced message detached. The pair's advanced
-    state drops right after this second and last signature, and no
-    ephemeral material enters storage or outlives the call.
-11. Assemble the genesis entry: the ops, the standing root lock, the
-    genesis unlock, and the proofs map over the two key-publication
-    proofs and the detached genesis authorization at the
-    `/proofs/entry/` name.
-12. Validate the assembled entry through the structural gate and the
-    first-lock pairing run, and return the set.
+2. Mint the ephemeral depth-1 two-leaf pair of the genesis binding. It
+   signs exactly two signatures.
+3. Seal the genesis lock: the canonical genesis verifier
+   (`transcripts::genesis_verifier`) whose bytes value carries the
+   ephemeral public key.
+4. Mint the VLAD: leaf 0 of the binding pair signs the genesis lock's
+   canonical bytes combined, so the combined signature embeds the lock
+   it carries. The VLAD is that byte form, and the genesis lock's bytes
+   are `vlad.message()`. The advanced leaf-1 state stays for the
+   genesis proof.
+5. Compose the ops the ceremony fixes: the lock-only `/entry` create
+   op bound to the standing entry-authorization lock, the `/keys`
+   folder bound to the standing entry-authorization lock, and the two
+   key files `/keys/primary` and `/keys/recovery`, whose values are the
+   published public key wire forms and whose locks bind the standing
+   key-publication lock.
+6. Stage the ops over an empty committed state, so the entry's build
+   provers resolve every path over the state the ops create.
+7. Build the entry through the build order. Each of the two
+   `Publication`s carries its key path plus the key-publication lock
+   and its prover, so the build stores each publication proof at the
+   `/proofs/<path>` name of its path — `/proofs/keys/primary` and
+   `/proofs/keys/recovery` for the standing keys. Each publication
+   proof consumes its key's leaf 0. The build then runs the
+   genesis prover over the entry value that carries the publication
+   proofs, whose sign is the ephemeral leaf 1, and stores the proof at
+   the `/proofs/entry` name.
+8. Drop the ephemeral material. The advanced ephemeral state and the
+   whole producing provider drop with the ceremony scope, and nothing
+   the binding pair owns is ever persisted.
+9. Take the leaf-1 successor states the publication proofs left out of
+   the producer's persister. The primary's successor serves the log's
+   next primary signature. The recovery's successor splits into its
+   t-of-n secret-key shares.
+10. Assemble the log and validate it: a fresh replay walks the log and
+    runs the genesis lock over the genesis entry with a key-less
+    verifier provider, and the ceremony rejects on the first failure.
+11. Seed the site's opening ledger: the replay's consumed one-time
+    record exports into the log's committed record, so every leaf the
+    published proofs spent rejects a replay at the first append.
 
 ## The leaf budget
 
-Every stateful key of the construction holds a two-leaf budget, and the
-leaf budget of the log is the rotation cadence of the consumption that
-budget starts: two-leaf pools rotate per entry. Each published key pays
-its own possession proof, and each rotation entry publishes its
-successor key and its successor's possession proof, so the published
-chain never runs ahead of an unpublished proof.
+Every stateful key of the construction holds a two-leaf budget. Each
+published key pays for its own key-publication proof: the primary
+spends leaf 0 on its publication proof and leaf 1 on the log's next
+primary signature. A rotation entry publishes the successor key and the
+proof of the successor key, so the published chain never runs ahead of
+an unpublished proof.
 
 Inside the ceremony the budget spends as follows. The ephemeral pair
 spends both leaves inside the ceremony: leaf 0 on the VLAD's combined
-identity commit, leaf 1 on the detached genesis authorization, and the
-advanced state drops after the second signature. The primary pair
-spends leaf 0 on its publication proof, and the returned primary state
-carries leaf 1 as the leaf of the log's next primary signature. The
-recovery pair spends leaf 0 on its publication proof before the split,
-so every recovery share signs at leaf 1, and the tier's first threshold
-signature spends that leaf once; a further signature of the tier comes
+identity commit, leaf 1 on the genesis proof, and the advanced state
+drops after the second signature. The primary pair and the recovery
+pair each spend leaf 0 on their publication proof before their split or
+return, so the primary's next signature is its leaf 1, and every
+recovery share signs at leaf 1. A further signature of the tier comes
 from a rotation of the budget, not from a second spend of the same
 leaf.
 
-## The pairing model
+## The two-role verification model
 
-Each entry's unlock container pairs with a governing lock container in
-a two-stage run. The first entry pairs over the log's first lock: the
-canonical genesis verifier container the VLAD signed, whose bytes the
-log seeds from `vlad.message()`. The first-lock pairing checks leaf 0
-first — the VLAD's combined identity commit, whose embedded message is
-the container's own verifier-container bytes — and leaf 1 second, the
-detached genesis authorization over the traced squeeze, and the closing
-`and` reports the verdict only when both checks pass.
+The genesis entry evaluates through the two roles of the container
+model. The genesis lock is the entry-authorization lock of the first
+entry, and its run evaluates as a verifier over an empty stack with a
+fresh sponge and a check count of zero. The run resolves the `/entry`
+reference over the replay state, checks the VLAD's embedded combined
+signature first, then the detached genesis proof at `/proofs/entry`
+against the same traced challenge, and the run reports its check count
+when both checks pass. Each key-publication proof then runs its own
+leaf run: the key-publication lock resolves the key content at the
+file the publication op creates, and the proof binds the key to that
+path under the entry's authorization.
 
-Every later entry pairs over the lock set the entry before it presents:
-entry N's unlock pairs over entry N-1's lock set. The standing root
-lock the genesis entry presents is that set for the second entry, and
-the lock containers re-seal per authorized entry over the position
-block, so the framed program bytes stay stable across the entries while
-the block values carry the authorized entry's own position set. When a
-governing set carries more than one container, the first verifying
-pairing wins.
+Every later entry evaluates through the same two roles over the locks
+the entry before it presents: the entry-authorization lock resolves
+from the `/entry` node of the committed state, and the
+key-publication locks resolve from the leaf nodes each publication op
+creates. The entry carries exactly the locks it evaluates, and a
+carried lock the entry does not evaluate rejects.
 
-## The acceptance record
+## The site ledger
 
-The log's site-side acceptance record opens with the publication
-evidence's consumed leaves and nothing else: the gate export pins the
-leaves the two key-publication proofs consumed at the ceremony, and the
-returned log carries the seeded record.
+The log's committed ledger (`Log::consumed_one_time`) is the record of
+the one-time leaves the entries consumed. The ceremony seeds it with
+the leaves the published proofs spent: the two leaf-0 publication
+consumptions and the binding pair's leaf-1 genesis consumption. A later
+append seeds its runs from that record, so a replayed leaf rejects
+fail-closed before any run starts.
 
-A verify pass grows a working record of its own. The winning pairing's
-export merges the positions its run consumed into the pass's cumulative
-record, so a one-time position one entry consumed rejects every later
-entry's pairing of the same pass. The next pass seeds again from the
-log's persisted record, which only the gate's adoption commit grows, so
-the genesis binding's leaves re-verify fresh in every replay.
+A verify pass grows a working record of its own from an empty ledger,
+and each entry's runs merge the positions they consumed into the
+pass's cumulative record, so a one-time position one entry consumed
+rejects every later reuse of the same pass. The next pass seeds again
+from the log's committed record, which only an accepted append grows,
+so the genesis binding's leaves re-verify fresh in every replay.
 
 The record is what a competing genesis rejects on. A proposed entry
-that replays the adopted genesis's signed material carries publication
-evidence whose leaves the adopted record already holds, and the record's
-positions reject the entry fail-closed before any pairing runs.
+that replays the adopted genesis's signed material carries proofs whose
+leaves the adopted record already holds, and the positions reject the
+entry fail-closed before any run starts.
 
 ## The recovery tier
 

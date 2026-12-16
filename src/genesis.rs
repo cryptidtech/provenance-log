@@ -50,7 +50,7 @@ use crate::error::{Error, GenesisError};
 use crate::key::Key;
 use crate::node::{LockAddress, NodeKind, NodeUpdate};
 use crate::op::Op;
-use crate::pairs::Kvp;
+use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::{Multiproof, Purpose};
 use crate::provider::guard::LeafViolation;
 use crate::provider::{PlogProvider, SignStateGuard};
@@ -327,16 +327,23 @@ pub fn run<R: CryptoRng>(
     // the assembled log, and the validation the construction publishes
     // through: the replay runs the genesis lock the VLAD carries over the
     // genesis entry, from an empty replay state and an empty ledger
-    let log = step(
+    let mut log = step(
         "genesis assembly",
         crate::log::Builder::new()
             .with_vlad(&vlad)
             .append_entry(&genesis_entry)
             .try_build(),
     )?;
+    // the site's opening ledger: the walk records the one-time leaves the
+    // published proofs spent, so the log the ceremony returns seeds the
+    // next entry's runs from a record that already marks them, and a
+    // replayed leaf rejects at the first append
+    let mut consumed = OneTimePairs::new();
     for item in log.verify() {
-        step("genesis validation", item.map(|_| ()))?;
+        let report = step("genesis validation", item)?;
+        consumed.merge(&report.consumed);
     }
+    log.consumed_one_time = consumed.export();
 
     Ok(Genesis {
         log,

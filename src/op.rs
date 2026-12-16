@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(frame, expected);
         let (decoded, rest) = Op::try_decode_from(frame.as_slice()).unwrap();
         assert_eq!(decoded, delete);
-        assert!(rest.is_empty());
+        assert_eq!(rest, []);
 
         // the update frame appends the update fields to the tag and path
         let op = Op::Update(
@@ -240,7 +240,7 @@ mod tests {
         let frame = op.encode_into();
         let (decoded, rest) = Op::try_decode_from(frame.as_slice()).unwrap();
         assert_eq!(decoded, op);
-        assert!(rest.is_empty());
+        assert_eq!(rest, []);
 
         // the lock-only update of the standing entry path
         let entry = Op::Update(
@@ -254,7 +254,7 @@ mod tests {
         let frame = entry.encode_into();
         let (decoded, rest) = Op::try_decode_from(frame.as_slice()).unwrap();
         assert_eq!(decoded, entry);
-        assert!(rest.is_empty());
+        assert_eq!(rest, []);
     }
 
     #[test]

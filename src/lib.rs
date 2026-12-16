@@ -206,7 +206,7 @@ pub mod transcripts;
 /// use provenance_log::prelude::*;
 ///
 /// // Now you have access to all major types:
-/// // Entry, Log, Key, Value, Op, container, SeqNo, Version
+/// // Entry, Log, Key, Value, Op, SeqNo, Version
 /// // Plus encoding utilities: Base, Codec, BaseEncoded
 /// ```
 pub mod prelude {
