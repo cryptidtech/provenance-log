@@ -13,8 +13,8 @@
 mod common;
 
 use common::{
-    address_of, append_entry, build_entry, file_op, folder_op, push, standing_inputs, stateful_key,
-    Signer, Site,
+    Signer, Site, address_of, append_entry, build_entry, file_op, folder_op, push, standing_inputs,
+    stateful_key,
 };
 use multi_codec::Codec;
 use multi_hash::Multihash;
@@ -22,7 +22,7 @@ use multi_proof::{Builder, FullSet, PublicValue};
 use multi_trait::EncodeInto as _;
 use multi_transcript::Instruction;
 use multi_util::{CodecInfo as _, EncodingInfo as _};
-use provenance_log::entry::{canonical_address, ENTRY_ADDRESS_LEN, ENTRY_PROOF_NAME};
+use provenance_log::entry::{ENTRY_ADDRESS_LEN, ENTRY_PROOF_NAME, canonical_address};
 use provenance_log::genesis::Genesis;
 use provenance_log::node::NodeKind;
 use provenance_log::proof::{Family, Multiproof, Purpose};

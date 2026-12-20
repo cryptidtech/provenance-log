@@ -24,9 +24,9 @@
 //!
 //! [`Key`]: crate::key::Key
 
+use crate::Value;
 use crate::error::OpError;
 use crate::proof::Multiproof;
-use crate::Value;
 use multi_codec::Codec;
 use multi_hash::{Builder, Multihash};
 use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};

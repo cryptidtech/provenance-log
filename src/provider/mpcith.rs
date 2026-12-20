@@ -749,10 +749,12 @@ mod tests {
         // an unknown framing version rejects
         let mut bad = material.clone();
         bad[0] = 2;
-        assert!(CircuitSteps::decode(&bad)
-            .unwrap_err()
-            .to_string()
-            .contains("framing version"));
+        assert!(
+            CircuitSteps::decode(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("framing version")
+        );
 
         // a truncated material rejects
         assert!(CircuitSteps::decode(&material[..8]).is_err());
@@ -830,11 +832,7 @@ mod tests {
             [committed.iter().enumerate().fold(
                 0u8,
                 |acc, (index, &bit)| {
-                    if bit {
-                        acc | (1 << index)
-                    } else {
-                        acc
-                    }
+                    if bit { acc | (1 << index) } else { acc }
                 },
             )];
         let committed_digest = material_digest(&public_key).expect("the digest builds");

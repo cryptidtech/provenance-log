@@ -36,7 +36,7 @@
 //! names are virtual names that one validation kind binds.
 
 use crate::engine::{LockInstruction, PlogEngine};
-use crate::entry::{Entry, ENTRY_PROOF_NAME};
+use crate::entry::{ENTRY_PROOF_NAME, Entry};
 use crate::key::Key;
 use crate::node::LockAddress;
 use crate::pairs::Kvp;
@@ -1137,7 +1137,7 @@ impl<C: CryptoProvider<Check: PassDetailled>> Context<PlogEngine> for KeyPublica
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_path, EntryContext, EvalError, SPONGE_DOMAIN};
+    use super::{EntryContext, EvalError, SPONGE_DOMAIN, normalize_path};
     use crate::entry::{BuildInputs, Builder, Entry};
     use crate::pairs::Kvp;
     use crate::types::{SeqNo, StackValue};

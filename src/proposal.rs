@@ -40,6 +40,7 @@
 //! verification pass of the log runs the lock programs over a connected
 //! provider, and the gate holds the structural duties alone.
 
+use crate::Key;
 use crate::engine::LockInstruction;
 use crate::entry::Entry;
 use crate::error::{LogError, ProposalError};
@@ -48,7 +49,6 @@ use crate::op::Op;
 use crate::pairs::Kvp;
 use crate::proof::{Multiproof, Purpose};
 use crate::value::Value;
-use crate::Key;
 use multi_codec::Codec;
 use multi_key::Multikey;
 use multi_sig::Multisig;

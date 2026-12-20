@@ -246,8 +246,8 @@ impl Engine for PlogEngine {
 mod tests {
     use super::LockInstruction;
     use multi_transcript::{
-        Instruction, InstructionSet, ThresholdMinimum, ThresholdSigners, ValueIndex,
-        MAX_THRESHOLD_SIGNERS,
+        Instruction, InstructionSet, MAX_THRESHOLD_SIGNERS, ThresholdMinimum, ThresholdSigners,
+        ValueIndex,
     };
 
     /// builds the minimum/signer pair the test table names
@@ -306,7 +306,9 @@ mod tests {
     fn test_tag_table() {
         assert_eq!(
             LockInstruction::TAGS,
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 26, 27]
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 26, 27
+            ]
         );
         assert_eq!(MAX_THRESHOLD_SIGNERS, 32);
     }

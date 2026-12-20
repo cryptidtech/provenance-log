@@ -157,7 +157,7 @@ pub use error::{Error, GenesisError};
 /// The module's entry point mints the whole genesis set as one
 /// construction and validates it before anything returns.
 pub mod genesis;
-pub use genesis::{record_recovery_share, Genesis, SUITE as GENESIS_SUITE};
+pub use genesis::{Genesis, SUITE as GENESIS_SUITE, record_recovery_share};
 
 /// Key-path used in the Kvp
 pub mod key;

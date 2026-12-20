@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 5.0.x   | :white_check_mark: |
-| < 5.0   | :x: |
+| 6.0.x   | :white_check_mark: |
+| < 6.0   | :x: |
 
 ## Reporting a Vulnerability
 
@@ -13,13 +13,14 @@ Report vulnerabilities by email to dwg@linuxprogrammer.org. Do not file public i
 
 ## Scope of This Document
 
-This document describes the security model of the 5.0.0 design of the
+This document describes the security model of the 6.0.0 design of the
 `provenance-log` crate. A log evaluates every entry through the
 container model: the entry-authorization run over the
 committed `/entry` lock, one leaf run per key publication, and the
 fail-closed gate ahead of the runs. The container rules, the decode
-caps, the role rules, the static stack-shape check, and the
-verifier-chosen transcript rule are the rules of the `multi-proof`
+caps, the run-role rules of the merged container, the static
+stack-shape check, and the verifier-chosen transcript rule are the
+rules of the `multi-proof`
 `SECURITY.md`, and the run layer of this crate enforces them on every
 log wire it accepts.
 
@@ -39,3 +40,4 @@ The fork resolution carries its own rules:
 - A fork candidate is verified against the key state of the entry before the fork.
 - A recovery key that the owner replaced stays valid for a fork below that replacement. The owner accepts this risk.
 - The recovery key is a threshold key, and a cohort member destroys the share when the cohort changes.
+- The authorization run of an entry must pass on a signature check or a threshold check. A pass with no check detail fails the verification of the entry.

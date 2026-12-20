@@ -13,11 +13,13 @@
 mod common;
 
 use common::{
-    address_of, append_entry, append_entry_over, ea_lock_over, entry_op, file_op, folder_op,
-    publication, stateful_key, Signer, Site,
+    Signer, Site, address_of, append_entry, append_entry_over, ea_lock_over, entry_op, file_op,
+    folder_op, publication, stateful_key,
 };
 use multi_key::Multikey;
 use multi_vlad::Vlad;
+use provenance_log::Error;
+use provenance_log::Log;
 use provenance_log::entry::{BuildInputs, Publication};
 use provenance_log::genesis::Genesis;
 use provenance_log::node::{NodeKind, NodeUpdate};
@@ -27,8 +29,6 @@ use provenance_log::proof::Multiproof;
 use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::CheckCount;
 use provenance_log::value::Value;
-use provenance_log::Error;
-use provenance_log::Log;
 
 /// the delegation binding of one published key path: the lock whose
 /// verifier runs the two detached checks over the resolved key at the

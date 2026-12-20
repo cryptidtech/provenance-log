@@ -45,6 +45,7 @@
 //! 10. Publish the VLAD, the genesis entry with its proofs, the advanced
 //!     primary state, and the recovery share set as one unit.
 
+use crate::Log;
 use crate::entry::{BuildInputs, Builder as EntryBuilder, Publication};
 use crate::error::{Error, GenesisError};
 use crate::key::Key;
@@ -54,10 +55,9 @@ use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::{Multiproof, Purpose};
 use crate::provider::guard::LeafViolation;
 use crate::provider::{PlogProvider, SignStateGuard};
-use crate::transcripts::{genesis_lock, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
+use crate::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, genesis_lock};
 use crate::types::SeqNo;
 use crate::value::Value;
-use crate::Log;
 use multi_hash::Multihash;
 use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
 use multi_vlad::{Builder as VladBuilder, Vlad};
@@ -241,10 +241,10 @@ pub fn run<R: CryptoRng>(
         vec![primary.clone(), recovery.clone(), leaf_one.clone()],
     )
     .persist_with(move |advanced: &Multikey| {
-        if let Ok(public) = public_key(advanced) {
-            if let Ok(mut map) = persister.lock() {
-                map.insert(Vec::from(&public), advanced.clone());
-            }
+        if let Ok(public) = public_key(advanced)
+            && let Ok(mut map) = persister.lock()
+        {
+            map.insert(Vec::from(&public), advanced.clone());
         }
     });
 
@@ -295,7 +295,7 @@ pub fn run<R: CryptoRng>(
                 step: "key publication",
                 msg: "the publication successors of the ceremony do not resolve".to_string(),
             }
-            .into())
+            .into());
         }
     };
     let primary_advanced = step(
@@ -572,8 +572,8 @@ fn step<T, E: std::fmt::Display>(name: &'static str, result: Result<T, E>) -> Re
 #[cfg(test)]
 mod tests {
     use super::{
-        mint_stateful_key, public_key_bytes, record_recovery_share, run, Genesis,
-        LAMPORT_DIGEST_BITS, LAMPORT_DIGEST_BYTES, PRIMARY_PATH, RECOVERY_PATH, SHARE_TAIL_BYTES,
+        Genesis, LAMPORT_DIGEST_BITS, LAMPORT_DIGEST_BYTES, PRIMARY_PATH, RECOVERY_PATH,
+        SHARE_TAIL_BYTES, mint_stateful_key, public_key_bytes, record_recovery_share, run,
     };
     use crate::entry::Entry;
     use crate::error::{Error, GenesisError};
@@ -583,7 +583,7 @@ mod tests {
     use crate::pairs::Kvp;
     use crate::proof::Purpose;
     use crate::provider::{PlogProvider, SignStateGuard};
-    use crate::transcripts::{verify_lock, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
+    use crate::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, verify_lock};
     use crate::types::{CheckCount, SeqNo, Version};
     use crate::value::Value;
     use multi_hash::Multihash;
@@ -601,13 +601,13 @@ mod tests {
             .try_into()
             .unwrap_or_else(|_| panic!("the test path {path} parses as a key path"));
         for op in entry.ops() {
-            if let Op::Update(key, update) = op {
-                if key == &wanted {
-                    return match &update.value {
-                        Some(Value::Data(bytes)) => bytes.clone(),
-                        _ => panic!("the op of {path} carries no key value"),
-                    };
-                }
+            if let Op::Update(key, update) = op
+                && key == &wanted
+            {
+                return match &update.value {
+                    Some(Value::Data(bytes)) => bytes.clone(),
+                    _ => panic!("the op of {path} carries no key value"),
+                };
             }
         }
         panic!("the entry carries no update op for {path}");

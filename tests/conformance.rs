@@ -91,24 +91,24 @@
 //!   when it stays empty. The decode of that wire through the engine
 //!   of the log rejects with `InstructionNotInSet` before any run.
 
-use common::{address_of, file_op, folder_op, Site};
+use common::{Site, address_of, file_op, folder_op};
 
 #[path = "common/mod.rs"]
 mod common;
 
 use multi_proof::multiproof::CONTAINER_VERSION;
-use multi_proof::{Builder, CryptoProvider, Error, PublicValue, Reference, Verdict, SIGIL};
+use multi_proof::{Builder, CryptoProvider, Error, PublicValue, Reference, SIGIL, Verdict};
 use multi_trait::EncodeInto as _;
 use multi_transcript::{
-    vectors, ErrorKind, ExpectedOutcome, Instruction, ScriptedCheck, Transcript, TranscriptRole,
-    ValueIndex, Vector, VectorValue,
+    ErrorKind, ExpectedOutcome, Instruction, ScriptedCheck, Transcript, TranscriptRole, ValueIndex,
+    Vector, VectorValue, vectors,
 };
 use provenance_log::context::EvalError;
 use provenance_log::engine::PlogEngine;
 use provenance_log::node::LockAddress;
 use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::provider::{PassDetail, PassDetailled};
-use provenance_log::transcripts::{prove, verify_lock, ENTRY_AUTHORIZATION_LOCK};
+use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, prove, verify_lock};
 use provenance_log::types::Pass;
 use provenance_log::value::Value;
 use provenance_log::{Entry, Kvp};

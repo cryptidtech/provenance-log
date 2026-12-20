@@ -19,8 +19,8 @@
 //! 4. the ops of the entry, which the replay state applies
 //!
 //! Each lock run evaluates as a verifier over an empty stack, with a
-//! fresh sponge and a check count of zero. One provider run serves one
-//! lock run, and its one-time ledger seeds from the ledger the pass
+//! fresh transcript and a check count of zero. One provider run serves
+//! one lock run, and its one-time ledger seeds from the ledger the pass
 //! threads. A failed step rejects the entry, and a failed append leaves
 //! the log unchanged.
 //!
@@ -48,7 +48,7 @@
 
 use crate::entry::{Entry, SIGIL};
 use crate::error::{EntryError, LogError, ProposalError};
-use crate::ladder::{select_winner, Candidate, LadderError};
+use crate::ladder::{Candidate, LadderError, select_winner};
 use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::Purpose;
 use crate::provider::PlogProvider;
@@ -430,10 +430,10 @@ impl<'a> VerifyIter<'a> {
         // position the record holds rejects the entry's runs.
         let record_seed = self.record.clone();
         let mut seed = record_seed.clone();
-        if self.appended == Some(self.count) {
-            if let Some(committed) = &self.committed_seed {
-                seed.merge(committed);
-            }
+        if self.appended == Some(self.count)
+            && let Some(committed) = &self.committed_seed
+        {
+            seed.merge(committed);
         }
 
         // the runs, the rules of the locks, and the applied replay state

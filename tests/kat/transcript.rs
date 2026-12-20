@@ -9,9 +9,9 @@
 //! squeezed challenge to its `sign` step, so the recording provider
 //! binds the exact challenge bytes of every canonical pair, and the
 //! verifier run of the same pair consults the same bytes. The `fips`
-//! build changes the sponge and the address digest, so the challenge
-//! pins ride one span per mode, and a regen run fills the pins of its
-//! own mode.
+//! build changes the transcript digest and the address digest, so the
+//! challenge pins ride one span per mode, and a regen run fills the
+//! pins of its own mode.
 
 use multi_codec::Codec;
 use multi_key::{Builder as KeyBuilder, Multikey, ViewBuilder};
@@ -25,12 +25,12 @@ use provenance_log::proof::{Multiproof, Purpose};
 use provenance_log::provider::PlogProvider;
 use provenance_log::provider::{PassDetail, PassDetailled};
 use provenance_log::transcripts::{
-    genesis_lock, prove, verify_genesis_lock, verify_lock, ENTRY_AUTHORIZATION_LOCK,
-    KEY_PUBLICATION_LOCK,
+    ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, genesis_lock, prove, verify_genesis_lock,
+    verify_lock,
 };
 use provenance_log::types::{SeqNo, Version};
 use provenance_log::value::Value;
-use provenance_log::{entry, Entry, Key};
+use provenance_log::{Entry, Key, entry};
 use std::fmt;
 use std::sync::Mutex;
 

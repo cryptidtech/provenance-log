@@ -10,7 +10,7 @@
 
 Programmable cryptographic provenance logs. A tamper-evident, cryptographically verifiable log system for tracking state changes over time.
 
-Each entry in the log represents a state transition whose authorization a verifier container proves: the entry carries the lock container that frames the entry's acceptance checks, the lock containers each published key's leaf run evaluates, and the proofs map that carries the evidence those runs check, alongside links to its predecessor and its lipmaa ancestors as plain multihashes. Lipmaa links provide O(log n) random access to historical entries.
+Each entry in the log represents a state transition whose authorization its lock container proves: the entry carries the lock container that frames the entry's acceptance checks, the lock containers each published key's leaf run evaluates, and the proofs map that carries the evidence those runs check, alongside links to its predecessor and its lipmaa ancestors as plain multihashes. Lipmaa links provide O(log n) random access to historical entries.
 
 ## Features
 
@@ -25,7 +25,7 @@ Each entry in the log represents a state transition whose authorization a verifi
 
 ```toml
 [dependencies]
-provenance-log = "5.0"
+provenance-log = "6.0"
 ```
 
 MSRV: Rust 1.99.
@@ -74,6 +74,17 @@ specification's "The Canonical Genesis Construction" section for the
 normative text.
 
 ## Pass details and fork resolution
+
+The pass of an authorization run carries the check count of the run and
+the detail of the check that passed, and the fork resolution lets a
+site resolve two entries for one sequence number. The public calls are
+`Log::resolve_fork(candidates: &[Entry]) -> Result<usize, Error>`,
+which verifies each candidate against the committed state before the
+sequence number, drops the candidates that fail, and reports the index
+of the winner, and `Log::try_replace(entry: &Entry) -> Result<bool,
+Error>`, which replaces the log's own entry at the sequence number of
+the entry and discards every later entry when the entry wins the
+ladder, and reports `false` when the log's own entry wins.
 
 No step of this plan changes the fork rule.
 

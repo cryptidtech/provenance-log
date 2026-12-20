@@ -301,7 +301,9 @@ pub enum LogError {
     /// # Recovery
     ///
     /// Ensure entry Lipmaa links are calculated correctly using the Lipmaa algorithm.
-    #[error("invalid lipmaa link at seqno {seqno}: expected link to seqno {expected_target}, but found link mismatch")]
+    #[error(
+        "invalid lipmaa link at seqno {seqno}: expected link to seqno {expected_target}, but found link mismatch"
+    )]
     InvalidLipmaaLink {
         /// The sequence number of the entry with invalid Lipmaa link
         seqno: u64,

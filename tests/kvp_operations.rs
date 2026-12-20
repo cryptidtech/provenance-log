@@ -11,13 +11,13 @@
 mod common;
 
 use common::{address_of, entry_op, file_op, folder_op, kv_entry};
+use provenance_log::Key;
 use provenance_log::error::KvpError;
 use provenance_log::node::{LockAddress, NodeKind, NodeUpdate};
 use provenance_log::op::Op;
 use provenance_log::pairs::Kvp;
 use provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK;
 use provenance_log::value::Value;
-use provenance_log::Key;
 
 /// the standing lock address of the fixture stores
 fn standing() -> LockAddress {

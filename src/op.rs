@@ -142,7 +142,7 @@ impl<'a> TryDecodeFrom<'a> for Op {
             other => {
                 return Err(OpError::InvalidEncoding {
                     reason: format!("unknown op tag {other}"),
-                })
+                });
             }
         };
         let (path, tail) = Key::try_decode_from(tail).map_err(|why| OpError::InvalidEncoding {

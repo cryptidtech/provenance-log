@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use crate::{error::ValueError, Error};
+use crate::{Error, error::ValueError};
 use core::fmt;
 use multi_base::Base;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};

@@ -22,7 +22,7 @@ use provenance_log::node::{LockAddress, NodeKind, NodeUpdate};
 use provenance_log::proof::Purpose;
 use provenance_log::provider::PlogProvider;
 use provenance_log::value::Value;
-use provenance_log::{entry, genesis, transcripts, Kvp, Op, SeqNo};
+use provenance_log::{Kvp, Op, SeqNo, entry, genesis, transcripts};
 
 /// the recovery tier the example splits: two of three shares
 const THRESHOLD: usize = 2;

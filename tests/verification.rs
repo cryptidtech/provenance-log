@@ -16,10 +16,10 @@
 mod common;
 
 use common::{
-    address_of, append_entry, append_entry_over, build_entry, bytes_value, custom_lock,
-    ea_lock_over, ea_verifier_over, entry_op, file_op, folder_op, links_of, next_seqno,
-    public_bytes, publication, push, reference, stage_appended_entry, standing_inputs,
-    stateful_key, NullProvider, Signer, Site,
+    NullProvider, Signer, Site, address_of, append_entry, append_entry_over, build_entry,
+    bytes_value, custom_lock, ea_lock_over, ea_verifier_over, entry_op, file_op, folder_op,
+    links_of, next_seqno, public_bytes, publication, push, reference, stage_appended_entry,
+    standing_inputs, stateful_key,
 };
 use multi_hash::Multihash;
 use multi_proof::{Builder, Context as _, FullSet, PublicValue, Stack};
@@ -36,7 +36,7 @@ use provenance_log::pairs::Kvp;
 use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::proposal::gate;
 use provenance_log::transcripts::{
-    prove, verify_lock, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK,
+    ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, prove, verify_lock,
 };
 use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;

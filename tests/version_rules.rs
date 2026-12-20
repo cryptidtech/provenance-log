@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{address_of, stateful_key, NullProvider, Signer, Site};
+use common::{NullProvider, Signer, Site, address_of, stateful_key};
 use multi_trait::EncodeInto as _;
 use provenance_log::entry::{BuildInputs, ENTRY_PROOF_NAME};
 use provenance_log::genesis::Genesis;

@@ -1,7 +1,7 @@
 [package]
 name = "provenance-log"
-version = "5.0.0"
-edition = "2021"
+version = "6.0.0"
+edition = "2024"
 rust-version = "1.99"
 authors = ["Dave Grantham <dwg@linuxprogrammer.org>"]
 description = "Programmable cryptographic provenance logs"
@@ -36,13 +36,13 @@ multi-base = { version = "1.1", default-features = false }
 multi-codec = "2.0"
 multi-hash = "4.0"
 multi-key = "3.0"
-multi-proof = { path = "../multi-proof", version = "0.6" }
+multi-proof = { path = "../multi-proof", version = "0.7" }
 multi-sig = "3.0"
-multi-sponge = "0.4"
-multi-transcript = { version = "0.3" }
+multi-sponge = "0.5"
+multi-transcript = { version = "0.4" }
 multi-trait = { version = "1.1", default-features = false }
 multi-util = "2.0"
-multi-vlad = { version = "0.6" }
+multi-vlad = { version = "0.7" }
 multi-mpcith = { version = "0.4", optional = true }
 serde = { version = "1.0", default-features = false, features = [
     "alloc",
@@ -56,7 +56,7 @@ thiserror = "2.0"
 [dev-dependencies]
 criterion = "0.8"
 hex = "0.4"
-multi-transcript = { version = "0.3", features = ["conformance"] }
+multi-transcript = { version = "0.4", features = ["conformance"] }
 proptest = "1.11"
 rand_010 = { package = "rand", version = "0.10" }
 test-log = { version = "0.2", features = ["trace", "color"] }
@@ -98,12 +98,12 @@ multiple_crate_versions = { level = "allow", priority = 1 }
 
 # Temporary path patch:
 #
-# - multi-proof: the 5.0.0 release rides the 0.6.0 multiproof core, which
+# - multi-proof: the 6.0.0 release rides the 0.7.0 multiproof core, which
 #   predates the crates.io release.
 # - multi-transcript, multi-sponge, multi-mpcith, multi-vlad: the local
 #   trees ride the multi-codec 2.0.0 graph; the workspace members are
-#   versioned 0.3.0 and 0.4.0, and multi-vlad is versioned 0.6.0, so the
-#   "0.3", "0.4", and "0.6" requirements above resolve through these
+#   versioned 0.4.0 and 0.5.0, and multi-vlad is versioned 0.7.0, so the
+#   "0.4", "0.5", and "0.7" requirements above resolve through these
 #   patches until the crates.io releases of each catch up.
 [patch.crates-io]
 multi-proof = { path = "../multi-proof" }

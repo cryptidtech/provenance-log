@@ -10,14 +10,14 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-use common::{address_of, append_entry, file_op, folder_op, stateful_key, Signer, Site};
+use common::{Signer, Site, address_of, append_entry, file_op, folder_op, stateful_key};
 use multi_trait::EncodeInto as _;
+use provenance_log::Log;
 use provenance_log::genesis::Genesis;
 use provenance_log::node::NodeUpdate;
 use provenance_log::op::Op;
 use provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK;
 use provenance_log::value::Value;
-use provenance_log::Log;
 
 /// an appended chain over one site, with one note per entry
 #[must_use]

@@ -4,8 +4,8 @@
 //! This module provides newtype wrappers around primitive types to ensure type safety
 //! and prevent accidental misuse of raw integers as sequence numbers or versions.
 
-use crate::provider::PassDetail;
 use crate::Lipmaa;
+use crate::provider::PassDetail;
 use std::fmt;
 
 /// Sequence number newtype for type safety

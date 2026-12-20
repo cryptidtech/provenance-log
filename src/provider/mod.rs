@@ -67,7 +67,7 @@ mod xeddsa;
 
 use crate::pairs::OneTimePairs;
 use crate::proof::Purpose;
-use crate::provider::registry::{suite_for_key_codec, SchemeClass};
+use crate::provider::registry::{SchemeClass, suite_for_key_codec};
 pub use guard::LeafViolation;
 pub use guard::SignStateGuard;
 use multi_hash::Multihash;
@@ -1013,8 +1013,8 @@ mod tests {
     #[cfg(feature = "slow-tests")]
     mod stateful {
         use super::*;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         /// the XMSS keyring with a persister that counts its successors
         fn xmss_fixture() -> (Arc<AtomicUsize>, PlogProvider, Vec<u8>) {
@@ -1060,10 +1060,12 @@ mod tests {
             let consumed = ledger.consumed();
             assert_eq!(consumed.len(), 1);
             assert!(ledger.leaf_is_used(&handle, 0));
-            assert!(ledger
-                .consumed()
-                .get(&handle)
-                .is_some_and(|leaves| leaves.len() == 1));
+            assert!(
+                ledger
+                    .consumed()
+                    .get(&handle)
+                    .is_some_and(|leaves| leaves.len() == 1)
+            );
             drop(ledger);
         }
     }

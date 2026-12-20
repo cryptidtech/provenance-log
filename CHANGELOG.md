@@ -5,6 +5,76 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.0.0] - 2026-12-19
+
+The lock-instruction-set and fork-resolution release, on edition 2024.
+The crate rides the `multi-proof` 0.7.0 container model of container
+version 66, whose canonical locks merge the prover and verifier
+transcripts inside one container whose public value 0 names the
+transcript hash, whose wire no longer carries a role value, and whose
+decoder rejects container version 65. The runs evaluate the
+`multi-transcript` 0.4.0 instruction sets: the lock instruction set
+carries the tags 0 to 20 and 26 to 27, the full instruction set adds
+the tags 21 to 25 and 28 to 30, and a lock that carries an instruction
+outside its set rejects at decode. Entries move to entry version 4,
+and the entries and logs of the 5.0.0 wire stop decoding. No
+compatibility path ships.
+
+### Added
+
+- **The lock instruction set and the engine.** The `engine` module
+  carries `PlogEngine` and `LockInstruction`, the instruction tables
+  the two sets give, and the decode rule that rejects an instruction
+  outside the set of its transcript. The conformance suite
+  (`tests/conformance.rs`) proves the 56 vector table: the vectors
+  inside the lock set, the prover vectors, and the out-of-set vectors
+  both at build and at decode.
+- **The pass detail and the pass.** `PassDetail` carries the key
+  bytes, the scheme class of the proof codec, and the optional
+  one-time leaf position of a passed signature check, and
+  `PassDetailled` binds an interpreter run to the detail. The provider
+  `Check` carries the optional detail for a signature check and stops
+  being `Copy`. A pass of `CheckThreshold` sets the class to
+  `Threshold` and its key to the lowest key that verified, with the
+  leaf of that key. `Pass { count, detail }` rides
+  `EvalOutcome::Verified`, and the verification of an entry rejects an
+  authorization run that passes with no check detail
+  (`AuthorizationDetailMissing`).
+- **The fork resolution.** `Log::resolve_fork(candidates)` verifies
+  the competing entries against the committed state before their
+  sequence number, drops every candidate that fails its entry
+  verification or its leaf rule, and reports the index of the winner
+  the ladder selects. `Log::try_replace(entry)` replaces the entry at
+  the sequence number of a competing entry when the competing entry
+  wins the ladder, discards every later entry, keeps the leaves of
+  each discarded entry in the site record, and rejects the genesis
+  sequence number. The lipmaa rule rejects a lipmaa link that is not
+  null at a position that is not a lipmaa position
+  (`UnexpectedLipmaaLink`).
+- **`ReportedEntry` carries the `Pass`** of the authorization run
+  beside the count, and a reported entry converts into a ladder
+  `Candidate` through `From`.
+
+### Changed
+
+- **Breaking — the merged container.** The container carries version
+  66, holds no role value, and carries the merged prover transcript
+  beside the verifier transcript. The multi-sponge span table of the
+  known-answer tests moves to the merged-container challenge order;
+  the KAT vector constants settle at the 6.0.0 release.
+- **Breaking — the run API.** `EvalOutcome::Verified` holds an
+  `Option<Pass>` instead of an `Option<CheckCount>`, `verify_lock`,
+  `verify_genesis_lock`, and `prove` carry the `PassDetailled` bound of
+  their provider check type, and `entry::Builder::try_build` carries it
+  too. A provider whose check verdict carries no `PassDetailled` impl
+  stops compiling, and a log whose run passes on a detail-less verdict
+  stops verifying.
+- **Breaking — the versions and the dependency graph.** The crate is
+  6.0.0 on edition 2024, and rides `multi-proof` 0.7.0,
+  `multi-transcript` 0.4.0, `multi-sponge` 0.5.0, and
+  `multi-vlad` 0.7.0. Entries carry entry version 4, and a version-3
+  entry and log reject at decode.
+
 ## [5.0.0] - 2026-12-15
 
 The two-role stack release. The crate rides the `multi-proof` 0.6.0
@@ -46,8 +116,9 @@ logs of the 4.0.0 wire stop decoding. No compatibility path ships.
   carries the node model (`Node`, `NodeKind`, `NodeUpdate`, and the
   `LockAddress` digests) the ops apply over, and the `ladder` module
   carries the winner rules that order two competing entries at the same
-  sequence number (the threshold classes, the lower count, the later
-  one-time position, and the lower content address).
+  sequence number (the lowest check count, the threshold class over the
+  single-signer class, the canonically lower declared key, and the
+  later one-time position, with the call order breaking a full tie).
 - **The site ledger API.** `OneTimePairs` carries the canonical
   ledger record (`parse`, `export`, `insert`, `merge`, `positions`,
   `latest`), and `ReportedEntry { count, entry, state, consumed }`

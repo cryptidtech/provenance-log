@@ -30,7 +30,7 @@
 
 use crate::error::{EntryError, Error};
 use crate::key::Key;
-use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY, MAX_PROOFS_PER_ENTRY, MAX_PROOF_SIZE};
+use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY, MAX_PROOF_SIZE, MAX_PROOFS_PER_ENTRY};
 use crate::op::Op;
 use crate::pairs::Kvp;
 use crate::proof::Multiproof;
@@ -249,10 +249,10 @@ impl<'a> TryDecodeFrom<'a> for Entry {
             if name.is_empty() {
                 return Err(EntryError::InvalidProofName.into());
             }
-            if let Some(previous) = previous_name.as_ref() {
-                if name.as_bytes() <= previous.as_bytes() {
-                    return Err(EntryError::UnorderedProofs.into());
-                }
+            if let Some(previous) = previous_name.as_ref()
+                && name.as_bytes() <= previous.as_bytes()
+            {
+                return Err(EntryError::UnorderedProofs.into());
             }
             previous_name = Some(name.clone());
             let (proof_bytes, rest) = Varbytes::try_decode_from(rest)?;
@@ -783,8 +783,8 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_address, entry_link, null_link, BuildInputs, Builder, Entry, ENTRY_ADDRESS_LEN,
-        ENTRY_PROOF_NAME,
+        BuildInputs, Builder, ENTRY_ADDRESS_LEN, ENTRY_PROOF_NAME, Entry, canonical_address,
+        entry_link, null_link,
     };
     use crate::error::Error;
     use crate::pairs::Kvp;

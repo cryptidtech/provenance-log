@@ -41,12 +41,12 @@
 //! [`OneTimePairs`] record carries the one-time state positions the log
 //! verification consumed, which the site persists across admissions.
 
+use crate::Value;
 use crate::entry::Entry;
 use crate::error::{KvpError, ProposalError};
 use crate::key::Key;
 use crate::node::{LockAddress, Node, NodeKind, NodeUpdate};
 use crate::op::Op;
-use crate::Value;
 use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _, TryDecodeFrom as _};
 use multi_util::{Varbytes, Varuint};
 use std::collections::{BTreeMap, BTreeSet};
@@ -481,15 +481,15 @@ impl Kvp {
             None => {
                 return Err(KvpError::MissingPath {
                     path: name.to_string(),
-                })
-            }
-        };
-        if let Some(kind) = update.kind {
-            if kind != prior.kind() {
-                return Err(KvpError::KindChange {
-                    path: name.to_string(),
                 });
             }
+        };
+        if let Some(kind) = update.kind
+            && kind != prior.kind()
+        {
+            return Err(KvpError::KindChange {
+                path: name.to_string(),
+            });
         }
         if prior.is_folder() && update.value.is_some() {
             return Err(KvpError::FolderWithValue {
@@ -522,7 +522,7 @@ impl Kvp {
                 None => {
                     return Err(KvpError::NodeWithoutLock {
                         path: name.to_string(),
-                    })
+                    });
                 }
             };
             let node = Node::file_without_value(Some(lock));
@@ -545,7 +545,7 @@ impl Kvp {
             None => {
                 return Err(KvpError::MissingParent {
                     path: name.to_string(),
-                })
+                });
             }
         };
         let parent_key = match Key::try_from(parent.to_string()) {
@@ -554,7 +554,7 @@ impl Kvp {
             Err(_) => {
                 return Err(KvpError::MissingParent {
                     path: name.to_string(),
-                })
+                });
             }
         };
         match self.nodes.get(&parent_key) {
@@ -562,12 +562,12 @@ impl Kvp {
             Some(_) => {
                 return Err(KvpError::ParentNotFolder {
                     path: name.to_string(),
-                })
+                });
             }
             None => {
                 return Err(KvpError::MissingParent {
                     path: name.to_string(),
-                })
+                });
             }
         }
         let lock = match update.lock.clone() {
@@ -575,7 +575,7 @@ impl Kvp {
             None => {
                 return Err(KvpError::NodeWithoutLock {
                     path: name.to_string(),
-                })
+                });
             }
         };
         // a create that names no kind creates a folder, so the kind the
@@ -620,7 +620,7 @@ impl Kvp {
             None => {
                 return Err(KvpError::MissingPath {
                     path: name.to_string(),
-                })
+                });
             }
         };
         if children > 0 {
@@ -741,7 +741,7 @@ fn is_direct_child(folder: &str, child: &Key) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_direct_child, reserved_node_op, under_ctx_path, Kvp, OneTimePairs, RESERVED_PATHS,
+        Kvp, OneTimePairs, RESERVED_PATHS, is_direct_child, reserved_node_op, under_ctx_path,
     };
     use crate::error::KvpError;
     use crate::key::Key;
@@ -930,9 +930,10 @@ mod tests {
             },
         );
         kvp.apply_op(&bound).unwrap();
-        assert!(kvp
-            .node(&key("/"))
-            .is_some_and(|node| node.is_folder() && node.lock().is_some()));
+        assert!(
+            kvp.node(&key("/"))
+                .is_some_and(|node| node.is_folder() && node.lock().is_some())
+        );
         // a folder with a value rejects
         let with_value = update(
             "/",

@@ -20,9 +20,9 @@
 mod common;
 
 use common::{
-    address_of, append_entry, build_appended_entry, build_entry, entry_op, file_op, folder_op,
-    links_of, next_seqno, public_bytes, publication, published_bytes, stateful_key, Signer, Site,
-    PRIMARY_PATH, RECOVERY_PATH,
+    PRIMARY_PATH, RECOVERY_PATH, Signer, Site, address_of, append_entry, build_appended_entry,
+    build_entry, entry_op, file_op, folder_op, links_of, next_seqno, public_bytes, publication,
+    published_bytes, stateful_key,
 };
 use multi_codec::Codec;
 use multi_hash::{Builder as MultihashBuilder, Multihash};
@@ -35,7 +35,7 @@ use provenance_log::context::EvalError;
 use provenance_log::entry::Builder as EntryBuilder;
 use provenance_log::error::LogError;
 use provenance_log::genesis::Genesis;
-use provenance_log::ladder::{select_winner, Candidate, LadderError};
+use provenance_log::ladder::{Candidate, LadderError, select_winner};
 use provenance_log::node::LockAddress;
 use provenance_log::pairs::{Kvp, OneTimePairs};
 use provenance_log::proof::{Multiproof, Purpose};

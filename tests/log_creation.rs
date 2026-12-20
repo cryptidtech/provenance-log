@@ -13,12 +13,14 @@
 mod common;
 
 use common::{
-    address_of, append_entry, build_appended_entry, digest_of, entry_op, file_op, folder_op,
-    public_bytes, publication, stage_appended_entry, stateful_key, NullProvider, Signer, Site,
+    NullProvider, Signer, Site, address_of, append_entry, build_appended_entry, digest_of,
+    entry_op, file_op, folder_op, public_bytes, publication, stage_appended_entry, stateful_key,
 };
 use multi_hash::Multihash;
 use multi_trait::EncodeInto as _;
 use multi_vlad::Vlad;
+use provenance_log::Kvp;
+use provenance_log::Log;
 use provenance_log::entry::{BuildInputs, ENTRY_PROOF_NAME};
 use provenance_log::error::{EntryError, Error, LogError};
 use provenance_log::genesis::Genesis;
@@ -27,8 +29,6 @@ use provenance_log::op::Op;
 use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;
-use provenance_log::Kvp;
-use provenance_log::Log;
 
 #[test]
 fn the_log_builder_assembles_and_fills_the_links() {

@@ -9,7 +9,7 @@
 //! component paths: the entry wire round trip, the log replay walk, the
 //! state apply and read, and the one-time record round trip.
 
-use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use multi_key::{Multikey, ViewBuilder};
 use multi_trait::TryDecodeFrom as _;
 use provenance_log::entry::BuildInputs;
@@ -19,7 +19,7 @@ use provenance_log::node::{LockAddress, NodeKind, NodeUpdate};
 use provenance_log::proof::Purpose;
 use provenance_log::provider::PlogProvider;
 use provenance_log::value::Value;
-use provenance_log::{entry, genesis, transcripts, Kvp, Log, OneTimePairs, Op, SeqNo};
+use provenance_log::{Kvp, Log, OneTimePairs, Op, SeqNo, entry, genesis, transcripts};
 use std::hint::black_box;
 
 /// the recovery tier the setup splits: two of three shares
@@ -215,7 +215,7 @@ fn bench_kvp(c: &mut Criterion) {
             NodeUpdate {
                 kind: Some(NodeKind::File),
                 value: Some(Value::Data(vec![
-                    u8::try_from(index).expect("the count is one byte")
+                    u8::try_from(index).expect("the count is one byte"),
                 ])),
                 lock: Some(lock.clone()),
             },

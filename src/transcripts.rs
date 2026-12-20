@@ -418,7 +418,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{genesis_lock, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
+    use super::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, genesis_lock};
     use crate::proof::{Family, Multiproof, Purpose};
     use multi_proof::PublicValue;
     use multi_transcript::TranscriptRole;

@@ -17,8 +17,8 @@ use multi_codec::Codec;
 use multi_key::Multikey;
 use multi_util::CodecInfo;
 
-use super::signature;
 use super::ProviderError;
+use super::signature;
 
 /// the XEdDSA signature codec the suite produces
 #[must_use]

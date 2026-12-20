@@ -841,10 +841,12 @@ mod tests {
         // trailing bytes reject
         let mut trailing = wire.clone();
         trailing.push(0x00);
-        assert!(decode_multisig(&trailing)
-            .unwrap_err()
-            .to_string()
-            .contains("signature framing"));
+        assert!(
+            decode_multisig(&trailing)
+                .unwrap_err()
+                .to_string()
+                .contains("signature framing")
+        );
     }
 
     /// a Multisig of the requested codec with the requested signature data

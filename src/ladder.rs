@@ -130,13 +130,12 @@ pub fn select_winner(
         return Err(LadderError::NoCompetitor);
     }
     for (index, candidate) in candidates.iter().enumerate() {
-        if let Some(position) = candidate.state_position {
-            if record
+        if let Some(position) = candidate.state_position
+            && record
                 .positions(&candidate.declared_key)
                 .is_some_and(|consumed| consumed.contains(&position))
-            {
-                return Err(LadderError::LeafReuse { index, position });
-            }
+        {
+            return Err(LadderError::LeafReuse { index, position });
         }
     }
     Ok(ladder(
@@ -193,7 +192,7 @@ fn ladder(candidates: &[(usize, &Candidate)]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{select_winner, Candidate, LadderError};
+    use super::{Candidate, LadderError, select_winner};
 
     use crate::provider::registry::SchemeClass;
     use crate::types::CheckCount;
