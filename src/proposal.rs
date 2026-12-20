@@ -15,21 +15,23 @@
 //! The lock rules are the ones the specification fixes for every lock an
 //! entry evaluates:
 //!
-//! 1. A lock is a verifier container.
-//! 2. An `EventAuthorization` lock holds two or more check commands. A
-//!    plain check and a verify form each count as one check command.
-//! 3. The leaf lock of a key-publishing op has the purpose
+//! 1. An authorization lock of the `EventAuthorization` purpose offers a
+//!    minimum of two signer paths: a plain signature check is one path,
+//!    a threshold check over `n` signers is one path at `n` one and two
+//!    paths at two or more, and a verify form is no path. The genesis
+//!    lock of a genesis entry is exempt, because the VLAD carries it and
+//!    the genesis ceremony fixes its form.
+//! 2. The leaf lock of a key-publishing op has the purpose
 //!    `KeyPublication`.
 //!
-//! A prover container that arrives as a lock rejects with
-//! [`ProposalError::ProverLock`], a thin entry-authorization lock
-//! rejects with [`ProposalError::ThinAuthorization`], and a leaf lock
+//! A thin entry-authorization lock rejects with
+//! `ProposalError::AuthorizationLockThin`, and a leaf lock
 //! with a foreign purpose rejects with
-//! [`ProposalError::LeafPurposeNotKeyPublication`]. The resolver reports
+//! `ProposalError::LeafPurposeNotKeyPublication`. The resolver reports
 //! every state binding the entry leaves unresolved with
-//! [`ProposalError::MissingEvaluatedLock`], and the exact-set rule of
+//! `ProposalError::MissingEvaluatedLock`, and the exact-set rule of
 //! the locks rule rejects a carried container the entry does not
-//! evaluate with [`ProposalError::ExtraEvaluatedLock`].
+//! evaluate with `ProposalError::ExtraEvaluatedLock`.
 //!
 //! The [`gate`] is the structural pre-check of one proposed entry
 //! against one committed state: it applies the entry's ops to a copy of
@@ -38,6 +40,7 @@
 //! verification pass of the log runs the lock programs over a connected
 //! provider, and the gate holds the structural duties alone.
 
+use crate::engine::LockInstruction;
 use crate::entry::Entry;
 use crate::error::{LogError, ProposalError};
 use crate::node::LockAddress;
@@ -48,7 +51,6 @@ use crate::value::Value;
 use crate::Key;
 use multi_codec::Codec;
 use multi_key::Multikey;
-use multi_proof::Role;
 use multi_sig::Multisig;
 use multi_trait::TryDecodeFrom;
 use multi_vlad::Vlad;
@@ -124,14 +126,13 @@ fn vlad_multisig_bytes(vlad_bytes: &[u8]) -> Result<Vec<u8>, crate::Error> {
 /// publication is an update op whose written value decodes as a public
 /// key: the op's lock field plays no role in that classification.
 ///
-/// Every resolved container passes the lock rules: a prover container
-/// rejects with [`ProposalError::ProverLock`], an `EventAuthorization`
-/// container with fewer than two checks rejects with
-/// [`ProposalError::ThinAuthorization`], and a leaf container with a
+/// Every resolved container passes the lock rules: an `EventAuthorization`
+/// container with fewer than two signer paths rejects with
+/// `ProposalError::AuthorizationLockThin`, and a leaf container with a
 /// foreign purpose rejects with
-/// [`ProposalError::LeafPurposeNotKeyPublication`]. A state binding no
+/// `ProposalError::LeafPurposeNotKeyPublication`. A state binding no
 /// carried container resolves rejects with
-/// [`ProposalError::MissingEvaluatedLock`].
+/// `ProposalError::MissingEvaluatedLock`.
 ///
 /// # Errors
 ///
@@ -162,7 +163,6 @@ pub(crate) fn resolve_runs(
             }
         })?;
         let vlad_multisig = vlad_multisig_bytes(&vlad_wire)?;
-        check_authorization_form(&genesis)?;
         RunAuthority::Genesis(genesis, vlad_multisig)
     } else {
         let entry_path = Key::try_from(ENTRY_NODE)?;
@@ -207,7 +207,6 @@ pub(crate) fn resolve_runs(
                     ),
                 })?;
         let lock = carried_by_address(entry, binding)?;
-        check_lock_role(&lock)?;
         if lock.purpose() != &Purpose::KeyPublication {
             return Err(ProposalError::LeafPurposeNotKeyPublication.into());
         }
@@ -227,7 +226,7 @@ pub(crate) fn resolve_runs(
 ///
 /// # Errors
 ///
-/// Reports [`ProposalError::MissingEvaluatedLock`] when no carried
+/// Reports `ProposalError::MissingEvaluatedLock` when no carried
 /// member's content address matches the binding, which is both the
 /// missing evaluated lock and the rejected stale lock of an entry whose
 /// op rebinds the same name path.
@@ -245,45 +244,39 @@ fn carried_by_address(entry: &Entry, binding: &LockAddress) -> Result<Multiproof
 
 /// the entry-authorization form rules of one entry-authorization lock
 ///
-/// Rule 1 rejects a prover container, and rule 2 rejects an
-/// `EventAuthorization` container with fewer than two check commands. A
-/// plain check and a verify form each count as one check command.
+/// The rule counts the signer paths of the verifier transcript: a plain
+/// signature check is one path, a threshold check over `n` signers is
+/// one path at `n` one and two paths at two or more, and a verify form
+/// is no path. A lock of a purpose other than `EventAuthorization`
+/// passes: the rule binds the authorization locks alone.
 ///
 /// # Errors
 ///
-/// Reports [`ProposalError::ProverLock`] and
-/// [`ProposalError::ThinAuthorization`].
+/// Reports `ProposalError::AuthorizationLockThin` for a lock that
+/// offers fewer than two signer paths.
 pub(crate) fn check_authorization_form(lock: &Multiproof) -> Result<(), crate::Error> {
-    check_lock_role(lock)?;
     if lock.purpose() != &Purpose::EventAuthorization {
         return Ok(());
     }
-    let checks = check_commands(lock);
-    if checks < 2 {
-        return Err(ProposalError::ThinAuthorization { checks }.into());
+    let paths = signer_paths(lock);
+    if paths < 2 {
+        return Err(ProposalError::AuthorizationLockThin { paths }.into());
     }
     Ok(())
 }
 
-/// rule 1 of the lock rules: a lock is a verifier container
-///
-/// # Errors
-///
-/// Reports [`ProposalError::ProverLock`] for a prover container.
-fn check_lock_role(lock: &Multiproof) -> Result<(), crate::Error> {
-    if lock.role() != Role::Verifier {
-        return Err(ProposalError::ProverLock.into());
-    }
-    Ok(())
-}
-
-/// the number of check commands of one container's transcript
-fn check_commands(lock: &Multiproof) -> usize {
-    lock.transcript()
-        .commands()
+/// the number of signer paths the verifier transcript of one lock offers
+fn signer_paths(lock: &Multiproof) -> usize {
+    lock.verifier_transcript()
+        .instructions()
         .iter()
-        .filter(|command| command.is_check())
-        .count()
+        .map(|instruction| match instruction {
+            LockInstruction::CheckDetachedSignature | LockInstruction::CheckCombinedSignature => 1,
+            LockInstruction::CheckThreshold(_, signers) if signers.get() <= 1 => 1,
+            LockInstruction::CheckThreshold(..) => 2,
+            _ => 0,
+        })
+        .sum()
 }
 
 /// the exact-set rule of the locks rule
@@ -295,7 +288,7 @@ fn check_commands(lock: &Multiproof) -> usize {
 ///
 /// # Errors
 ///
-/// Reports [`ProposalError::ExtraEvaluatedLock`] for a carried member
+/// Reports `ProposalError::ExtraEvaluatedLock` for a carried member
 /// the entry does not evaluate, and the resolution failure of an
 /// unresolvable carried address.
 pub(crate) fn check_carried(entry: &Entry, runs: &Runs) -> Result<(), crate::Error> {
@@ -356,7 +349,7 @@ pub(crate) fn check_carried(entry: &Entry, runs: &Runs) -> Result<(), crate::Err
 /// # Errors
 ///
 /// Reports the KVP op-application failure, and the resolution failures
-/// of [`resolve_runs`] and [`check_carried`].
+/// of `resolve_runs` and `check_carried`.
 pub fn gate(entry: &Entry, committed: &Kvp) -> Result<(), crate::Error> {
     let mut proposed = committed.clone();
     proposed
@@ -369,4 +362,96 @@ pub fn gate(entry: &Entry, committed: &Kvp) -> Result<(), crate::Error> {
     let runs = resolve_runs(entry, committed, &proposed)?;
     check_carried(entry, &runs)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_authorization_form;
+    use crate::engine::PlogEngine;
+    use crate::error::ProposalError;
+    use crate::proof::{Family, Multiproof, Purpose};
+    use multi_proof::PublicValue;
+    use multi_transcript::{Instruction, ThresholdMinimum, ValueIndex};
+
+    /// the two byte values the verifier pushes of the test locks reach
+    fn test_values() -> Vec<PublicValue> {
+        vec![
+            PublicValue::Bytes(vec![0x01]),
+            PublicValue::Bytes(vec![0x02]),
+        ]
+    }
+
+    /// one event-authorization lock over one verifier transcript
+    fn authorization_lock(verifier: Vec<Instruction>) -> Multiproof {
+        multi_proof::Builder::<Purpose, Family, PlogEngine>::engine(
+            Purpose::EventAuthorization,
+            Family::Signature,
+        )
+        .public_values(test_values())
+        .verifier(verifier)
+        .try_build()
+        .expect("the test lock builds")
+    }
+
+    /// one plain signature check beside one eq-verify offers one signer
+    /// path, and the rule of two rejects the thin lock
+    #[test]
+    fn test_one_signature_check_and_one_eq_verify_fail_the_rule_of_two() {
+        let lock = authorization_lock(vec![
+            Instruction::Push(ValueIndex::new(1)),
+            Instruction::Push(ValueIndex::new(1)),
+            Instruction::Push(ValueIndex::new(2)),
+            Instruction::CheckDetachedSignature,
+            Instruction::Push(ValueIndex::new(1)),
+            Instruction::Push(ValueIndex::new(2)),
+            Instruction::CheckEqVerify,
+        ]);
+        let error = check_authorization_form(&lock).expect_err("the lock offers one path");
+        assert!(
+            matches!(
+                error,
+                crate::Error::Proposal(ProposalError::AuthorizationLockThin { paths: 1 })
+            ),
+            "the rule rejects one path: {error:?}"
+        );
+    }
+
+    /// one threshold check over two of three signers offers two signer
+    /// paths, and the rule of two accepts the lock
+    #[test]
+    fn test_one_threshold_with_two_of_three_passes_the_rule_of_two() {
+        let (minimum, signers) =
+            ThresholdMinimum::pair(2, 3).expect("two of three obeys the threshold rule");
+        let lock = authorization_lock(vec![
+            Instruction::Push(ValueIndex::new(1)),
+            Instruction::Push(ValueIndex::new(2)),
+            Instruction::Push(ValueIndex::new(1)),
+            Instruction::Push(ValueIndex::new(2)),
+            Instruction::Push(ValueIndex::new(1)),
+            Instruction::Push(ValueIndex::new(2)),
+            Instruction::Push(ValueIndex::new(1)),
+            Instruction::CheckThreshold(minimum, signers),
+        ]);
+        check_authorization_form(&lock).expect("the threshold offers two paths");
+    }
+
+    /// a lock of a purpose other than event-authorization sits outside
+    /// the rule, and the form check passes it
+    #[test]
+    fn test_a_key_publication_lock_passes_the_rule_of_two() {
+        let lock = multi_proof::Builder::<Purpose, Family, PlogEngine>::engine(
+            Purpose::KeyPublication,
+            Family::Signature,
+        )
+        .public_values(test_values())
+        .verifier(vec![
+            Instruction::Push(ValueIndex::new(1)),
+            Instruction::Push(ValueIndex::new(1)),
+            Instruction::Push(ValueIndex::new(2)),
+            Instruction::CheckDetachedSignature,
+        ])
+        .try_build()
+        .expect("the key-publication lock builds");
+        check_authorization_form(&lock).expect("the rule binds the authorization locks alone");
+    }
 }

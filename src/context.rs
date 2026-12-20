@@ -2,21 +2,32 @@
 
 //! The interpreter of the log and its three evaluation contexts
 //!
-//! One run evaluates the transcript of one container over one stack, one
-//! sponge, and one check count. All three contexts of the log share one
-//! interpreter:
+//! One run evaluates one transcript of one lock over one stack, one
+//! transcript state, and one check count. All three contexts of the log
+//! share one interpreter:
 //!
-//! - [`GenesisContext`] runs the genesis lock of the VLAD.
-//! - [`EntryContext`] runs the entry-authorization lock of an entry.
-//! - [`KeyPublicationContext`] runs the leaf lock of one published key.
+//! - `GenesisContext` runs the genesis lock of the VLAD.
+//! - `EntryContext` runs the entry-authorization lock of an entry.
+//! - `KeyPublicationContext` runs the leaf lock of one published key.
 //!
-//! The interpreter runs the commands in order. A command error or a stack
-//! violation is an evaluation error. A failed plain check pushes
-//! [`StackValue::Failed`], increments the check count, and continues. A
-//! passed plain check pushes [`StackValue::Success`] with the count before
-//! the pass and stops the run. A failed verify form is an evaluation error,
-//! and a passed verify form pushes nothing. A check count above
+//! Each context selects the transcript of the run through its
+//! `TranscriptRole`: a verifier run checks, and a prover run produces
+//! the proof data. A prover run binds the relative name `signer` to the
+//! key handle the caller selects.
+//!
+//! The interpreter runs the instructions of the `LockInstruction` set
+//! in order, and one instruction error or one stack violation is an
+//! evaluation error. A passed plain check pushes [`StackValue::Success`]
+//! with the count before the pass and stops the run. A failed plain
+//! check pushes [`StackValue::Failed`], increments the check count, and
+//! continues. Any other verify form pushes nothing on a pass, and its
+//! failure is an evaluation error. A check count above
 //! [`CheckCount::MAX`] is an evaluation error.
+//!
+//! The transcript state of the run comes from public value 0 of the
+//! lock: the canonical varuint of the sigil of one hash function, which
+//! `AnyTranscript` constructs over the domain of the log. The `fips`
+//! mode of the build accepts only the sigil of SHA2-512.
 //!
 //! The reference name space a run serves depends on its validation kind.
 //! A plain name-path of a user node resolves against the committed state,
@@ -24,6 +35,7 @@
 //! files and folders map the fields of the proposed entry. The `/ctx`
 //! names are virtual names that one validation kind binds.
 
+use crate::engine::{LockInstruction, PlogEngine};
 use crate::entry::{Entry, ENTRY_PROOF_NAME};
 use crate::key::Key;
 use crate::node::LockAddress;
@@ -32,16 +44,17 @@ use crate::proof::Multiproof;
 use crate::types::{CheckCount, StackValue};
 use crate::value::Value;
 use multi_proof::{
-    Context, CryptoProvider, MpcithInputs, PublicValue, Role, Stack, StackError, Verdict,
+    Context, CryptoProvider, Engine, MpcithInputs, PublicValue, Stack, StackError, Verdict,
 };
-use multi_sponge::Multisponge;
+use multi_sponge::{AnyTranscript, SHA2_512_SIGIL};
 use multi_trait::{EncodeInto, TryDecodeFrom};
-use multi_transcript::{Command, MAX_SQUEEZE_LEN};
+use multi_transcript::{ThresholdMinimum, ThresholdSigners, TranscriptRole};
 
-/// The sponge domain of every run of the log
+/// The domain of every transcript state of the log
 ///
-/// The domain separates the transcripts of the log from the transcripts of
-/// other protocols. The sponge uses the active sponge mode of the build.
+/// The domain separates the transcripts of the log from the transcripts
+/// of other protocols. The state derives from the hash function that
+/// public value 0 of each lock names.
 pub const SPONGE_DOMAIN: &[u8] = b"provenance-log/multiproof-v1";
 
 /// The context names of the genesis validation kind
@@ -59,6 +72,7 @@ const CTX_PROPOSED: &str = "/ctx/proposed";
 /// the value is `Some`. A prover run returns [`EvalOutcome::Proof`], the
 /// single final stack value.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EvalOutcome {
     /// the check count of a verifier run, `None` when no check passed
     Verified(Option<CheckCount>),
@@ -68,8 +82,8 @@ pub enum EvalOutcome {
 
 /// The errors of one run of the interpreter
 ///
-/// The display strings carry reference names, command tags, and counts.
-/// No secret enters an evaluation error.
+/// The display strings carry reference names, instruction tags, and
+/// counts. No secret enters an evaluation error.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EvalError {
@@ -85,28 +99,18 @@ pub enum EvalError {
         /// the stack error of the run
         error: StackError,
     },
-    /// a command popped a check result where a byte string was required
-    #[error("command {tag} requires a byte-string operand")]
+    /// an instruction popped a check result where a byte string was
+    /// required
+    #[error("instruction {tag} requires a byte-string operand")]
     OperandNotBytes {
-        /// the wire tag of the command
+        /// the wire tag of the instruction
         tag: u64,
     },
     /// `sign` popped a value that no squeeze of the same run produced
-    #[error("command {tag} requires a challenge operand")]
+    #[error("instruction {tag} requires a challenge operand")]
     OperandNotChallenge {
-        /// the wire tag of the command
+        /// the wire tag of the instruction
         tag: u64,
-    },
-    /// the `squeeze` length operand is not one canonical varuint
-    #[error("the squeeze length operand is not a canonical varuint")]
-    InvalidSqueezeLength,
-    /// the `squeeze` length operand exceeds the cap of the transcript wire
-    #[error("squeeze length {len} exceeds the cap {max}")]
-    SqueezeTooLarge {
-        /// the squeezed length on the stack
-        len: u64,
-        /// the largest length the cap allows
-        max: u64,
     },
     /// the `hash` codec operand is not one canonical varuint
     #[error("the hash codec operand is not a canonical varuint")]
@@ -123,19 +127,10 @@ pub enum EvalError {
         /// the provider error of the run
         source: Box<dyn std::error::Error>,
     },
-    /// the sponge of the run rejected a challenge
-    #[error("sponge error: {source}")]
-    Sponge {
-        /// the sponge error of the run
-        source: Box<dyn std::error::Error>,
-    },
-    /// a container of one role ran through the context of the other role
-    #[error("the container role does not match the run")]
-    RoleMismatch,
     /// a verify form stopped the run with a failed check
-    #[error("the verify form of command {tag} failed")]
+    #[error("the verify form of instruction {tag} failed")]
     VerifyFailed {
-        /// the wire tag of the command
+        /// the wire tag of the instruction
         tag: u64,
     },
     /// a failed check pushed the count above the cap
@@ -147,18 +142,31 @@ pub enum EvalError {
     /// a prover run stopped with a passed check instead of proof data
     #[error("a prover run must end with proof data")]
     ProofData,
-    /// the final stack of a prover run did not hold exactly one value
-    #[error("the final stack of a prover run holds {len} values")]
+    /// the final stack of a prover run did not hold exactly one bytes
+    /// value, or the one value it held was no bytes value
+    #[error("the final stack of a prover run holds {len} values, not one bytes value")]
     ProofShape {
         /// the length of the final stack
         len: usize,
     },
-    /// a command outside the command set reached the interpreter
-    #[error("command tag {tag} is outside the command set")]
-    UnknownCommand {
-        /// the wire tag the interpreter did not know
-        tag: u64,
+    /// the run started from a caller stack that is not empty
+    #[error("the run starts from a caller stack of {len} values, and one run owns an empty stack")]
+    CallerStackNotEmpty {
+        /// the number of values the caller stack carried
+        len: usize,
     },
+    /// public value 0 of the lock names no transcript hash of the build
+    #[error("the transcript hash {code} of the lock is unsupported")]
+    UnsupportedHash {
+        /// the sigil public value 0 carried, 0 when it carried nothing
+        code: u64,
+    },
+    /// two slots of one threshold check carry the same key
+    #[error("two slots of one threshold check carry the same key")]
+    DuplicateKey,
+    /// a prover run of a lock whose prover transcript is empty
+    #[error("the lock carries no prover transcript to run")]
+    MissingProver,
     /// the context of one run ran a second time
     #[error("the context ran a second time")]
     AlreadyRun,
@@ -198,16 +206,20 @@ struct RunCore<'a, C> {
     proposed: &'a Kvp,
     /// the proposed entry of the run
     entry: &'a Entry,
-    /// the container the transcript of the run comes from
+    /// the lock the transcript of the run comes from
     multiproof: &'a Multiproof,
-    /// the sponge of the run, over the domain of the log
-    sponge: Multisponge,
+    /// the transcript state of the run, over the domain of the log
+    transcript: AnyTranscript,
     /// the check count of the run
     count: CheckCount,
     /// the runtime cryptographic provider of the run
     provider: &'a C,
     /// the validation kind bindings of the run
     bindings: Bindings<'a>,
+    /// the transcript of the lock the run evaluates
+    role: TranscriptRole,
+    /// the key handle a prover run binds to the relative name `signer`
+    signer: Option<Vec<u8>>,
     /// whether the transcript ran
     ran: bool,
 }
@@ -443,8 +455,15 @@ impl<C> RunCore<'_, C> {
         state_value(self.committed, name)
     }
 
-    /// the relative names the key-publication kind binds
+    /// the relative names the run binds
+    ///
+    /// A prover run binds `signer` to the key handle the caller of the
+    /// run selects. The key-publication kind binds `key` and `proof` to
+    /// the published key and its stored proof.
     fn resolve_relative(&self, name: &str) -> Option<Vec<u8>> {
+        if name == "signer" {
+            return self.signer.clone();
+        }
         match &self.bindings {
             Bindings::KeyPublication { context_path } => match name {
                 "key" => state_value(self.proposed, context_path),
@@ -460,7 +479,13 @@ impl<C> RunCore<'_, C> {
 }
 
 impl<'a, C> RunCore<'a, C> {
-    /// a run state from the stack the caller prepared
+    /// a run state that starts from the empty stack the run owns
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::CallerStackNotEmpty`] when the caller stack
+    /// carries a value, and [`EvalError::UnsupportedHash`] when public
+    /// value 0 of the lock names no transcript hash of the build.
     fn new(
         stack: &mut Stack<StackValue>,
         committed: &'a Kvp,
@@ -469,19 +494,42 @@ impl<'a, C> RunCore<'a, C> {
         multiproof: &'a Multiproof,
         provider: &'a C,
         bindings: Bindings<'a>,
-    ) -> Self {
-        Self {
+        role: TranscriptRole,
+        signer: Option<Vec<u8>>,
+    ) -> Result<Self, EvalError> {
+        let stack_len = stack.len();
+        if stack_len != 0 {
+            return Err(EvalError::CallerStackNotEmpty { len: stack_len });
+        }
+        // public value 0 names the hash function of the transcript state
+        let sigil_bytes = match multiproof.public_values().first() {
+            Some(PublicValue::Bytes(bytes)) => bytes.clone(),
+            _ => return Err(EvalError::UnsupportedHash { code: 0 }),
+        };
+        let (code, rest) = u64::try_decode_from(&sigil_bytes)
+            .map_err(|_| EvalError::UnsupportedHash { code: 0 })?;
+        if !rest.is_empty() {
+            return Err(EvalError::UnsupportedHash { code: 0 });
+        }
+        if cfg!(feature = "fips") && code != SHA2_512_SIGIL {
+            return Err(EvalError::UnsupportedHash { code });
+        }
+        let transcript = AnyTranscript::from_sigil(code, SPONGE_DOMAIN)
+            .map_err(|_| EvalError::UnsupportedHash { code })?;
+        Ok(Self {
             stack: std::mem::replace(stack, Stack::new()),
             committed,
             proposed,
             entry,
             multiproof,
-            sponge: Multisponge::new(SPONGE_DOMAIN),
+            transcript,
             count: CheckCount::default(),
             provider,
             bindings,
+            role,
+            signer,
             ran: false,
-        }
+        })
     }
 }
 
@@ -511,8 +559,8 @@ impl<C: CryptoProvider> RunCore<'_, C> {
     }
 
     /// the effect of one plain check result on the run
-    fn flow_check(&mut self, check: &C::Check) -> Result<Option<CheckCount>, EvalError> {
-        if check.passed() {
+    fn flow_check(&mut self, passed: bool) -> Result<Option<CheckCount>, EvalError> {
+        if passed {
             let count = self.count;
             self.stack
                 .push(StackValue::Success(count))
@@ -530,23 +578,67 @@ impl<C: CryptoProvider> RunCore<'_, C> {
     }
 
     /// the effect of one verify form result on the run
-    fn flow_verify(check: &C::Check, tag: u64) -> Result<(), EvalError> {
-        if check.passed() {
+    fn flow_verify(passed: bool, tag: u64) -> Result<(), EvalError> {
+        if passed {
             Ok(())
         } else {
             Err(EvalError::VerifyFailed { tag })
         }
     }
 
-    /// run the commands of the transcript in order and report the pass
-    fn run_commands(&mut self) -> Result<Option<CheckCount>, EvalError> {
-        let multiproof = self.multiproof;
-        let commands = multiproof.transcript().commands();
-        for command in commands.iter().copied() {
-            let tag = command.tag();
-            match command {
-                Command::Push(index) => {
-                    let values = multiproof.public_values();
+    /// the inline threshold check of the tags 26 and 27
+    ///
+    /// The run pops the message and the `n` slots of one signature and
+    /// the key handle each. An empty signature is an absent slot, and no
+    /// provider call runs for one. Two slots that carry the same key stop
+    /// the run before any provider call. Each non-absent slot goes to the
+    /// provider in slot order, and the check passes at the minimum.
+    fn threshold(
+        &mut self,
+        minimum: ThresholdMinimum,
+        signers: ThresholdSigners,
+        tag: u64,
+    ) -> Result<bool, EvalError> {
+        let mut slots: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(signers.get() as usize);
+        for _ in 0..signers.get() {
+            let key = self.pop_bytes(tag)?;
+            let signature = self.pop_bytes(tag)?;
+            slots.push((signature, key));
+        }
+        slots.reverse();
+        let message = self.pop_bytes(tag)?;
+        for (at, (_, key)) in slots.iter().enumerate() {
+            let duplicate = slots.iter().skip(at + 1).any(|(_, other)| other == key);
+            if duplicate {
+                return Err(EvalError::DuplicateKey);
+            }
+        }
+        let mut passes = 0usize;
+        for (signature, key) in &slots {
+            if signature.is_empty() {
+                continue;
+            }
+            let check = self
+                .provider
+                .check_detached_signature(&[], signature, &message, key)
+                .map_err(boxed)?;
+            if check.passed() {
+                passes += 1;
+            }
+        }
+        Ok(passes >= usize::from(minimum.get()))
+    }
+
+    /// run the instructions of one transcript in order and report the pass
+    fn run_instructions(
+        &mut self,
+        instructions: &[LockInstruction],
+    ) -> Result<Option<CheckCount>, EvalError> {
+        for instruction in instructions.iter().copied() {
+            let tag = instruction.tag();
+            match instruction {
+                LockInstruction::Push(index) => {
+                    let values = self.multiproof.public_values();
                     let index_value = usize::try_from(index.get())
                         .map_err(|_| EvalError::PublicValueIndex { index: index.get() })?;
                     let value = values
@@ -564,56 +656,40 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         .push(StackValue::Bytes(bytes))
                         .map_err(|error| EvalError::StackViolation { error })?;
                 }
-                Command::Pop => {
+                LockInstruction::Pop => {
                     self.stack
                         .pop()
                         .map_err(|error| EvalError::StackViolation { error })?;
                 }
-                Command::Dup => {
+                LockInstruction::Dup => {
                     self.stack
                         .dup()
                         .map_err(|error| EvalError::StackViolation { error })?;
                 }
-                Command::Over => {
+                LockInstruction::Over => {
                     self.stack
                         .over()
                         .map_err(|error| EvalError::StackViolation { error })?;
                 }
-                Command::Swap => {
+                LockInstruction::Swap => {
                     self.stack
                         .swap()
                         .map_err(|error| EvalError::StackViolation { error })?;
                 }
-                Command::Absorb => {
+                LockInstruction::Absorb => {
                     let data = self.pop_bytes(tag)?;
                     let label = self.pop_bytes(tag)?;
-                    self.sponge.append_label(&label, &data);
+                    self.transcript.absorb(&label, &data);
                 }
-                Command::Squeeze => {
-                    let length = self.pop_bytes(tag)?;
+                LockInstruction::Squeeze => {
+                    // the challenge is 64 octets, one squeeze of the state
                     let label = self.pop_bytes(tag)?;
-                    let (squeezed, rest) = u64::try_decode_from(&length)
-                        .map_err(|_| EvalError::InvalidSqueezeLength)?;
-                    if !rest.is_empty() {
-                        return Err(EvalError::InvalidSqueezeLength);
-                    }
-                    // the cap fits the wire integer on every target of
-                    // this crate, so the fallback never runs
-                    let max = u64::try_from(MAX_SQUEEZE_LEN).unwrap_or(u64::MAX);
-                    if squeezed > max {
-                        return Err(EvalError::SqueezeTooLarge { len: squeezed, max });
-                    }
-                    let len = usize::try_from(squeezed)
-                        .map_err(|_| EvalError::SqueezeTooLarge { len: squeezed, max })?;
-                    let mut out = vec![0u8; len];
-                    self.sponge
-                        .challenge_bytes(&label, &mut out)
-                        .map_err(sponge_error)?;
+                    let challenge = self.transcript.squeeze(&label);
                     self.stack
-                        .push(StackValue::Challenge(out))
+                        .push(StackValue::Challenge(challenge.to_vec()))
                         .map_err(|error| EvalError::StackViolation { error })?;
                 }
-                Command::Hash => {
+                LockInstruction::Hash => {
                     let codec_bytes = self.pop_bytes(tag)?;
                     let data = self.pop_bytes(tag)?;
                     let (_, rest) =
@@ -626,15 +702,18 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         .push(StackValue::Bytes(digest))
                         .map_err(|error| EvalError::StackViolation { error })?;
                 }
-                Command::Sign => {
+                LockInstruction::Sign => {
                     let handle = self.pop_bytes(tag)?;
                     let challenge = self.pop_challenge(tag)?;
-                    let signature = self.provider.sign(&challenge, &handle).map_err(boxed)?;
+                    let signature = self
+                        .provider
+                        .sign(&[], &challenge, &handle)
+                        .map_err(boxed)?;
                     self.stack
                         .push(StackValue::Bytes(signature))
                         .map_err(|error| EvalError::StackViolation { error })?;
                 }
-                Command::Encapsulate => {
+                LockInstruction::Encapsulate => {
                     let public_key = self.pop_bytes(tag)?;
                     let plaintext = self.pop_bytes(tag)?;
                     let sealed = self
@@ -645,7 +724,7 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         .push(StackValue::Bytes(sealed))
                         .map_err(|error| EvalError::StackViolation { error })?;
                 }
-                Command::CheckDecapsulate => {
+                LockInstruction::CheckDecapsulate => {
                     let handle = self.pop_bytes(tag)?;
                     let expected = self.pop_bytes(tag)?;
                     let sealed = self.pop_bytes(tag)?;
@@ -653,11 +732,11 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         .provider
                         .check_decapsulate(&sealed, &expected, &handle)
                         .map_err(boxed)?;
-                    if let Some(count) = self.flow_check(&check)? {
+                    if let Some(count) = self.flow_check(check.passed())? {
                         return Ok(Some(count));
                     }
                 }
-                Command::CheckDecapsulateVerify => {
+                LockInstruction::CheckDecapsulateVerify => {
                     let handle = self.pop_bytes(tag)?;
                     let expected = self.pop_bytes(tag)?;
                     let sealed = self.pop_bytes(tag)?;
@@ -665,9 +744,9 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         .provider
                         .check_decapsulate(&sealed, &expected, &handle)
                         .map_err(boxed)?;
-                    Self::flow_verify(&check, tag)?;
+                    Self::flow_verify(check.passed(), tag)?;
                 }
-                Command::CheckCombinedSignature => {
+                LockInstruction::CheckCombinedSignature => {
                     let public_key = self.pop_bytes(tag)?;
                     let expected_message = self.pop_bytes(tag)?;
                     let signature = self.pop_bytes(tag)?;
@@ -675,11 +754,11 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         .provider
                         .check_combined_signature(&signature, &expected_message, &public_key)
                         .map_err(boxed)?;
-                    if let Some(count) = self.flow_check(&check)? {
+                    if let Some(count) = self.flow_check(check.passed())? {
                         return Ok(Some(count));
                     }
                 }
-                Command::CheckCombinedSignatureVerify => {
+                LockInstruction::CheckCombinedSignatureVerify => {
                     let public_key = self.pop_bytes(tag)?;
                     let expected_message = self.pop_bytes(tag)?;
                     let signature = self.pop_bytes(tag)?;
@@ -687,51 +766,51 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         .provider
                         .check_combined_signature(&signature, &expected_message, &public_key)
                         .map_err(boxed)?;
-                    Self::flow_verify(&check, tag)?;
+                    Self::flow_verify(check.passed(), tag)?;
                 }
-                Command::CheckDetachedSignature => {
+                LockInstruction::CheckDetachedSignature => {
                     let public_key = self.pop_bytes(tag)?;
                     let message = self.pop_bytes(tag)?;
                     let signature = self.pop_bytes(tag)?;
                     let check = self
                         .provider
-                        .check_detached_signature(&signature, &message, &public_key)
+                        .check_detached_signature(&[], &signature, &message, &public_key)
                         .map_err(boxed)?;
-                    if let Some(count) = self.flow_check(&check)? {
+                    if let Some(count) = self.flow_check(check.passed())? {
                         return Ok(Some(count));
                     }
                 }
-                Command::CheckDetachedSignatureVerify => {
+                LockInstruction::CheckDetachedSignatureVerify => {
                     let public_key = self.pop_bytes(tag)?;
                     let message = self.pop_bytes(tag)?;
                     let signature = self.pop_bytes(tag)?;
                     let check = self
                         .provider
-                        .check_detached_signature(&signature, &message, &public_key)
+                        .check_detached_signature(&[], &signature, &message, &public_key)
                         .map_err(boxed)?;
-                    Self::flow_verify(&check, tag)?;
+                    Self::flow_verify(check.passed(), tag)?;
                 }
-                Command::CheckPreimage => {
+                LockInstruction::CheckPreimage => {
                     let digest = self.pop_bytes(tag)?;
                     let preimage = self.pop_bytes(tag)?;
                     let check = self
                         .provider
                         .check_preimage(&preimage, &digest)
                         .map_err(boxed)?;
-                    if let Some(count) = self.flow_check(&check)? {
+                    if let Some(count) = self.flow_check(check.passed())? {
                         return Ok(Some(count));
                     }
                 }
-                Command::CheckPreimageVerify => {
+                LockInstruction::CheckPreimageVerify => {
                     let digest = self.pop_bytes(tag)?;
                     let preimage = self.pop_bytes(tag)?;
                     let check = self
                         .provider
                         .check_preimage(&preimage, &digest)
                         .map_err(boxed)?;
-                    Self::flow_verify(&check, tag)?;
+                    Self::flow_verify(check.passed(), tag)?;
                 }
-                Command::CheckMpcith => {
+                LockInstruction::CheckMpcith => {
                     let circuit_steps = self.pop_bytes(tag)?;
                     let public_key = self.pop_bytes(tag)?;
                     let seed = self.pop_bytes(tag)?;
@@ -743,11 +822,11 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         circuit_steps: &circuit_steps,
                     };
                     let check = self.provider.check_mpcith(&inputs).map_err(boxed)?;
-                    if let Some(count) = self.flow_check(&check)? {
+                    if let Some(count) = self.flow_check(check.passed())? {
                         return Ok(Some(count));
                     }
                 }
-                Command::CheckMpcithVerify => {
+                LockInstruction::CheckMpcithVerify => {
                     let circuit_steps = self.pop_bytes(tag)?;
                     let public_key = self.pop_bytes(tag)?;
                     let seed = self.pop_bytes(tag)?;
@@ -759,43 +838,66 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         circuit_steps: &circuit_steps,
                     };
                     let check = self.provider.check_mpcith(&inputs).map_err(boxed)?;
-                    Self::flow_verify(&check, tag)?;
+                    Self::flow_verify(check.passed(), tag)?;
                 }
-                _ => return Err(EvalError::UnknownCommand { tag }),
+                LockInstruction::CheckEqVerify => {
+                    // a b -- : the right operand sits on top of the stack
+                    let right = self.pop_bytes(tag)?;
+                    let left = self.pop_bytes(tag)?;
+                    Self::flow_verify(left == right, tag)?;
+                }
+                LockInstruction::CheckThreshold(minimum, signers) => {
+                    let passed = self.threshold(minimum, signers, tag)?;
+                    if let Some(count) = self.flow_check(passed)? {
+                        return Ok(Some(count));
+                    }
+                }
+                LockInstruction::CheckThresholdVerify(minimum, signers) => {
+                    let passed = self.threshold(minimum, signers, tag)?;
+                    Self::flow_verify(passed, tag)?;
+                }
             }
         }
         Ok(None)
     }
 
-    /// run the transcript and report the outcome of the role
+    /// run the transcript of the role and report the outcome
     fn evaluate(&mut self) -> Result<EvalOutcome, EvalError> {
         if self.ran {
             return Err(EvalError::AlreadyRun);
         }
         self.ran = true;
-        let multiproof = self.multiproof;
-        let passed = self.run_commands()?;
-        match multiproof.role() {
-            Role::Verifier => Ok(EvalOutcome::Verified(passed)),
-            Role::Prover => {
+        let passed = match self.role {
+            TranscriptRole::Verifier => {
+                let instructions = self.multiproof.verifier_transcript().instructions();
+                self.run_instructions(instructions)?
+            }
+            TranscriptRole::Prover => {
+                let Some(prover) = self.multiproof.prover_transcript() else {
+                    return Err(EvalError::MissingProver);
+                };
+                let instructions = prover.instructions();
+                let passed = self.run_instructions(instructions)?;
                 if passed.is_some() {
                     return Err(EvalError::ProofData);
                 }
-                if self.stack.len() != 1 {
+                // the terminal depth rule of the engine: one proof value
+                if self.stack.len() != PlogEngine::MAX_PROOF_VALUES {
                     return Err(EvalError::ProofShape {
                         len: self.stack.len(),
                     });
                 }
-                match self
+                return match self
                     .stack
                     .pop()
                     .map_err(|error| EvalError::StackViolation { error })?
                 {
                     StackValue::Bytes(bytes) => Ok(EvalOutcome::Proof(bytes)),
-                    _ => Err(EvalError::ProofData),
-                }
+                    _ => Err(EvalError::ProofShape { len: 1 }),
+                };
             }
-        }
+        };
+        Ok(EvalOutcome::Verified(passed))
     }
 }
 
@@ -809,16 +911,6 @@ where
     }
 }
 
-/// box one sponge error of the run
-fn sponge_error<E>(error: E) -> EvalError
-where
-    E: std::error::Error + 'static,
-{
-    EvalError::Sponge {
-        source: Box::new(error),
-    }
-}
-
 /// The genesis validation context of the log
 ///
 /// The context runs the genesis lock of the VLAD over a proposed genesis
@@ -828,13 +920,19 @@ pub struct GenesisContext<'a, C> {
 }
 
 impl<'a, C> GenesisContext<'a, C> {
-    /// a genesis validation context over the stack the caller prepared
+    /// a genesis validation context
     ///
-    /// The constructor drains the stack that the run starts from. The
-    /// byte string of the inner Multisig of the VLAD binds
-    /// `/ctx/vlad/multisig`, and the canonical bytes of the genesis lock
-    /// container bind `/ctx/container`.
-    #[must_use]
+    /// The `role` selects the transcript of the genesis lock the run
+    /// evaluates, and a prover run binds the relative name `signer` to
+    /// the key handle it carries. The byte string of the inner Multisig
+    /// of the VLAD binds `/ctx/vlad/multisig`, and the canonical bytes of
+    /// the genesis lock container bind `/ctx/container`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::CallerStackNotEmpty`] when the caller stack
+    /// carries a value, and [`EvalError::UnsupportedHash`] when public
+    /// value 0 of the lock names no transcript hash of the build.
     pub fn new(
         stack: &mut Stack<StackValue>,
         committed: &'a Kvp,
@@ -843,9 +941,11 @@ impl<'a, C> GenesisContext<'a, C> {
         genesis: &'a Multiproof,
         vlad_multisig: Vec<u8>,
         provider: &'a C,
-    ) -> Self {
+        role: TranscriptRole,
+        signer: Option<Vec<u8>>,
+    ) -> Result<Self, EvalError> {
         let container = genesis.encode();
-        Self {
+        Ok(Self {
             core: RunCore::new(
                 stack,
                 committed,
@@ -857,16 +957,16 @@ impl<'a, C> GenesisContext<'a, C> {
                     container,
                     vlad_multisig,
                 },
-            ),
-        }
+                role,
+                signer,
+            )?,
+        })
     }
 }
 
-impl<C: CryptoProvider> Context<Multiproof, C> for GenesisContext<'_, C> {
+impl<C: CryptoProvider> Context<PlogEngine> for GenesisContext<'_, C> {
     type Name = String;
     type Value = Vec<u8>;
-    type Output = EvalOutcome;
-    type Error = EvalError;
 
     fn resolve(&self, name: &String) -> Option<Vec<u8>> {
         self.core.resolve(name.as_str())
@@ -886,10 +986,17 @@ pub struct EntryContext<'a, C> {
 }
 
 impl<'a, C> EntryContext<'a, C> {
-    /// an entry validation context over the stack the caller prepared
+    /// an entry validation context
     ///
-    /// The constructor drains the stack that the run starts from.
-    #[must_use]
+    /// The `role` selects the transcript of the lock the run evaluates,
+    /// and a prover run binds the relative name `signer` to the key
+    /// handle it carries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::CallerStackNotEmpty`] when the caller stack
+    /// carries a value, and [`EvalError::UnsupportedHash`] when public
+    /// value 0 of the lock names no transcript hash of the build.
     pub fn new(
         stack: &mut Stack<StackValue>,
         committed: &'a Kvp,
@@ -897,8 +1004,10 @@ impl<'a, C> EntryContext<'a, C> {
         entry: &'a Entry,
         entry_lock: &'a Multiproof,
         provider: &'a C,
-    ) -> Self {
-        Self {
+        role: TranscriptRole,
+        signer: Option<Vec<u8>>,
+    ) -> Result<Self, EvalError> {
+        Ok(Self {
             core: RunCore::new(
                 stack,
                 committed,
@@ -907,16 +1016,16 @@ impl<'a, C> EntryContext<'a, C> {
                 entry_lock,
                 provider,
                 Bindings::Entry,
-            ),
-        }
+                role,
+                signer,
+            )?,
+        })
     }
 }
 
-impl<C: CryptoProvider> Context<Multiproof, C> for EntryContext<'_, C> {
+impl<C: CryptoProvider> Context<PlogEngine> for EntryContext<'_, C> {
     type Name = String;
     type Value = Vec<u8>;
-    type Output = EvalOutcome;
-    type Error = EvalError;
 
     fn resolve(&self, name: &String) -> Option<Vec<u8>> {
         self.core.resolve(name.as_str())
@@ -932,18 +1041,25 @@ impl<C: CryptoProvider> Context<Multiproof, C> for EntryContext<'_, C> {
 /// The context runs the leaf lock of one published key over the proposed
 /// state. It binds the names `/ctx/proposed/<path>` and
 /// `/ctx/entry/body`, and the relative names `key` and `proof` resolve
-/// through the context path. No other `/ctx` name resolves.
+/// through the context path, beside the `signer` name of a prover run.
+/// No other `/ctx` name resolves.
 pub struct KeyPublicationContext<'a, C> {
     core: RunCore<'a, C>,
 }
 
 impl<'a, C> KeyPublicationContext<'a, C> {
-    /// a key-publication validation context over the stack the caller
-    /// prepared
+    /// a key-publication validation context
     ///
-    /// The constructor drains the stack that the run starts from. The
-    /// context path is the name-path of the published key.
-    #[must_use]
+    /// The context path is the name-path of the published key. The
+    /// `role` selects the transcript of the lock the run evaluates, and
+    /// a prover run binds the relative name `signer` to the key handle
+    /// it carries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::CallerStackNotEmpty`] when the caller stack
+    /// carries a value, and [`EvalError::UnsupportedHash`] when public
+    /// value 0 of the lock names no transcript hash of the build.
     pub fn new(
         stack: &mut Stack<StackValue>,
         committed: &'a Kvp,
@@ -952,8 +1068,10 @@ impl<'a, C> KeyPublicationContext<'a, C> {
         leaf_lock: &'a Multiproof,
         context_path: &'a str,
         provider: &'a C,
-    ) -> Self {
-        Self {
+        role: TranscriptRole,
+        signer: Option<Vec<u8>>,
+    ) -> Result<Self, EvalError> {
+        Ok(Self {
             core: RunCore::new(
                 stack,
                 committed,
@@ -962,16 +1080,16 @@ impl<'a, C> KeyPublicationContext<'a, C> {
                 leaf_lock,
                 provider,
                 Bindings::KeyPublication { context_path },
-            ),
-        }
+                role,
+                signer,
+            )?,
+        })
     }
 }
 
-impl<C: CryptoProvider> Context<Multiproof, C> for KeyPublicationContext<'_, C> {
+impl<C: CryptoProvider> Context<PlogEngine> for KeyPublicationContext<'_, C> {
     type Name = String;
     type Value = Vec<u8>;
-    type Output = EvalOutcome;
-    type Error = EvalError;
 
     fn resolve(&self, name: &String) -> Option<Vec<u8>> {
         self.core.resolve(name.as_str())
@@ -984,27 +1102,19 @@ impl<C: CryptoProvider> Context<Multiproof, C> for KeyPublicationContext<'_, C> 
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_path, SPONGE_DOMAIN};
-    use crate::entry::ENTRY_PROOF_NAME;
-    use multi_transcript::MAX_SQUEEZE_LEN;
+    use super::{normalize_path, EntryContext, EvalError, SPONGE_DOMAIN};
+    use crate::entry::{BuildInputs, Builder, Entry};
+    use crate::pairs::Kvp;
+    use crate::types::{SeqNo, StackValue};
+    use core::fmt;
+    use multi_proof::{CryptoProvider, MpcithInputs, Stack, Verdict};
+    use multi_transcript::TranscriptRole;
+    use multi_vlad::Vlad;
 
-    /// the sponge domain of the log
+    /// the domain of the transcript state of the log
     #[test]
     fn test_sponge_domain() {
         assert_eq!(SPONGE_DOMAIN, b"provenance-log/multiproof-v1");
-    }
-
-    /// the entry-authorization proof name is the proof of the `/entry`
-    /// value that every transcript absorbs
-    #[test]
-    fn test_entry_proof_name() {
-        assert_eq!(ENTRY_PROOF_NAME, "entry");
-    }
-
-    /// the transcript squeeze cap of one thousand and twenty-four octets
-    #[test]
-    fn test_squeeze_cap() {
-        assert_eq!(MAX_SQUEEZE_LEN, 1024);
     }
 
     /// a trailing separator drops from a name-path, and the root stays
@@ -1013,5 +1123,163 @@ mod tests {
         assert_eq!(normalize_path("/keys/primary/"), "/keys/primary");
         assert_eq!(normalize_path("/keys"), "/keys");
         assert_eq!(normalize_path("/"), "/");
+    }
+
+    /// the error of the permissive provider, never raised
+    #[derive(Debug)]
+    struct PermissiveError;
+
+    impl fmt::Display for PermissiveError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "the permissive provider fails no call")
+        }
+    }
+
+    impl std::error::Error for PermissiveError {}
+
+    /// the check verdict of the permissive provider, always passed
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct PermissiveVerdict;
+
+    impl Verdict for PermissiveVerdict {
+        fn passed(&self) -> bool {
+            true
+        }
+    }
+
+    /// a provider whose every check passes and whose every generation
+    /// runs, for the fixture builds of the run rules
+    #[derive(Debug)]
+    struct PermissiveProvider;
+
+    impl CryptoProvider for PermissiveProvider {
+        type Check = PermissiveVerdict;
+        type Error = PermissiveError;
+
+        fn hash(&self, data: &[u8], _codec: &[u8]) -> Result<Vec<u8>, Self::Error> {
+            Ok(data.to_vec())
+        }
+
+        fn sign(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok(vec![0xaa, 0xbb])
+        }
+
+        fn encapsulate(
+            &self,
+            _plaintext: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok(Vec::new())
+        }
+
+        fn check_decapsulate(
+            &self,
+            _sealed: &[u8],
+            _expected: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PermissiveVerdict)
+        }
+
+        fn check_combined_signature(
+            &self,
+            _signature: &[u8],
+            _expected_msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PermissiveVerdict)
+        }
+
+        fn check_detached_signature(
+            &self,
+            _context: &[u8],
+            _signature: &[u8],
+            _msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PermissiveVerdict)
+        }
+
+        fn check_preimage(
+            &self,
+            _preimage: &[u8],
+            _digest: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PermissiveVerdict)
+        }
+
+        fn check_mpcith(&self, _inputs: &MpcithInputs) -> Result<Self::Check, Self::Error> {
+            Ok(PermissiveVerdict)
+        }
+
+        fn prove_possession(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok(Vec::new())
+        }
+
+        fn check_possession(
+            &self,
+            _context: &[u8],
+            _proof: &[u8],
+            _message: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PermissiveVerdict)
+        }
+    }
+
+    /// one built entry over the standing authorization lock, with no
+    /// publications
+    fn built_entry() -> Result<Entry, crate::Error> {
+        Builder::default()
+            .with_vlad(&Vlad::default())
+            .with_seqno(&SeqNo::FIRST)
+            .try_build(
+                &Kvp::new(),
+                &Kvp::new(),
+                &PermissiveProvider,
+                &BuildInputs {
+                    authorization_lock: (*crate::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
+                    authorization_signer: vec![7u8; 8],
+                    publications: Vec::new(),
+                    genesis: false,
+                },
+            )
+    }
+
+    /// the run rejects a caller stack that carries one value
+    #[test]
+    fn test_the_run_rejects_a_caller_stack_that_is_not_empty() {
+        let entry = built_entry().expect("the test entry builds");
+        let lock = (*crate::transcripts::ENTRY_AUTHORIZATION_LOCK).clone();
+        let mut stack = Stack::new();
+        stack
+            .push(StackValue::Bytes(vec![0x07]))
+            .expect("the stack accepts one value");
+        let Err(error) = EntryContext::new(
+            &mut stack,
+            &Kvp::new(),
+            &Kvp::new(),
+            &entry,
+            &lock,
+            &PermissiveProvider,
+            TranscriptRole::Verifier,
+            None,
+        ) else {
+            panic!("the run accepts a caller stack that carries one value");
+        };
+        assert!(
+            matches!(error, EvalError::CallerStackNotEmpty { len: 1 }),
+            "the run rejects the caller stack: {error:?}"
+        );
     }
 }

@@ -83,7 +83,7 @@ fn main() {
     // proof over the entry challenge, and the data op
     let inputs = BuildInputs {
         authorization_lock: (*transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
-        authorization_prover: transcripts::entry_authorization_prover(&handle),
+        authorization_signer: handle,
         publications: Vec::new(),
         genesis: false,
     };

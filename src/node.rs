@@ -506,30 +506,26 @@ impl<'a> TryDecodeFrom<'a> for NodeUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::LockInstruction;
     use crate::error::OpError;
     use crate::proof::{Family, Purpose};
     use multi_proof::PublicValue;
-    use multi_transcript::{Command, ValueIndex};
+    use multi_transcript::{Instruction, InstructionSet};
 
-    /// a small prover container of the log purpose, for the lock digest
+    /// a small container of the log purpose, for the lock digest
     fn container() -> Multiproof {
-        multi_proof::Builder::new(Purpose::EventAuthorization, Family::Signature)
-            .role(multi_proof::Role::Prover)
+        multi_proof::Builder::engine(Purpose::EventAuthorization, Family::Signature)
             .public_values(vec![
                 PublicValue::Bytes(b"entry".to_vec()),
                 PublicValue::Bytes(b"sign-message".to_vec()),
-                PublicValue::Bytes(vec![0x40]),
+                PublicValue::Bytes(b"c".to_vec()),
                 PublicValue::Bytes(vec![0x07; 16]),
             ])
-            .transcript(vec![
-                Command::Push(ValueIndex::new(0)),
-                Command::Push(ValueIndex::new(1)),
-                Command::Absorb,
-                Command::Push(ValueIndex::new(1)),
-                Command::Push(ValueIndex::new(2)),
-                Command::Squeeze,
-                Command::Push(ValueIndex::new(3)),
-                Command::Sign,
+            .verifier(vec![
+                Instruction::Push(multi_transcript::ValueIndex::new(1)),
+                Instruction::Push(multi_transcript::ValueIndex::new(2)),
+                Instruction::Push(multi_transcript::ValueIndex::new(3)),
+                LockInstruction::CheckDetachedSignature.to_instruction(),
             ])
             .try_build()
             .unwrap()
@@ -639,7 +635,7 @@ mod tests {
         assert_eq!(empty, vec![0]);
         let (decoded, rest) = NodeUpdate::try_decode_from(empty.as_slice()).unwrap();
         assert_eq!(decoded, NodeUpdate::EMPTY);
-        assert_eq!(rest, []);
+        assert_eq!(rest.len(), 0);
 
         // every one-field and two-field combination, and the full frame
         let updates = [
@@ -672,7 +668,7 @@ mod tests {
             let frame = original.encode_into();
             let (decoded, rest) = NodeUpdate::try_decode_from(frame.as_slice()).unwrap();
             assert_eq!(decoded, original);
-            assert_eq!(rest, []);
+            assert_eq!(rest.len(), 0);
         }
     }
 
@@ -699,7 +695,7 @@ mod tests {
         frame.extend_from_slice(&value);
         let (decoded, rest) = NodeUpdate::try_decode_from(frame.as_slice()).unwrap();
         assert_eq!(decoded, NodeUpdate::value(Value::Str("one".into())));
-        assert_eq!(rest, []);
+        assert_eq!(rest.len(), 0);
 
         let mut frame = Vec::new();
         1u8.encode_into_buffer(&mut frame);
@@ -709,7 +705,7 @@ mod tests {
         frame.extend_from_slice(address_bytes);
         let (decoded, rest) = NodeUpdate::try_decode_from(frame.as_slice()).unwrap();
         assert_eq!(decoded, NodeUpdate::lock(address));
-        assert_eq!(rest, []);
+        assert_eq!(rest.len(), 0);
     }
 
     #[test]
@@ -738,7 +734,7 @@ mod tests {
                 lock: Some(address),
             }
         );
-        assert_eq!(rest, []);
+        assert_eq!(rest.len(), 0);
     }
 
     #[test]

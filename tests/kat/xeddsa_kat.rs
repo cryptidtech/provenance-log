@@ -102,18 +102,18 @@ fn the_provider_signs_and_checks_the_xeddsa_wire() {
     let public = public_bytes(&key);
     let provider = PlogProvider::new(Purpose::KeyPublication, Vec::from([key]));
     let signature = provider
-        .sign(&CHALLENGE, &public)
+        .sign(&[], &CHALLENGE, &public)
         .expect("the provider signs the challenge");
     let passed = provider
-        .check_detached_signature(&signature, &CHALLENGE, &public)
+        .check_detached_signature(&[], &signature, &CHALLENGE, &public)
         .expect("the check runs");
     assert!(passed.passed(), "the signature checks against its key");
     let forged = provider
-        .check_detached_signature(&signature, b"a foreign message", &public)
+        .check_detached_signature(&[], &signature, b"a foreign message", &public)
         .expect("the tampered check runs");
     assert!(!forged.passed(), "a foreign message rejects the signature");
     let foreign = provider
-        .check_detached_signature(&signature, &CHALLENGE, &foreign_public())
+        .check_detached_signature(&[], &signature, &CHALLENGE, &foreign_public())
         .expect("the foreign-key check runs");
     assert!(
         !foreign.passed(),
@@ -139,7 +139,7 @@ fn the_xeddsa_signing_gates_on_the_purpose_of_the_run() {
     let key = key();
     let public = public_bytes(&key);
     let provider = PlogProvider::new(Purpose::EventAuthorization, Vec::from([key]));
-    let rejected = provider.sign(&CHALLENGE, &public);
+    let rejected = provider.sign(&[], &CHALLENGE, &public);
     match rejected {
         Err(ProviderError::CodecNotAuthorized { codec, .. }) => {
             assert_eq!(codec, Codec::XeddsaMsig, "the gate names the XEdDSA codec");

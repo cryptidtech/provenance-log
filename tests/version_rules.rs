@@ -15,9 +15,7 @@ use provenance_log::entry::{BuildInputs, ENTRY_PROOF_NAME};
 use provenance_log::genesis::Genesis;
 use provenance_log::node::{NodeKind, NodeUpdate};
 use provenance_log::op::Op;
-use provenance_log::transcripts::{
-    entry_authorization_prover, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK,
-};
+use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::{SeqNo, Version};
 use provenance_log::{Entry, Error, Log};
 
@@ -29,12 +27,12 @@ fn build_stage(version: u64) -> provenance_log::entry::Builder {
 
 #[test]
 fn the_version_constants_hold_one_supported_version() {
-    assert_eq!(Version::CURRENT.as_u64(), 3, "the current version is three");
+    assert_eq!(Version::CURRENT.as_u64(), 4, "the current version is four");
     assert!(
         Version::CURRENT.is_supported(),
         "the current version supports",
     );
-    for rejected in [0_u64, 1, 2, 4, u64::from(u32::MAX)] {
+    for rejected in [0_u64, 1, 2, 3, u64::from(u32::MAX)] {
         assert!(
             !Version::new(rejected).is_supported(),
             "the version {rejected} does not support",
@@ -49,7 +47,7 @@ fn the_wire_rejects_a_patched_entry_version() {
     // the entry wire format is varuint(sigil), varuint(version), so the
     // patch is the third byte
     let wire = genesis_entry.encode_canonical();
-    for version in [1_u64, 2, 4, 255] {
+    for version in [1_u64, 2, 3, 255] {
         let mut patched = wire.clone();
         let encoded = version.encode_into();
         for (at, byte) in encoded.into_iter().enumerate() {
@@ -90,14 +88,14 @@ fn the_entry_builder_gates_the_stage_version() {
     let committed = site.committed;
     let signer = Signer::new(stateful_key());
     let inputs = BuildInputs {
-        authorization_lock: ENTRY_AUTHORIZATION_LOCK.clone(),
-        authorization_prover: entry_authorization_prover(&signer.public()),
+        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: signer.public(),
         publications: Vec::new(),
         genesis: false,
     };
     // every unsupported version rejects at the build, before any
     // prover run
-    for version in [0_u64, 1, 2, 4, u64::from(u32::MAX)] {
+    for version in [0_u64, 1, 2, 3, u64::from(u32::MAX)] {
         let rejected = build_stage(version)
             .with_vlad(&vlad)
             .with_seqno(&SeqNo::FIRST)
@@ -155,7 +153,7 @@ fn the_log_builder_fills_the_current_version() {
 fn one_fixture_version_encodes_one_varuint_byte() {
     // the fixture versions all encode as one byte, so the patch offsets
     // of the wire rejections hold across builds
-    for version in [0_u64, 1, 2, 4] {
+    for version in [0_u64, 1, 2, 3] {
         let wired = version.encode_into();
         let byte = u8::try_from(version).expect("the fixture version fits one byte");
         assert_eq!(wired.len(), 1, "the version encodes as one byte");

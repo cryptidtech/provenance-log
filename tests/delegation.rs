@@ -13,7 +13,7 @@
 mod common;
 
 use common::{
-    address_of, append_entry, append_entry_over, ea_verifier_over, entry_op, file_op, folder_op,
+    address_of, append_entry, append_entry_over, ea_lock_over, entry_op, file_op, folder_op,
     publication, stateful_key, Signer, Site,
 };
 use multi_key::Multikey;
@@ -24,19 +24,20 @@ use provenance_log::node::{NodeKind, NodeUpdate};
 use provenance_log::op::Op;
 use provenance_log::pairs::Kvp;
 use provenance_log::proof::Multiproof;
-use provenance_log::transcripts::{
-    entry_authorization_prover, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK,
-};
+use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::CheckCount;
 use provenance_log::value::Value;
 use provenance_log::Error;
 use provenance_log::Log;
 
-/// the delegation binding of one published key path: the two-check
-/// verifier whose checks both bind the resolved key at the path
+/// the delegation binding of one published key path: the lock whose
+/// verifier runs the two detached checks over the resolved key at the
+/// path, and whose prover signs the same challenge with the key the
+/// relative name `signer` names
 #[must_use]
+#[allow(clippy::expect_used)]
 fn verifier(path: &str) -> Multiproof {
-    ea_verifier_over(path)
+    ea_lock_over(path)
 }
 
 /// the ops that publish one delegate and rebind the entry node
@@ -83,19 +84,18 @@ fn counts(log: &Log) -> Vec<CheckCount> {
         .collect()
 }
 
-/// the build inputs of one entry over one delegation verifier
+/// the build inputs of one entry over one delegation lock
+///
+/// The signer handle binds the relative name `signer` of the prover
+/// transcript the lock carries.
 #[must_use]
+#[allow(clippy::expect_used)]
 fn delegation_inputs(
     container: Multiproof,
     handle: &[u8],
     publications: Vec<Publication>,
 ) -> BuildInputs {
-    BuildInputs {
-        authorization_lock: container,
-        authorization_prover: entry_authorization_prover(handle),
-        publications,
-        genesis: false,
-    }
+    common::inputs_over(container, Vec::from(handle), publications)
 }
 
 #[test]
@@ -256,9 +256,9 @@ fn a_binding_without_its_published_key_rejects_the_next_stage() {
         &vlad,
         &committed,
         &ops,
-        &delegation_inputs(
-            ENTRY_AUTHORIZATION_LOCK.clone(),
-            &common::public_bytes(signer.key_of(0)),
+        &common::inputs_over(
+            (*ENTRY_AUTHORIZATION_LOCK).clone(),
+            common::public_bytes(signer.key_of(0)),
             Vec::new(),
         ),
         &mut signer,
@@ -324,7 +324,7 @@ fn a_foreign_proof_codec_rejects_under_the_binding() {
         &mut committed,
         &delegation_ops("/keys/delegate", &delegate),
         &delegation_inputs(
-            ENTRY_AUTHORIZATION_LOCK.clone(),
+            (*ENTRY_AUTHORIZATION_LOCK).clone(),
             &common::public_bytes(signer.key_of(0)),
             Vec::from([publication("/keys/delegate", &delegate)]),
         ),

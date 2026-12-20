@@ -7,21 +7,25 @@
 //! the entry proof erasure, the canonical proof order, key replacement,
 //! the lock rules of the acceptance gate, the entry-authorization proof
 //! of a genesis entry, the binding that a later publication makes
-//! necessary, the recovery-key priority, and the delegation lock change
-//! on `/entry`.
+//! necessary, the recovery-key priority, the delegation lock change
+//! on `/entry`, the SHA3-512 sigil run of the entry context under the
+//! `fips` feature, the unresolved `signer` reference of a direct prover
+//! run, and the full-set rebind of an out-of-set verifier guard.
 
 #[path = "common/mod.rs"]
 mod common;
 
 use common::{
-    address_of, append_entry, append_entry_over, build_entry, bytes_value, custom_verifier,
-    entry_op, file_op, folder_op, links_of, next_seqno, public_bytes, publication, push, reference,
-    stage_appended_entry, standing_inputs, stateful_key, Signer, Site,
+    address_of, append_entry, append_entry_over, build_entry, bytes_value, custom_lock,
+    ea_lock_over, ea_verifier_over, entry_op, file_op, folder_op, links_of, next_seqno,
+    public_bytes, publication, push, reference, stage_appended_entry, standing_inputs,
+    stateful_key, NullProvider, Signer, Site,
 };
 use multi_hash::Multihash;
+use multi_proof::{Builder, Context as _, FullSet, PublicValue, Stack};
 use multi_trait::EncodeInto as _;
-use multi_transcript::Command;
-use provenance_log::context::EvalError;
+use multi_transcript::{Instruction, TranscriptRole};
+use provenance_log::context::{EntryContext, EvalError};
 use provenance_log::entry::canonical_address;
 use provenance_log::entry::{BuildInputs, Publication};
 use provenance_log::error::{EntryError, ProposalError};
@@ -29,20 +33,20 @@ use provenance_log::genesis::Genesis;
 use provenance_log::node::{LockAddress, NodeKind, NodeUpdate};
 use provenance_log::op::Op;
 use provenance_log::pairs::Kvp;
-use provenance_log::proof::{Multiproof, Purpose};
+use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::proposal::gate;
 use provenance_log::transcripts::{
-    entry_authorization_prover, verify_lock, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK,
+    prove, verify_lock, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK,
 };
 use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;
-use provenance_log::{Entry, Error};
+use provenance_log::{Entry, Error, PlogEngine};
 use std::sync::LazyLock;
 
-/// the delegation verifier of the delegation flow, whose two checks bind
-/// the published key at `/keys/delegate`
-static DELEGATION_LOCK: LazyLock<Multiproof> =
-    LazyLock::new(|| common::ea_verifier_over("/keys/delegate"));
+/// the delegation lock of the delegation flow, whose verifier checks both
+/// bind the published key at `/keys/delegate`, and whose prover signs the
+/// same challenge with the key the relative name `signer` names
+static DELEGATION_LOCK: LazyLock<Multiproof> = LazyLock::new(|| ea_lock_over("/keys/delegate"));
 
 #[test]
 fn a_site_log_verifies_and_reports_its_flows() {
@@ -337,50 +341,73 @@ fn key_replacement_takes_effect_for_the_next_appends() {
 }
 
 #[test]
-fn a_prover_container_used_as_a_lock_rejects() {
+fn a_lock_without_a_prover_rejects_the_proof_run() {
     let site = Site::new();
     let Genesis {
+        mut log,
         vlad,
-        genesis_entry,
         primary_key,
         ..
     } = site.set;
+    let mut committed = site.committed;
     let mut signer = Signer::new(primary_key);
-    // an empty state whose /entry node binds a prover container
-    let prover = entry_authorization_prover(b"any handle");
-    let mut committed = Kvp::new();
-    committed
-        .apply_op(&entry_op(&address_of(&prover)))
-        .expect("the binding applies");
+    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
+    let ops = vec![folder_op("/notes", &standing)];
+    let entry = append_entry(
+        &mut log,
+        &vlad,
+        &mut committed,
+        &ops,
+        Vec::new(),
+        &mut signer,
+    );
+    // the verifier-only container is a valid lock: the direct verifier
+    // run over the entry checks the proof at the primary key and passes
+    let lock = ea_verifier_over("/keys/primary");
+    let provider = signer.provider(Purpose::EventAuthorization);
+    let checked = verify_lock(&lock, &committed, &committed, &entry, &provider, None);
+    assert_eq!(
+        checked.expect("the verifier-only lock verifies"),
+        Some(CheckCount::new(0)),
+        "the verifier-only lock is a valid checking container",
+    );
+    // the proof run of the same container rejects: the container carries
+    // no prover transcript, and the named error reports it
+    let failed = prove(
+        &lock,
+        &committed,
+        &committed,
+        &entry,
+        &provider,
+        None,
+        &signer.public(),
+    );
+    assert!(
+        matches!(failed, Err(EvalError::MissingProver)),
+        "the empty prover transcript rejects the proof run: {failed:?}",
+    );
+    // and the build over the same container rejects at its prover run
     let inputs = BuildInputs {
-        authorization_lock: prover,
-        authorization_prover: entry_authorization_prover(&signer.public()),
+        authorization_lock: lock,
+        authorization_signer: signer.public(),
         publications: Vec::new(),
         genesis: false,
     };
-    // the entry rides a non-genesis shape, so the gate's authorization
-    // branch resolves the committed binding and rejects its prover role
-    let (entry, _proposed) = build_entry(
-        &vlad,
-        &committed,
-        SeqNo::new(1),
-        genesis_entry.address(),
-        &Multihash::default(),
-        &[],
-        &inputs,
-        &mut signer,
-    );
-    // rule one of the lock rules rejects at the resolver: a lock is a
-    // verifier container
-    let rejected = gate(&entry, &committed);
+    let rejected = provenance_log::entry::Builder::new()
+        .with_vlad(&vlad)
+        .with_prev(&Multihash::default())
+        .with_lipmaa(&Multihash::default())
+        .with_seqno(&SeqNo::FIRST)
+        .with_ops(&[])
+        .try_build(&committed, &committed, &provider, &inputs);
     assert!(
-        matches!(rejected, Err(Error::Proposal(ProposalError::ProverLock))),
-        "the prover container as a lock rejects: {rejected:?}",
+        matches!(rejected, Err(Error::Eval(EvalError::MissingProver))),
+        "the build over the prover-less lock rejects: {rejected:?}",
     );
 }
 
 #[test]
-fn the_two_check_rule_rejects_a_thin_authorization_lock() {
+fn the_two_signer_paths_rule_rejects_a_thin_authorization_lock() {
     let site = Site::new();
     let Genesis {
         vlad,
@@ -389,30 +416,41 @@ fn the_two_check_rule_rejects_a_thin_authorization_lock() {
         ..
     } = site.set;
     let mut signer = Signer::new(primary_key);
-    // the thin verifier carries one detached check command
-    let thin = custom_verifier(
+    // the thin verifier carries one detached check command, and its
+    // prover signs the same challenge with the key the relative name
+    // `signer` names, so the build completes and the lock rules reject
+    // the one-path form at the gate
+    let thin = custom_lock(
         Purpose::EventAuthorization,
         vec![
             reference("/proofs/entry"),
             bytes_value(b"entry"),
             reference("/entry"),
             bytes_value(b"sign-message"),
-            bytes_value(&64_u64.encode_into()),
             reference("/keys/primary"),
+            reference("signer"),
         ],
         vec![
-            push(0),
             push(1),
             push(2),
-            Command::Absorb,
             push(3),
+            Instruction::Absorb,
             push(4),
-            Command::Squeeze,
-            Command::Over,
-            Command::Over,
+            Instruction::Squeeze,
+            Instruction::Over,
+            Instruction::Over,
             push(5),
-            Command::CheckDetachedSignature,
-            Command::Pop,
+            Instruction::CheckDetachedSignature,
+            Instruction::Pop,
+        ],
+        vec![
+            push(2),
+            push(3),
+            Instruction::Absorb,
+            push(4),
+            Instruction::Squeeze,
+            push(6),
+            Instruction::Sign,
         ],
     );
     let mut committed = Kvp::new();
@@ -421,12 +459,12 @@ fn the_two_check_rule_rejects_a_thin_authorization_lock() {
         .expect("the binding applies");
     let inputs = BuildInputs {
         authorization_lock: thin,
-        authorization_prover: entry_authorization_prover(&signer.public()),
+        authorization_signer: signer.public(),
         publications: Vec::new(),
         genesis: false,
     };
     // the entry rides a non-genesis shape, so the gate's authorization
-    // branch resolves the committed binding and rejects its check count
+    // branch resolves the committed binding and rejects its signer paths
     let (entry, _proposed) = build_entry(
         &vlad,
         &committed,
@@ -441,8 +479,8 @@ fn the_two_check_rule_rejects_a_thin_authorization_lock() {
     assert!(
         matches!(
             rejected,
-            Err(Error::Proposal(ProposalError::ThinAuthorization {
-                checks: 1
+            Err(Error::Proposal(ProposalError::AuthorizationLockThin {
+                paths: 1
             }))
         ),
         "the thin authorization lock rejects: {rejected:?}",
@@ -473,8 +511,8 @@ fn a_leaf_lock_of_a_foreign_purpose_rejects() {
     );
     let publication = Publication {
         path: "/keys/relay".try_into().expect("the path parses"),
-        lock: ENTRY_AUTHORIZATION_LOCK.clone(),
-        prover: entry_authorization_prover(&public_bytes(&fresh)),
+        lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        signer: public_bytes(&fresh),
     };
     let inputs = standing_inputs(&signer, Vec::from([publication]));
     let (entry, _proposed) = build_entry(
@@ -704,7 +742,7 @@ fn the_delegation_lock_change_rides_the_following_key() {
     let mut signer = Signer::with_keys(Vec::from([primary_key, delegate.clone()]));
     // the first entry publishes the delegate key and changes the /entry
     // binding to the delegation lock, under the standing authorization
-    let delegation = DELEGATION_LOCK.clone();
+    let delegation = (*DELEGATION_LOCK).clone();
     let ops = vec![
         Op::Update(
             "/keys/delegate".try_into().expect("the path parses"),
@@ -734,7 +772,7 @@ fn the_delegation_lock_change_rides_the_following_key() {
     let mut delegate_signer = Signer::new(signer.key_of(1).clone());
     let inputs = BuildInputs {
         authorization_lock: delegation.clone(),
-        authorization_prover: entry_authorization_prover(&public_bytes(&delegate)),
+        authorization_signer: public_bytes(&delegate),
         publications: Vec::new(),
         genesis: false,
     };
@@ -862,5 +900,303 @@ fn the_wire_version_patch_of_one_entry_rejects() {
     assert!(
         matches!(rejected, Err(Error::Entry(EntryError::InvalidVersion(2)))),
         "the patched version rejects: {rejected:?}",
+    );
+}
+
+/// the provider that passes every check, and its verdict
+///
+/// The check-answer provider of the SHA3-512 sigil run of the default
+/// build: the one plain check of the verifier transcript passes, so the
+/// default-build run proves the sigil. The `fips` build rejects the
+/// sigil before any provider call, so the twin carries no cfg twin of
+/// its own.
+#[cfg(not(feature = "fips"))]
+mod passing {
+    use multi_proof::{CryptoProvider, MpcithInputs, Verdict};
+
+    /// the provider whose every check passes
+    #[derive(Debug)]
+    pub(super) struct PassProvider;
+
+    /// the error of the passing provider, which no method raises
+    #[derive(Debug)]
+    pub(super) struct PassError;
+
+    impl core::fmt::Display for PassError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "the passing provider does no work")
+        }
+    }
+
+    impl std::error::Error for PassError {}
+
+    /// the check verdict of the passing provider, always passed
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct PassVerdict;
+
+    impl Verdict for PassVerdict {
+        fn passed(&self) -> bool {
+            true
+        }
+    }
+
+    impl CryptoProvider for PassProvider {
+        type Check = PassVerdict;
+        type Error = PassError;
+
+        fn hash(&self, data: &[u8], _codec: &[u8]) -> Result<Vec<u8>, Self::Error> {
+            Ok(data.to_vec())
+        }
+
+        fn sign(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok([0x11, 0x22].to_vec())
+        }
+
+        fn encapsulate(
+            &self,
+            _plaintext: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok([0x33, 0x44].to_vec())
+        }
+
+        fn check_decapsulate(
+            &self,
+            _sealed: &[u8],
+            _expected: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+
+        fn check_combined_signature(
+            &self,
+            _signature: &[u8],
+            _expected_msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+
+        fn check_detached_signature(
+            &self,
+            _context: &[u8],
+            _signature: &[u8],
+            _msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+
+        fn check_preimage(
+            &self,
+            _preimage: &[u8],
+            _digest: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+
+        fn check_mpcith(&self, _inputs: &MpcithInputs) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+
+        fn prove_possession(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok(b"possession-proof".to_vec())
+        }
+
+        fn check_possession(
+            &self,
+            _context: &[u8],
+            _proof: &[u8],
+            _message: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+    }
+}
+
+/// the event-authorization lock whose public value 0 carries the sigil
+/// of SHA3-512
+///
+/// The builder owns public value 0, so the caller's three byte values
+/// take the positions `1..=3` of the table, and the verifier checks one
+/// detached signature over them. Every check-answer provider passes that
+/// check.
+#[must_use]
+fn sha3_sigil_lock() -> Multiproof {
+    Builder::<Purpose, Family, PlogEngine>::engine(Purpose::EventAuthorization, Family::Signature)
+        .public_values(vec![
+            PublicValue::Bytes(b"proof-bytes".to_vec()),
+            PublicValue::Bytes(b"message-bytes".to_vec()),
+            PublicValue::Bytes(b"public-key-bytes".to_vec()),
+        ])
+        .hash(0x14)
+        .verifier(vec![
+            push(1),
+            push(2),
+            push(3),
+            Instruction::CheckDetachedSignature,
+        ])
+        .try_build()
+        .expect("the SHA3-512 lock builds")
+}
+
+/// the lock with the sigil of SHA3-512 in public value 0 runs in a
+/// default build: the one plain check passes, so the run reports the
+/// pass at count zero
+#[cfg(not(feature = "fips"))]
+#[test]
+fn the_sha3_sigil_lock_runs_in_the_default_build() {
+    let site = Site::new();
+    let Genesis { genesis_entry, .. } = site.set;
+    // the interpreter builds its transcript state from public value 0,
+    // and the SHA3-512 sigil starts one multi-sponge run of the default
+    // build, so the check-answer provider carries the pass through
+    let lock = sha3_sigil_lock();
+    let provider = passing::PassProvider;
+    let checked = verify_lock(
+        &lock,
+        &site.committed,
+        &site.committed,
+        &genesis_entry,
+        &provider,
+        None,
+    );
+    assert_eq!(
+        checked.expect("the SHA3-512 lock runs"),
+        Some(CheckCount::new(0)),
+        "the SHA3-512 sigil runs in the default build",
+    );
+}
+
+/// the lock with the sigil of SHA3-512 in public value 0 fails in a
+/// `fips` build with `EvalError::UnsupportedHash { code: 0x14 }`
+///
+/// The `fips` build accepts only the sigil of SHA2-512 at the run start,
+/// so the rejection happens before the first instruction, and the run
+/// makes no provider call: the null provider is a stand-in for one.
+#[cfg(feature = "fips")]
+#[test]
+fn the_sha3_sigil_lock_rejects_in_the_fips_build() {
+    let site = Site::new();
+    let Genesis { genesis_entry, .. } = site.set;
+    let lock = sha3_sigil_lock();
+    let rejected = verify_lock(
+        &lock,
+        &site.committed,
+        &site.committed,
+        &genesis_entry,
+        &NullProvider,
+        None,
+    );
+    assert!(
+        matches!(&rejected, Err(EvalError::UnsupportedHash { code }) if *code == 0x14),
+        "the SHA3-512 sigil rejects in the fips build: {rejected:?}",
+    );
+}
+
+/// a prover run with no `signer` binding fails with
+/// `EvalError::UnresolvedReference`, naming `signer`
+///
+/// The public one-shot `prove` always binds the relative name `signer`,
+/// so the test drives the entry context directly: with the signer name
+/// left unbound, the prover run of a lock whose transcript pushes the
+/// `signer` reference rejects at the push.
+#[test]
+fn a_prover_run_without_a_signer_binding_rejects() {
+    let site = Site::new();
+    let Genesis { genesis_entry, .. } = site.set;
+    // the verifier transcript satisfies the one-check rule of the
+    // builder and stays unread: the run below opens the prover
+    // transcript alone, whose absorb and squeeze steps fold the fixed
+    // byte values and whose last push resolves relative name `signer`
+    let lock = custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            bytes_value(b"absorb-label"),
+            bytes_value(b"absorb-data"),
+            bytes_value(b"squeeze-label"),
+            reference("signer"),
+        ],
+        vec![
+            push(1),
+            push(2),
+            push(3),
+            Instruction::CheckDetachedSignature,
+        ],
+        vec![
+            push(1),
+            push(2),
+            Instruction::Absorb,
+            push(3),
+            Instruction::Squeeze,
+            push(4),
+            Instruction::Sign,
+        ],
+    );
+    // the run start passes for the empty stack and the SHA2-512 sigil,
+    // and the instructions behind the push call no provider, so the
+    // rejection of the run is the push of the unbound reference alone
+    let committed = Kvp::new();
+    let proposed = Kvp::new();
+    let mut stack = Stack::new();
+    let rejected = EntryContext::new(
+        &mut stack,
+        &committed,
+        &proposed,
+        &genesis_entry,
+        &lock,
+        &NullProvider,
+        TranscriptRole::Prover,
+        None,
+    )
+    .and_then(|mut context| context.evaluate());
+    assert!(
+        matches!(&rejected, Err(EvalError::UnresolvedReference { name }) if name == "signer"),
+        "the unbound signer reference rejects: {rejected:?}",
+    );
+}
+
+/// a `FullSet` container with an out-of-set instruction fails
+/// `rebind::<PlogEngine>` with `InstructionNotInSet { tag: 21 }`
+///
+/// The container wire of the log carries the lock-engine instruction
+/// set, so the rebind to the lock engine converts each transcript
+/// instruction through the set: the verifier `check_ne_verify` guard of
+/// tag 21 is one CHECK and rides the verifier transcript, and the set of
+/// the log carries no such guard.
+#[test]
+fn a_full_set_container_with_an_out_of_set_instruction_fails_the_rebind() {
+    let container =
+        Builder::<Purpose, Family, FullSet>::new(Purpose::EventAuthorization, Family::Signature)
+            .public_values(vec![
+                PublicValue::Bytes(b"one".to_vec()),
+                PublicValue::Bytes(b"two".to_vec()),
+            ])
+            .verifier(vec![push(1), push(2), Instruction::CheckNeVerify])
+            .try_build()
+            .expect("the full-table container builds");
+    // the rebind of the container to the lock engine rejects the guard
+    // of the verifier transcript before the empty prover transcript runs
+    let rejected = container.rebind::<PlogEngine>();
+    assert!(
+        matches!(
+            &rejected,
+            Err(multi_proof::Error::Transcript(
+                multi_transcript::Error::InstructionNotInSet { tag: 21 }
+            ))
+        ),
+        "the out-of-set guard rejects the rebind: {rejected:?}",
     );
 }

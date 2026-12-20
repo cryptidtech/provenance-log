@@ -16,9 +16,8 @@ use multi_codec::Codec;
 use multi_hash::{Builder as MultihashBuilder, Multihash};
 use multi_key::{Multikey, ViewBuilder};
 use multi_proof::CryptoProvider;
-use multi_proof::{Builder as ContainerBuilder, PublicValue, Role};
-use multi_trait::EncodeInto as _;
-use multi_transcript::{Command, ValueIndex};
+use multi_proof::{Builder as ContainerBuilder, PublicValue};
+use multi_transcript::{Instruction, ValueIndex};
 use multi_vlad::Vlad;
 use provenance_log::entry::{BuildInputs, Publication};
 use provenance_log::genesis::{self, Genesis};
@@ -26,10 +25,7 @@ use provenance_log::node::{LockAddress, NodeKind, NodeUpdate};
 use provenance_log::op::Op;
 use provenance_log::pairs::Kvp;
 use provenance_log::proof::{Multiproof, Purpose};
-use provenance_log::transcripts::{
-    entry_authorization_prover, key_publication_prover, ENTRY_AUTHORIZATION_LOCK,
-    KEY_PUBLICATION_LOCK,
-};
+use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;
 use provenance_log::{Entry, Key, Log};
@@ -263,26 +259,32 @@ impl Signer {
 }
 
 /// the build inputs of one appended entry over the standing lock
+///
+/// The signer handle binds the relative name `signer` of the standing
+/// prover transcript.
 #[must_use]
 pub fn standing_inputs(signer: &Signer, publications: Vec<Publication>) -> BuildInputs {
     BuildInputs {
-        authorization_lock: ENTRY_AUTHORIZATION_LOCK.clone(),
-        authorization_prover: entry_authorization_prover(&signer.public()),
+        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: signer.public(),
         publications,
         genesis: false,
     }
 }
 
 /// the build inputs of a proposal over a custom lock
+///
+/// The signer handle binds the relative name `signer` of the prover
+/// transcript the lock carries.
 #[must_use]
 pub fn inputs_over(
     authorization_lock: Multiproof,
-    authorization_prover: Multiproof,
+    authorization_signer: Vec<u8>,
     publications: Vec<Publication>,
 ) -> BuildInputs {
     BuildInputs {
         authorization_lock,
-        authorization_prover,
+        authorization_signer,
         publications,
         genesis: false,
     }
@@ -529,19 +531,18 @@ pub fn entry_op(lock: &LockAddress) -> Op {
     )
 }
 
-/// the key publication of one entry: the op, the leaf lock, and the prover
+/// the key publication of one entry: the op, the leaf lock, and the signer
 ///
-/// The prover signs with the handle of the published key, so the build
-/// provider must hold the secret the published bytes derive.
+/// The publication prover signs with the handle of the published key, so
+/// the build provider must hold the secret the published bytes derive.
 #[must_use]
 pub fn publication(path: &str, published: &Multikey) -> Publication {
-    let published_public = public_bytes(published);
     Publication {
         path: path
             .try_into()
             .unwrap_or_else(|_| panic!("the test path {path} parses as a key path")),
-        lock: KEY_PUBLICATION_LOCK.clone(),
-        prover: key_publication_prover(&published_public),
+        lock: (*KEY_PUBLICATION_LOCK).clone(),
+        signer: public_bytes(published),
     }
 }
 
@@ -584,7 +585,12 @@ impl CryptoProvider for NullProvider {
         Ok(data.to_vec())
     }
 
-    fn sign(&self, _challenge: &[u8], _key_handle: &[u8]) -> Result<Vec<u8>, Self::Error> {
+    fn sign(
+        &self,
+        _context: &[u8],
+        _challenge: &[u8],
+        _key_handle: &[u8],
+    ) -> Result<Vec<u8>, Self::Error> {
         Ok([0xaa, 0xbb].to_vec())
     }
 
@@ -612,6 +618,7 @@ impl CryptoProvider for NullProvider {
 
     fn check_detached_signature(
         &self,
+        _context: &[u8],
         _signature: &[u8],
         _msg: &[u8],
         _public_key: &[u8],
@@ -628,6 +635,25 @@ impl CryptoProvider for NullProvider {
         _inputs: &multi_proof::MpcithInputs,
     ) -> Result<Self::Check, Self::Error> {
         Ok(NullVerdict)
+    }
+
+    fn prove_possession(
+        &self,
+        _context: &[u8],
+        _challenge: &[u8],
+        _key_handle: &[u8],
+    ) -> Result<Vec<u8>, Self::Error> {
+        Err(NullError)
+    }
+
+    fn check_possession(
+        &self,
+        _context: &[u8],
+        _proof: &[u8],
+        _message: &[u8],
+        _public_key: &[u8],
+    ) -> Result<Self::Check, Self::Error> {
+        Err(NullError)
     }
 }
 
@@ -651,8 +677,8 @@ pub fn kv_entry(ops: &[Op]) -> Entry {
     }
     let provider = NullProvider;
     let inputs = BuildInputs {
-        authorization_lock: ENTRY_AUTHORIZATION_LOCK.clone(),
-        authorization_prover: entry_authorization_prover(b"null handle"),
+        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: Vec::from(b"null handle"),
         publications: Vec::new(),
         genesis: false,
     };
@@ -667,7 +693,10 @@ pub fn kv_entry(ops: &[Op]) -> Entry {
 /// one verifier container over the given values and transcript
 ///
 /// The custom containers of the interpreter suites: the resolution rules
-/// and the folder reads of a run come out of the value pushes.
+/// and the folder reads of a run come out of the value pushes. Public
+/// value 0 is the hash sigil the builder owns, so the caller values take
+/// the positions `1..=n` of the table and every `push` immediate names
+/// one position of that table.
 ///
 /// # Panics
 ///
@@ -677,14 +706,40 @@ pub fn kv_entry(ops: &[Op]) -> Entry {
 pub fn custom_verifier(
     purpose: Purpose,
     values: Vec<PublicValue>,
-    commands: Vec<Command>,
+    instructions: Vec<Instruction>,
 ) -> Multiproof {
-    ContainerBuilder::new(purpose, provenance_log::proof::Family::Signature)
-        .role(Role::Verifier)
+    ContainerBuilder::engine(purpose, provenance_log::proof::Family::Signature)
         .public_values(values)
-        .transcript(commands)
+        .verifier(instructions)
         .try_build()
         .expect("the custom verifier container builds")
+}
+
+/// one lock over the given values and the two transcript tables
+///
+/// The custom locks of the interpreter suites that build: the verifier
+/// table is the shape the replay runs, and the prover table derives the
+/// same challenge under the same labels and signs it, so a build over
+/// the lock produces proof bytes the replay checks. The caller values
+/// take the positions `1..=n` of the table behind the hash sigil at 0.
+///
+/// # Panics
+///
+/// Panics when a transcript table rejects at its compile-time shape
+/// check.
+#[must_use]
+pub fn custom_lock(
+    purpose: Purpose,
+    values: Vec<PublicValue>,
+    verifier: Vec<Instruction>,
+    prover: Vec<Instruction>,
+) -> Multiproof {
+    ContainerBuilder::engine(purpose, provenance_log::proof::Family::Signature)
+        .public_values(values)
+        .verifier(verifier)
+        .prover(prover)
+        .try_build()
+        .expect("the custom lock builds")
 }
 
 /// one byte-string public value
@@ -701,10 +756,10 @@ pub fn reference(name: &str) -> PublicValue {
     )
 }
 
-/// one `push` command of a public value
+/// one `push` of a public value
 #[must_use]
-pub fn push(index: u32) -> Command {
-    Command::Push(ValueIndex::new(index))
+pub fn push(index: u32) -> Instruction {
+    Instruction::Push(ValueIndex::new(index))
 }
 
 /// the standing-shaped entry-authorization verifier over one state path
@@ -714,7 +769,6 @@ pub fn push(index: u32) -> Command {
 /// passes at the first check with count zero, and a foreign proof fails
 /// both checks with no count.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn ea_verifier_over(path: &str) -> Multiproof {
     custom_verifier(
         Purpose::EventAuthorization,
@@ -723,25 +777,70 @@ pub fn ea_verifier_over(path: &str) -> Multiproof {
             bytes_value(b"entry"),
             reference("/entry"),
             bytes_value(b"sign-message"),
-            bytes_value(&64_u64.encode_into()),
             reference(path),
             reference(path),
         ],
         vec![
-            push(0),
             push(1),
             push(2),
-            Command::Absorb,
             push(3),
+            Instruction::Absorb,
             push(4),
-            Command::Squeeze,
-            Command::Over,
-            Command::Over,
+            Instruction::Squeeze,
+            Instruction::Over,
+            Instruction::Over,
             push(5),
-            Command::CheckDetachedSignature,
-            Command::Pop,
+            Instruction::CheckDetachedSignature,
+            Instruction::Pop,
             push(6),
-            Command::CheckDetachedSignature,
+            Instruction::CheckDetachedSignature,
+        ],
+    )
+}
+
+/// the standing-shaped entry-authorization lock over one state path
+///
+/// The verifier table copies the standing lock's shape with both checks
+/// bound at the resolved key of the path, and the prover repeats the
+/// absorb and squeeze steps and signs with the key the relative name
+/// `signer` names, so a build over the lock carries a proof the replay
+/// verifies.
+#[must_use]
+pub fn ea_lock_over(path: &str) -> Multiproof {
+    custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            reference("/proofs/entry"),
+            bytes_value(b"entry"),
+            reference("/entry"),
+            bytes_value(b"sign-message"),
+            reference(path),
+            reference(path),
+            reference("signer"),
+        ],
+        vec![
+            push(1),
+            push(2),
+            push(3),
+            Instruction::Absorb,
+            push(4),
+            Instruction::Squeeze,
+            Instruction::Over,
+            Instruction::Over,
+            push(5),
+            Instruction::CheckDetachedSignature,
+            Instruction::Pop,
+            push(6),
+            Instruction::CheckDetachedSignature,
+        ],
+        vec![
+            push(2),
+            push(3),
+            Instruction::Absorb,
+            push(4),
+            Instruction::Squeeze,
+            push(7),
+            Instruction::Sign,
         ],
     )
 }

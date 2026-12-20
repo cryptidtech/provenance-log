@@ -23,8 +23,9 @@
 //! the null multihash.
 //!
 //! The build order of one entry runs at
-//! [`Builder::try_build`]: stage the body, run the prover of each
-//! key publication, and run the entry-authorization prover over the
+//! `Builder::try_build`: stage the body, run the prover transcript of
+//! each key publication lock, and run the entry-authorization prover
+//! transcript over the
 //! `/entry` value that includes the publication proofs.
 
 use crate::error::{EntryError, Error};
@@ -66,7 +67,7 @@ pub const ENTRY_PROOF_NAME: &str = "entry";
 ///
 /// The operations apply to the name-path namespace. The locks hold
 /// exactly the containers the entry evaluates: the committed entry
-/// authorization, and the leaf container of each key publication. The
+/// authorization, and the leaf lock of each key publication. The
 /// proofs map holds the proof data of those runs, named after the reserved
 /// node the proof serves.
 ///
@@ -552,21 +553,25 @@ impl Entry {
 
 /// the canonical build inputs of one entry
 ///
-/// The build runs the prover of the entry authorization at the
-/// `/proofs/entry` name, and the prover of each publication at the
-/// `/proofs/<path>` name of its path. The caller stages the operations
-/// first and computes the proposed state with those operations applied,
-/// because a publication prover resolves the published key against the
-/// proposed state.
+/// The build runs the prover transcript of the entry-authorization lock
+/// at the `/proofs/entry` name, and the prover transcript of each
+/// publication lock at the `/proofs/<path>` name of its path. The caller
+/// stages the operations first and computes the proposed state with
+/// those operations applied, because a publication prover resolves the
+/// published key against the proposed state.
 #[derive(Clone)]
 pub struct BuildInputs {
-    /// the verifier container of the entry authorization
+    /// the authorization lock of the entry
     ///
     /// The build carries it in `locks`, unless `genesis` is set: the VLAD
-    /// carries the genesis lock, so a genesis entry does not.
+    /// carries the genesis lock, so a genesis entry does not. The prover
+    /// transcript of the lock produces the entry proof.
     pub authorization_lock: Multiproof,
-    /// the prover container that produces the entry proof
-    pub authorization_prover: Multiproof,
+    /// the key handle the authorization prover signs with
+    ///
+    /// The handle binds the relative name `signer` of the prover
+    /// transcript.
+    pub authorization_signer: Vec<u8>,
     /// the key publications of the entry, in entry order
     pub publications: Vec<Publication>,
     /// whether the authorization is the genesis lock of the VLAD
@@ -586,22 +591,26 @@ impl fmt::Debug for BuildInputs {
 /// one key publication of an entry
 ///
 /// A key publication is one operation that stores the published key,
-/// together with the leaf container that runs over the publication proof
-/// and the prover that produces it.
+/// together with the leaf lock whose prover transcript produces the
+/// publication proof.
 #[derive(Clone, Debug)]
 pub struct Publication {
     /// the name-path of the published key, for example `/keys/primary`
     pub path: Key,
-    /// the leaf container the publication runs
+    /// the leaf lock the publication runs
     pub lock: Multiproof,
-    /// the prover container that produces the publication proof
-    pub prover: Multiproof,
+    /// the key handle the publication prover signs with
+    ///
+    /// The handle binds the relative name `signer` of the prover
+    /// transcript, and it is the canonical byte form of the published
+    /// key.
+    pub signer: Vec<u8>,
 }
 
 /// Builder for Entry objects
 ///
 /// The builder carries the body fields of the entry. The build order runs
-/// in [`Builder::try_build`]: the build stages the body, runs the prover
+/// in `Builder::try_build`: the build stages the body, runs the prover
 /// of each publication, and runs the entry-authorization prover over the
 /// `/entry` value that includes the publication proofs.
 #[derive(Debug, Default)]
@@ -617,7 +626,7 @@ pub struct Builder {
 impl Builder {
     /// Start a builder with the default staged fields
     ///
-    /// The VLAD stays required through [`Builder::try_build`], every other
+    /// The VLAD stays required through `Builder::try_build`, every other
     /// field keeps its default: the current version, the null links, the
     /// first sequence number, and no operations.
     #[must_use]
@@ -676,8 +685,9 @@ impl Builder {
 
     /// Build the entry in the canonical build order
     ///
-    /// The build stages the body, runs the publication provers, and runs
-    /// the entry-authorization prover over the entry that carries the
+    /// The build stages the body, runs the prover transcript of each
+    /// publication lock, and runs the entry-authorization prover
+    /// transcript over the entry that carries the
     /// publication proofs. The proofs map of the staged entry fills in
     /// that order, so the `/entry` value the authorization prover absorbs
     /// commits to every publication proof. The build then seals the
@@ -730,30 +740,34 @@ impl Builder {
         }
         // stage the body, with the empty proofs map
         let mut staged = Entry::staged(version, vlad, prev, lipmaa, seqno, self.ops, locks);
-        // run the publication provers, in entry order
+        // run the prover transcript of each publication lock, in entry
+        // order
         for publication in &inputs.publications {
             let name = publication.path.as_str().trim_start_matches('/');
             if name.is_empty() {
                 return Err(EntryError::InvalidProofName.into());
             }
             let bytes = transcripts::prove(
-                &publication.prover,
+                &publication.lock,
                 committed,
                 proposed,
                 &staged,
                 provider,
                 Some(publication.path.as_str()),
+                &publication.signer,
             )?;
             staged.insert_proof(String::from(name), bytes);
         }
-        // run the entry-authorization prover over the complete /entry value
+        // run the entry-authorization prover transcript over the
+        // complete /entry value
         let bytes = transcripts::prove(
-            &inputs.authorization_prover,
+            &inputs.authorization_lock,
             committed,
             proposed,
             &staged,
             provider,
             None,
+            &inputs.authorization_signer,
         )?;
         staged.insert_proof(String::from(ENTRY_PROOF_NAME), bytes);
         // seal the complete entry with its address
@@ -769,7 +783,7 @@ mod tests {
     };
     use crate::error::Error;
     use crate::pairs::Kvp;
-    use crate::transcripts::{entry_authorization_prover, ENTRY_AUTHORIZATION_LOCK};
+    use crate::transcripts::ENTRY_AUTHORIZATION_LOCK;
     use crate::types::{SeqNo, Version};
     use core::fmt;
     use multi_codec::Codec;
@@ -815,7 +829,12 @@ mod tests {
             Ok(data.to_vec())
         }
 
-        fn sign(&self, _challenge: &[u8], _key_handle: &[u8]) -> Result<Vec<u8>, Self::Error> {
+        fn sign(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
             Ok([0xaa, 0xbb].to_vec())
         }
 
@@ -847,6 +866,7 @@ mod tests {
 
         fn check_detached_signature(
             &self,
+            _context: &[u8],
             _signature: &[u8],
             _msg: &[u8],
             _public_key: &[u8],
@@ -865,6 +885,25 @@ mod tests {
         fn check_mpcith(&self, _inputs: &MpcithInputs) -> Result<Self::Check, Self::Error> {
             Ok(NullVerdict)
         }
+
+        fn prove_possession(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Err(NullError)
+        }
+
+        fn check_possession(
+            &self,
+            _context: &[u8],
+            _proof: &[u8],
+            _message: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Err(NullError)
+        }
     }
 
     /// one build with no publications under the null provider
@@ -878,7 +917,7 @@ mod tests {
                 &NullProvider,
                 &BuildInputs {
                     authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
-                    authorization_prover: entry_authorization_prover(&[7u8; 8]),
+                    authorization_signer: vec![7u8; 8],
                     publications: Vec::new(),
                     genesis,
                 },
@@ -927,7 +966,7 @@ mod tests {
         let entry = test_entry(false).expect("the build carries the entry proof");
         let wire = entry.encode_canonical();
         let (decoded, rest) = Entry::try_decode_from(&wire).expect("the wire decodes");
-        assert_eq!(rest, []);
+        assert_eq!(rest.len(), 0);
         assert_eq!(decoded, entry);
         assert_eq!(decoded.encode_canonical(), wire);
     }

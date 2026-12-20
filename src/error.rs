@@ -16,7 +16,7 @@
 /// Many errors indicate problems that can be fixed:
 ///
 /// - [`EntryError::MissingVlad`]: Ensure you call `with_vlad()` on the builder
-/// - [`ProposalError::ProverLock`]: Check that every lock container carries the verifier role
+/// - [`ProposalError::AuthorizationLockThin`]: Check that the entry-authorization lock offers at least two signer paths
 /// - [`KeyError::PathTooLong`]: Use shorter key paths or increase limits
 ///
 /// See individual error variant documentation for specific recovery suggestions.
@@ -361,31 +361,22 @@ pub enum ProposalError {
         msg: String,
     },
 
-    /// A prover container arrived as a lock
+    /// An `EventAuthorization` lock offers fewer than two signer paths
     ///
-    /// Every lock an entry evaluates is a verifier container, and a
-    /// container whose role names the prover side gives the lock run
-    /// nothing to run.
+    /// A plain signature check is one signer path, and a threshold
+    /// check over `n` signers is one path at `n` one and two paths at
+    /// two or more. A verify form is no path. The entry-authorization
+    /// rule rejects a lock whose run offers fewer than two paths.
     ///
-    /// **Recovery**: check that every container the entry's locks list
-    /// carries was built with the verifier role.
-    #[error("a prover container arrived as a lock")]
-    ProverLock,
-
-    /// An `EventAuthorization` lock carries fewer than two check commands
-    ///
-    /// A plain check and a verify form each count as one check command,
-    /// and the entry-authorization rule rejects a lock whose run can
-    /// reach a success with fewer than two of them.
-    ///
-    /// **Recovery**: build the entry-authorization lock over a transcript
-    /// that carries two or more checks.
+    /// **Recovery**: build the entry-authorization lock over a
+    /// transcript that carries two signature checks, or one threshold
+    /// check over two or more signers.
     #[error(
-        "the event-authorization lock carries only {checks} checks, fewer than the required two"
+        "the event-authorization lock offers only {paths} signer paths, fewer than the required two"
     )]
-    ThinAuthorization {
-        /// the number of check commands the lock carries
-        checks: usize,
+    AuthorizationLockThin {
+        /// the number of signer paths the lock offers
+        paths: usize,
     },
 
     /// The leaf lock of a key-publishing op carries a foreign purpose

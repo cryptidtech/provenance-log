@@ -9,6 +9,7 @@
 //! carry the generic bounds that the [`Multiproof`] container names, so
 //! they ride its wire, its serde forms, and its multibase string form.
 
+use crate::engine::PlogEngine;
 use multi_trait::{EncodeInto, TryDecodeFrom};
 use serde::de::{Deserializer, Visitor};
 use serde::ser::Serializer;
@@ -291,38 +292,35 @@ impl InvalidTypeError {
 }
 
 /// a Multiproof of the log
-pub type Multiproof = multi_proof::Multiproof<Purpose, Family>;
+pub type Multiproof = multi_proof::Multiproof<Purpose, Family, PlogEngine>;
 
 #[cfg(test)]
 mod tests {
     use super::{Family, InvalidTypeError, Multiproof, Purpose};
-    use multi_proof::Role;
+    use crate::engine::{LockInstruction, PlogEngine};
     use multi_trait::{EncodeInto, TryDecodeFrom};
-    use multi_transcript::Command;
+    use multi_transcript::{Instruction, InstructionSet, ValueIndex};
 
-    /// the wire bytes of one prover container over a signed challenge
-    fn prover_wire() -> Vec<u8> {
-        multi_proof::Builder::new(Purpose::EventAuthorization, Family::Signature)
-            .role(Role::Prover)
-            .public_values(vec![
-                multi_proof::PublicValue::Bytes(b"entry".to_vec()),
-                multi_proof::PublicValue::Bytes(b"sign-message".to_vec()),
-                multi_proof::PublicValue::Bytes(vec![0x40]),
-                multi_proof::PublicValue::Bytes(vec![0x07; 16]),
-            ])
-            .transcript(vec![
-                Command::Push(multi_transcript::ValueIndex::new(0)),
-                Command::Push(multi_transcript::ValueIndex::new(1)),
-                Command::Absorb,
-                Command::Push(multi_transcript::ValueIndex::new(1)),
-                Command::Push(multi_transcript::ValueIndex::new(2)),
-                Command::Squeeze,
-                Command::Push(multi_transcript::ValueIndex::new(3)),
-                Command::Sign,
-            ])
-            .try_build()
-            .unwrap()
-            .encode()
+    /// the wire bytes of one container of the log over a detached check
+    fn container_wire() -> Vec<u8> {
+        multi_proof::Builder::<Purpose, Family, PlogEngine>::engine(
+            Purpose::EventAuthorization,
+            Family::Signature,
+        )
+        .public_values(vec![
+            multi_proof::PublicValue::Bytes(b"a".to_vec()),
+            multi_proof::PublicValue::Bytes(b"b".to_vec()),
+            multi_proof::PublicValue::Bytes(b"c".to_vec()),
+        ])
+        .verifier(vec![
+            Instruction::Push(ValueIndex::new(1)),
+            Instruction::Push(ValueIndex::new(2)),
+            Instruction::Push(ValueIndex::new(3)),
+            LockInstruction::CheckDetachedSignature.to_instruction(),
+        ])
+        .try_build()
+        .unwrap()
+        .encode()
     }
 
     #[test]
@@ -335,7 +333,7 @@ mod tests {
             let wire = purpose.encode_into();
             let (decoded, rest) = Purpose::try_decode_from(&wire).unwrap();
             assert_eq!(decoded, purpose);
-            assert_eq!(rest, []);
+            assert_eq!(rest.len(), 0);
         }
     }
 
@@ -358,7 +356,7 @@ mod tests {
             let wire = family.encode_into();
             let (decoded, rest) = Family::try_decode_from(&wire).unwrap();
             assert_eq!(decoded, family);
-            assert_eq!(rest, []);
+            assert_eq!(rest.len(), 0);
         }
     }
 
@@ -378,9 +376,13 @@ mod tests {
 
     #[test]
     fn test_container_wire_carries_purpose_and_family() {
-        let bytes = prover_wire();
+        let bytes = container_wire();
         let decoded = Multiproof::try_from(bytes.as_slice()).unwrap();
         assert_eq!(decoded.purpose(), &Purpose::EventAuthorization);
         assert_eq!(decoded.family(), &Family::Signature);
+        assert_eq!(
+            decoded.verifier_transcript().role(),
+            multi_transcript::TranscriptRole::Verifier
+        );
     }
 }

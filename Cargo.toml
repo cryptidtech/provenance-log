@@ -13,11 +13,13 @@ license = "Apache-2.0"
 
 [features]
 default = []
-# The Shake256 sponge duplex through multi-sponge and the SHA2-512
-# lock-address digest through multi-hash, instead of the Keccak-f1600
-# duplex and the blake3 multihash defaults. Challenge values differ
+# The FIPS-mode build. multi-sponge carries no fips feature and its sha3
+# and blake2 transcript features are additive, so a fips build cannot
+# switch them off: the interpreter of the log rejects every transcript
+# hash outside SHA2-512 instead, and multi-hash keeps its fips codec
+# allowlist for the lock-address digest. Challenge values still differ
 # between modes, so proofs verify only in the mode they were built in.
-fips = ["multi-sponge/fips", "multi-hash/fips"]
+fips = ["multi-hash/fips"]
 # Six classic signature codecs additionally authorized for both protocol
 # purposes. Post-quantum remains the default set in every build.
 compat = []
@@ -54,6 +56,7 @@ thiserror = "2.0"
 [dev-dependencies]
 criterion = "0.8"
 hex = "0.4"
+multi-transcript = { version = "0.3", features = ["conformance"] }
 proptest = "1.11"
 rand_010 = { package = "rand", version = "0.10" }
 test-log = { version = "0.2", features = ["trace", "color"] }

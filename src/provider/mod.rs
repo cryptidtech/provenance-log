@@ -174,6 +174,23 @@ pub enum ProviderError {
     /// reason
     #[error("the key material could not serve the method: {0}")]
     KeyMaterial(String),
+
+    /// the lock set of the log carries no possession instruction, so no
+    /// provider of the log makes or checks a proof of possession
+    #[error("no provider of the log makes or checks a proof of possession")]
+    PossessionUnavailable,
+
+    /// the digest length does not match the output length of its
+    /// function
+    #[error("the {codec} digest carries {got} octets, and the function makes {expected}")]
+    DigestLength {
+        /// the digest codec
+        codec: multi_codec::Codec,
+        /// the output length of the function
+        expected: usize,
+        /// the length the digest carried
+        got: usize,
+    },
 }
 
 /// the successor-delivery closure the persister holds
@@ -342,7 +359,12 @@ impl CryptoProvider for PlogProvider {
         hash_data(data, codec)
     }
 
-    fn sign(&self, challenge: &[u8], key_handle: &[u8]) -> Result<Vec<u8>, Self::Error> {
+    fn sign(
+        &self,
+        _context: &[u8],
+        challenge: &[u8],
+        key_handle: &[u8],
+    ) -> Result<Vec<u8>, Self::Error> {
         let Some(key) = self.keys.get(key_handle) else {
             return Err(ProviderError::UnknownHandle);
         };
@@ -412,6 +434,7 @@ impl CryptoProvider for PlogProvider {
 
     fn check_detached_signature(
         &self,
+        _context: &[u8],
         signature: &[u8],
         msg: &[u8],
         public_key: &[u8],
@@ -421,6 +444,25 @@ impl CryptoProvider for PlogProvider {
 
     fn check_preimage(&self, preimage: &[u8], digest: &[u8]) -> Result<Self::Check, Self::Error> {
         check_preimage(preimage, digest)
+    }
+
+    fn prove_possession(
+        &self,
+        _context: &[u8],
+        _challenge: &[u8],
+        _key_handle: &[u8],
+    ) -> Result<Vec<u8>, Self::Error> {
+        Err(ProviderError::PossessionUnavailable)
+    }
+
+    fn check_possession(
+        &self,
+        _context: &[u8],
+        _proof: &[u8],
+        _message: &[u8],
+        _public_key: &[u8],
+    ) -> Result<Self::Check, Self::Error> {
+        Err(ProviderError::PossessionUnavailable)
     }
 
     #[cfg(not(feature = "mpcith"))]
@@ -472,10 +514,10 @@ fn persist_key(persist: &Mutex<Option<PersistClosure>>, key: &Multikey) {
 
 /// the multihash framing of one digest of `data` under `codec`
 ///
-/// The extendable-output codecs carry one fixed default output per
-/// codec: 32 bytes for `blake3` and `shake-128`, and 64 bytes for
-/// `shake-256`, so the one stack input of the hash command stays the
-/// codec alone.
+/// The extendable-output `shake` codecs reject: every hash the provider
+/// serves produces one fixed output. The `blake3` codec carries one
+/// fixed default output of 32 bytes, so the one stack input of the
+/// `hash` instruction stays the codec alone.
 ///
 /// # Errors
 ///
@@ -488,14 +530,17 @@ fn hash_data(data: &[u8], codec: &[u8]) -> Result<Vec<u8>, ProviderError> {
     if !rest.is_empty() {
         return Err(ProviderError::CodecDecode("hash codec"));
     }
+    if matches!(
+        hash_codec,
+        multi_codec::Codec::Shake128 | multi_codec::Codec::Shake256
+    ) {
+        return Err(ProviderError::UnknownCodec(hash_codec));
+    }
     let mut builder = multi_hash::Builder::new(hash_codec)
         .map_err(|_| ProviderError::UnknownCodec(hash_codec))?;
     builder.update(data);
-    if hash_codec == multi_codec::Codec::Blake3 || hash_codec == multi_codec::Codec::Shake128 {
+    if hash_codec == multi_codec::Codec::Blake3 {
         builder.output_len(32);
-    }
-    if hash_codec == multi_codec::Codec::Shake256 {
-        builder.output_len(64);
     }
     let digest = builder
         .try_build()
@@ -505,16 +550,18 @@ fn hash_data(data: &[u8], codec: &[u8]) -> Result<Vec<u8>, ProviderError> {
 
 /// the preimage check over one multihash-framed digest
 ///
-/// The digest carries its codec in the multihash framing, the preimage
-/// hashes under the same codec and the digest length of the framing, and
-/// the check result compares the two digests.
+/// The digest carries its codec in the multihash framing. The codec must
+/// be a served fixed-output function, its digest length must equal the
+/// output length of the function, and the check result compares the
+/// digest with the hash of the preimage.
 ///
 /// # Errors
 ///
 /// Reports [`ProviderError::CodecDecode`] for a digest that does not
 /// decode, [`ProviderError::UnknownCodec`] for a codec the hash engine
-/// does not serve, and [`ProviderError::Hash`] when the hashing itself
-/// fails.
+/// does not serve, [`ProviderError::DigestLength`] for a digest whose
+/// length is not the output length of its function, and
+/// [`ProviderError::Hash`] when the hashing itself fails.
 fn check_preimage(preimage: &[u8], digest: &[u8]) -> Result<Check, ProviderError> {
     let (framed, rest) = Multihash::try_decode_from(digest)
         .map_err(|_| ProviderError::CodecDecode("digest framing"))?;
@@ -523,14 +570,45 @@ fn check_preimage(preimage: &[u8], digest: &[u8]) -> Result<Check, ProviderError
     }
     let codec = framed.codec();
     let want = framed.as_ref().to_vec();
+    if matches!(
+        codec,
+        multi_codec::Codec::Shake128 | multi_codec::Codec::Shake256
+    ) {
+        return Err(ProviderError::UnknownCodec(codec));
+    }
+    let expected = natural_output(codec).ok_or(ProviderError::UnknownCodec(codec))?;
+    if want.len() != expected {
+        return Err(ProviderError::DigestLength {
+            codec,
+            expected,
+            got: want.len(),
+        });
+    }
     let mut builder =
         multi_hash::Builder::new(codec).map_err(|_| ProviderError::UnknownCodec(codec))?;
     builder.update(preimage);
-    builder.output_len(want.len());
+    if codec == multi_codec::Codec::Blake3 {
+        builder.output_len(expected);
+    }
     let built = builder
         .try_build()
         .map_err(|e| ProviderError::Hash(e.to_string()))?;
     Ok(Check(built.as_ref() == want.as_slice()))
+}
+
+/// the fixed output length of one served hash codec
+///
+/// The `blake3` output is the 32 bytes the provider fixes for it. The
+/// other served codecs are fixed-output functions, and their output
+/// length is the length of the digest the builder makes over the empty
+/// data.
+fn natural_output(codec: multi_codec::Codec) -> Option<usize> {
+    if codec == multi_codec::Codec::Blake3 {
+        return Some(32);
+    }
+    let mut builder = multi_hash::Builder::new(codec).ok()?;
+    builder.update(b"");
+    builder.try_build().ok().map(|digest| digest.as_ref().len())
 }
 
 /// the sealed output of one encapsulation
@@ -671,6 +749,52 @@ mod tests {
         );
     }
 
+    /// `hash` and `check_preimage` reject the extendable-output shake
+    /// codecs through the unknown-codec error, and `check_preimage`
+    /// rejects a digest whose bytes are shorter than the output length
+    /// of the codec its framing names
+    #[test]
+    fn test_the_hash_rules_reject_the_shake_codecs_and_a_short_digest() {
+        for codec in [multi_codec::Codec::Shake128, multi_codec::Codec::Shake256] {
+            let error = PlogProvider::new(Purpose::EventAuthorization, vec![])
+                .hash(b"data", &Vec::from(codec))
+                .unwrap_err();
+            assert!(
+                matches!(error, ProviderError::UnknownCodec(reported) if reported == codec),
+                "expected the shake rejection for {codec:?}"
+            );
+            let mut framing = Vec::from(codec);
+            framing.push(16);
+            framing.extend_from_slice(&[0x00u8; 16]);
+            let error = PlogProvider::new(Purpose::EventAuthorization, vec![])
+                .check_preimage(b"data", &framing)
+                .unwrap_err();
+            assert!(
+                matches!(error, ProviderError::UnknownCodec(_)),
+                "expected the shake rejection for {codec:?}"
+            );
+        }
+        // one sha2-256 framing of 16 digest bytes is shorter than the
+        // 32 bytes the codec produces
+        let mut digest = Vec::from(multi_codec::Codec::Sha2256);
+        digest.push(16);
+        digest.extend_from_slice(&[0x00u8; 16]);
+        let error = PlogProvider::new(Purpose::EventAuthorization, vec![])
+            .check_preimage(b"data", &digest)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ProviderError::DigestLength {
+                    expected: 32,
+                    got: 16,
+                    ..
+                }
+            ),
+            "expected the digest-length rejection, got {error:?}"
+        );
+    }
+
     /// the combined check verifies a combined multisig over its embedded
     /// message, and a foreign message is a failed check, not an error
     ///
@@ -708,16 +832,18 @@ mod tests {
     fn test_sign_and_check_detached() {
         let (provider, public, handle) = mldsa_fixture(Purpose::EventAuthorization);
         let wire = Vec::<u8>::from(&public);
-        let signature = provider.sign(b"message", &handle).expect("the sign runs");
+        let signature = provider
+            .sign(&[], b"message", &handle)
+            .expect("the sign runs");
         let detached = provider
-            .check_detached_signature(&signature, b"message", &wire)
+            .check_detached_signature(&[], &signature, b"message", &wire)
             .expect("the check runs");
         assert!(detached.passed());
 
         let mut tampered = signature;
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
-        let outcome = provider.check_detached_signature(&tampered, b"message", &wire);
+        let outcome = provider.check_detached_signature(&[], &tampered, b"message", &wire);
         match outcome {
             Ok(check) => assert!(!check.passed()),
             Err(ProviderError::CodecDecode(_)) => {}
@@ -730,7 +856,7 @@ mod tests {
     #[test]
     fn test_unknown_handle() {
         let (provider, _public, _handle) = mldsa_fixture(Purpose::EventAuthorization);
-        let error = provider.sign(b"message", &[0x00]).unwrap_err();
+        let error = provider.sign(&[], b"message", &[0x00]).unwrap_err();
         assert!(
             matches!(error, ProviderError::UnknownHandle),
             "expected the unknown-handle rejection at the sign consult"
@@ -753,7 +879,7 @@ mod tests {
             .expect("the secret key builds");
         let handle = handle_of(&secret).expect("the handle derives");
         let provider = PlogProvider::new(Purpose::EventAuthorization, vec![secret]);
-        let error = provider.sign(b"message", &handle).unwrap_err();
+        let error = provider.sign(&[], b"message", &handle).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -801,11 +927,11 @@ mod tests {
         #[test]
         fn test_stateful_sign_records_then_rejects_reuse() {
             let (persisted, provider, handle) = xmss_fixture();
-            let first = provider.sign(b"one", &handle).expect("the sign runs");
+            let first = provider.sign(&[], b"one", &handle).expect("the sign runs");
             assert_ne!(first, Vec::<u8>::new());
             assert_eq!(persisted.load(Ordering::SeqCst), 1);
 
-            let error = provider.sign(b"two", &handle).unwrap_err();
+            let error = provider.sign(&[], b"two", &handle).unwrap_err();
             assert!(
                 matches!(error, ProviderError::StatefulGuardViolation),
                 "expected the one-time leaf reuse rejection"

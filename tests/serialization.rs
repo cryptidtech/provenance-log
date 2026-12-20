@@ -5,25 +5,31 @@
 //! The suite covers the entry and log wire round trips, the address
 //! determinism and uniqueness, the canonical body and proof-slice
 //! encodings, the sigil and encoding constants, the store replay of one
-//! entry's ops, the one-time record export, and the varuint frames of
-//! the sequence numbers.
+//! entry's ops, the one-time record export, the varuint frames of
+//! the sequence numbers, the decode of a lock whose container version is
+//! not the version of this release, and the decode of an entry that
+//! carries a lock with an out-of-set instruction.
 
 mod common;
 
 use common::{
-    address_of, append_entry, build_entry, file_op, folder_op, standing_inputs, stateful_key,
+    address_of, append_entry, build_entry, file_op, folder_op, push, standing_inputs, stateful_key,
     Signer, Site,
 };
+use multi_codec::Codec;
 use multi_hash::Multihash;
+use multi_proof::{Builder, FullSet, PublicValue};
 use multi_trait::EncodeInto as _;
+use multi_transcript::Instruction;
 use multi_util::{CodecInfo as _, EncodingInfo as _};
 use provenance_log::entry::{canonical_address, ENTRY_ADDRESS_LEN, ENTRY_PROOF_NAME};
 use provenance_log::genesis::Genesis;
 use provenance_log::node::NodeKind;
+use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::SeqNo;
 use provenance_log::value::Value;
-use provenance_log::{Entry, Kvp, Log, OneTimePairs};
+use provenance_log::{Entry, Error, Kvp, Log, OneTimePairs, PlogEngine};
 use std::collections::BTreeSet;
 
 #[test]
@@ -294,4 +300,114 @@ fn the_body_build_rides_no_proofs_at_all() {
     let body = entry.encode_body();
     assert!(entry.encode_canonical().starts_with(&body));
     assert!(body.len() < entry.encode_canonical().len());
+}
+
+/// a lock of container version 65 does not decode: it fails with
+/// `multi_proof::Error::UnknownContainerVersion(65)`
+///
+/// The container decode accepts only the version of this release, and
+/// the version rides one varuint byte behind the container sigil, so
+/// the one patched byte rejects the decode.
+#[test]
+fn a_lock_of_container_version_65_does_not_decode() {
+    // the standing shape of one lock of the log: three byte values and
+    // one detached check in the verifier transcript
+    let lock = Builder::<Purpose, Family, PlogEngine>::engine(
+        Purpose::EventAuthorization,
+        Family::Signature,
+    )
+    .public_values(vec![
+        PublicValue::Bytes(b"proof".to_vec()),
+        PublicValue::Bytes(b"message".to_vec()),
+        PublicValue::Bytes(b"public-key".to_vec()),
+    ])
+    .verifier(vec![
+        push(1),
+        push(2),
+        push(3),
+        Instruction::CheckDetachedSignature,
+    ])
+    .try_build()
+    .expect("the lock builds");
+    let mut wire = lock.encode();
+    // the container version rides one varuint byte behind the sigil of
+    // the container type
+    let version_at = Vec::<u8>::from(Codec::MultiproofEvidence).len();
+    assert_eq!(wire[version_at], 66, "the container version byte");
+    wire[version_at] = 65;
+    let decoded = Multiproof::try_decode_from(&wire);
+    assert!(
+        matches!(
+            decoded,
+            Err(multi_proof::Error::UnknownContainerVersion(65))
+        ),
+        "the patched container version rejects the decode: {decoded:?}",
+    );
+}
+
+/// an entry that carries a lock with an out-of-set instruction does not
+/// decode
+///
+/// Each carried container rides the entry wire as one length-framed
+/// slice, and the entry decode decodes each slice under the lock engine
+/// of the log: the verifier `check_ne_verify` guard of tag 21 that the
+/// full-table builder accepts at build rejects the container decode, so
+/// the whole-entry decode rejects with
+/// `Error::Multiproof(..InstructionNotInSet { tag: 21 }..)` through the
+/// composition of the container rule and the entry framing.
+#[test]
+fn an_entry_carrying_an_out_of_set_lock_does_not_decode() {
+    let site = Site::new();
+    let Genesis {
+        genesis_entry: entry,
+        ..
+    } = site.set;
+    // the carried container rides the wire at one frame that opens with
+    // its own length
+    let old_container = entry.locks()[0].encode();
+    assert_eq!(entry.locks().len(), 1, "the carried container count");
+    let wire = entry.encode_canonical();
+    let at = wire
+        .windows(old_container.len())
+        .position(|window| window == old_container.as_slice())
+        .expect("the carried container rides the wire");
+    let old_prefix = u64::try_from(old_container.len())
+        .expect("the byte length fits")
+        .encode_into();
+    assert_eq!(
+        &wire[at - old_prefix.len()..at],
+        old_prefix.as_slice(),
+        "the frame opens with the length of the container",
+    );
+    // the replacement carries the out-of-set verifier guard of tag 21:
+    // the full-table engine accepts it at build, and the lock engine
+    // that the entry decode applies to the slice rejects it
+    let bad_lock =
+        Builder::<Purpose, Family, FullSet>::new(Purpose::EventAuthorization, Family::Signature)
+            .public_values(vec![
+                PublicValue::Bytes(b"one".to_vec()),
+                PublicValue::Bytes(b"two".to_vec()),
+            ])
+            .verifier(vec![push(1), push(2), Instruction::CheckNeVerify])
+            .try_build()
+            .expect("the full-table container builds");
+    let bad_container = bad_lock.encode();
+    let mut frame = u64::try_from(bad_container.len())
+        .expect("the byte length fits")
+        .encode_into();
+    frame.extend_from_slice(&bad_container);
+    let mut patched = Vec::new();
+    patched.extend_from_slice(&wire[..at - old_prefix.len()]);
+    patched.extend_from_slice(&frame);
+    patched.extend_from_slice(&wire[at + old_container.len()..]);
+    let decoded = Entry::try_from(patched.as_slice());
+    assert!(
+        matches!(
+            &decoded,
+            Err(Error::Multiproof(multi_proof::Error::Transcript(
+                multi_transcript::Error::InstructionNotInSet { tag: 21 }
+            )))
+        ),
+        "the carried out-of-set lock rejects the entry decode: {decoded:?}",
+    );
 }

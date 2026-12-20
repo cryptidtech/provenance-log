@@ -118,7 +118,7 @@ fn build_entry(setup: CycleSetup) -> (entry::Entry, Log) {
         .persist_with(|_successor: &Multikey| {});
     let inputs = BuildInputs {
         authorization_lock: (*transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
-        authorization_prover: transcripts::entry_authorization_prover(&handle),
+        authorization_signer: handle,
         publications: Vec::new(),
         genesis: false,
     };

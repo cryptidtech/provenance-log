@@ -91,8 +91,8 @@ impl fmt::Display for SeqNo {
 /// Entry/Log version newtype for type safety
 ///
 /// A `Version` tracks the format version of entries and logs to enable future
-/// upgrades. The current (and only supported) version is 3; entries carry
-/// the two-role Multiproof evidence.
+/// upgrades. The current (and only supported) version is 4; entries carry
+/// the two-transcript Multiproof evidence, and version 3 rejects at decode.
 ///
 /// # Thread Safety
 ///
@@ -104,10 +104,13 @@ impl fmt::Display for SeqNo {
 /// use provenance_log::Version;
 ///
 /// let current = Version::CURRENT;
-/// assert_eq!(current.as_u64(), 3);
+/// assert_eq!(current.as_u64(), 4);
 /// assert!(current.is_supported());
 ///
 /// // Check if a version is supported
+/// let version_3 = Version::new(3);
+/// assert!(!version_3.is_supported());
+///
 /// let future_version = Version::new(99);
 /// assert!(!future_version.is_supported());
 /// ```
@@ -117,10 +120,11 @@ pub struct Version(u64);
 impl Version {
     /// The current supported version
     ///
-    /// The current wire carries the two-role Multiproof model, whose
-    /// entries hold the entry-authorization lock and the key-publication
-    /// locks alone.
-    pub const CURRENT: Self = Self(3);
+    /// The current wire carries the two-transcript Multiproof model,
+    /// whose entries hold the entry-authorization lock and the
+    /// key-publication locks alone, and whose version 3 entries reject
+    /// at decode.
+    pub const CURRENT: Self = Self(4);
 
     /// Create a new version
     pub const fn new(value: u64) -> Self {

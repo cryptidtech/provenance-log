@@ -25,24 +25,25 @@
     clippy::needless_for_each,
     clippy::redundant_else,
     clippy::struct_field_names,
-    clippy::collection_is_never_read
+    clippy::collection_is_never_read,
+    clippy::too_many_arguments
 )]
-//! # provenance-log - Authorized Provenance Logs over Two-Role Containers
+//! # provenance-log - Authorized Provenance Logs over Two-Transcript Containers
 //!
 //! This crate provides a tamper-evident, cryptographically verifiable log
 //! system for tracking state change over time. The authorization of one
-//! entry is the run of two-role stack-transcript containers: the
+//! entry is the run of two-transcript stack containers: the
 //! entry-authorization lock of the committed `/entry` node, or the genesis
 //! lock the VLAD carries, plus one key-publication leaf lock per
-//! key-publishing op. Every run is a `Multiproof` transcript the crate's
+//! key-publishing op. Every run is a `Multiproof` the crate's
 //! own contexts evaluate over the committed and proposed node states.
 //!
 //! ## Features
 //!
 //! - **Cryptographic Verification**: Each entry is linked via content-addressed multihashes
-//! - **Lock Authorization**: Verifier containers authorize state transitions
-//! - **Canonical Prover Pairs**: The build order of an entry runs the canonical
-//!   provers of the locks the entry evaluates
+//! - **Lock Authorization**: Verifier transcripts authorize state transitions
+//! - **Canonical Merged Locks**: The build order of an entry runs the prover
+//!   transcripts of the locks the entry evaluates
 //! - **Efficient Traversal**: Lipmaa links provide O(log n) random access to
 //!   historical entries
 //! - **Name-Path Namespace**: Entries carry ops that modify a node tree
@@ -133,6 +134,10 @@ pub mod limits {
 /// The shared interpreter of the three validation kinds
 pub mod context;
 
+/// The instruction set and the engine of the locks of the log
+pub mod engine;
+pub use engine::{LockInstruction, PlogEngine};
+
 /// Provenance log entry related functions
 pub mod entry;
 pub use entry::{BuildInputs, EncodedEntry, Entry, Publication};
@@ -192,8 +197,9 @@ pub mod provider;
 pub mod types;
 pub use types::{CheckCount, SeqNo, StackValue, Version};
 
-/// The canonical prover and verifier transcript pairs
+/// The canonical locks of the log
 pub mod transcripts;
+pub use transcripts::{prove, verify_genesis_lock, verify_lock};
 
 /// Prelude module for convenient imports
 ///

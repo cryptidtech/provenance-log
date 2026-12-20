@@ -74,7 +74,7 @@ fn wires() -> (String, String, String) {
     let public = hex(&handle);
     let provider = PlogProvider::new(Purpose::EventAuthorization, Vec::from([key]));
     let signature = provider
-        .sign(CHALLENGE, &handle)
+        .sign(&[], CHALLENGE, &handle)
         .expect("the provider signs the fixed challenge");
     (secret, public, hex(&signature))
 }
@@ -109,11 +109,11 @@ fn the_provider_checks_the_pinned_signature() {
     let signature = hex_to_bytes(SIGNATURE_WIRE);
     let provider = PlogProvider::new(Purpose::EventAuthorization, Vec::new());
     let passed = provider
-        .check_detached_signature(&signature, CHALLENGE, &public)
+        .check_detached_signature(&[], &signature, CHALLENGE, &public)
         .expect("the check runs");
     assert!(passed.passed(), "the pinned signature checks");
     let tampered = provider
-        .check_detached_signature(&signature, b"a foreign challenge", &public)
+        .check_detached_signature(&[], &signature, b"a foreign challenge", &public)
         .expect("the tampered check runs");
     assert!(
         !tampered.passed(),
@@ -128,14 +128,14 @@ fn the_provider_gates_the_known_handles() {
     let provider = PlogProvider::new(Purpose::EventAuthorization, Vec::from([key]));
     let challenge = Vec::from(CHALLENGE);
     let signature = provider
-        .sign(&challenge, &public)
+        .sign(&[], &challenge, &public)
         .expect("the provider signs the known handle");
-    let unknown = provider.sign(&challenge, b"a foreign handle");
+    let unknown = provider.sign(&[], &challenge, b"a foreign handle");
     assert!(
         matches!(unknown, Err(ProviderError::UnknownHandle)),
         "an unknown handle rejects: {unknown:?}",
     );
-    let foreign = provider.sign(&challenge, b"not the wire form");
+    let foreign = provider.sign(&[], &challenge, b"not the wire form");
     assert!(
         matches!(foreign, Err(ProviderError::UnknownHandle)),
         "a foreign byte string resolves no key: {foreign:?}",

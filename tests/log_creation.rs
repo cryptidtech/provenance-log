@@ -24,9 +24,7 @@ use provenance_log::error::{EntryError, Error, LogError};
 use provenance_log::genesis::Genesis;
 use provenance_log::node::NodeUpdate;
 use provenance_log::op::Op;
-use provenance_log::transcripts::{
-    entry_authorization_prover, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK,
-};
+use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;
 use provenance_log::Kvp;
@@ -269,8 +267,8 @@ fn the_entry_builder_rejects_an_unsupported_version() {
     // the builder stages the caller's version, and an unsupported one
     // rejects at the build, before any prover run
     let inputs = BuildInputs {
-        authorization_lock: ENTRY_AUTHORIZATION_LOCK.clone(),
-        authorization_prover: entry_authorization_prover(b"the version rejects first"),
+        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: Vec::from(b"the version rejects first"),
         publications: Vec::new(),
         genesis: false,
     };

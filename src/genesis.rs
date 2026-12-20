@@ -54,10 +54,7 @@ use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::{Multiproof, Purpose};
 use crate::provider::guard::LeafViolation;
 use crate::provider::{PlogProvider, SignStateGuard};
-use crate::transcripts::{
-    genesis_prover, genesis_verifier, key_publication_prover, ENTRY_AUTHORIZATION_LOCK,
-    KEY_PUBLICATION_LOCK,
-};
+use crate::transcripts::{genesis_lock, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use crate::types::SeqNo;
 use crate::value::Value;
 use crate::Log;
@@ -176,15 +173,15 @@ pub fn run<R: CryptoRng>(
     let recovery_public = step("key minting", public_key_bytes(&recovery))?;
     let ephemeral_public = step("key minting", public_key(&ephemeral))?;
 
-    // the genesis lock: the canonical genesis verifier over the ephemeral
+    // the genesis lock: the canonical genesis lock over the ephemeral
     // public key, whose message the VLAD commit binds
-    let genesis_lock = genesis_verifier(&primary_handle_bytes(&ephemeral_public));
+    let genesis_lock = genesis_lock(&primary_handle_bytes(&ephemeral_public));
     step(
         "genesis container",
         check_authorization_container(&genesis_lock),
     )?;
 
-    // the VLAD: leaf 0 signs the canonical verifier bytes combined, so
+    // the VLAD: leaf 0 signs the canonical lock bytes combined, so
     // the combined commit embeds the genesis lock it carries. The
     // advanced ephemeral state returns for leaf 1, and after that last
     // signature the state drops with the ceremony scope and nothing of
@@ -251,22 +248,23 @@ pub fn run<R: CryptoRng>(
         }
     });
 
-    // the entry, through the build order: the publication provers at the
-    // two leaf paths first, and the genesis prover over the entry value
-    // that carries the publication proofs last
+    // the entry, through the build order: the prover transcripts of the
+    // publication locks at the two leaf paths first, and the genesis
+    // prover transcript over the entry value that carries the
+    // publication proofs last
     let input = BuildInputs {
         authorization_lock: genesis_lock.clone(),
-        authorization_prover: genesis_prover(&primary_handle_bytes(&ephemeral_public)),
+        authorization_signer: primary_handle_bytes(&ephemeral_public),
         publications: vec![
             Publication {
                 path: ceremony_key(PRIMARY_PATH)?,
                 lock: KEY_PUBLICATION_LOCK.clone(),
-                prover: key_publication_prover(&primary_public),
+                signer: primary_public.clone(),
             },
             Publication {
                 path: ceremony_key(RECOVERY_PATH)?,
                 lock: KEY_PUBLICATION_LOCK.clone(),
-                prover: key_publication_prover(&recovery_public),
+                signer: recovery_public.clone(),
             },
         ],
         genesis: true,
@@ -480,14 +478,22 @@ fn ceremony_ops(
 /// the form rules the genesis container must carry
 ///
 /// The genesis lock plays the entry-authorization role of a genesis
-/// entry, so the lock rules apply to it: the verifier role and the
-/// two-check minimum the event-authorization purpose requires.
+/// entry, and the rule of two signer paths exempts it: the genesis
+/// ceremony fixes its form, one signer path, and the VLAD carries the
+/// lock. The check holds the lock to the event-authorization purpose the
+/// ceremony mints.
 ///
 /// # Errors
 ///
-/// Reports the gate rejections of the form rules.
+/// Reports the ceremony rejection for a lock of a foreign purpose.
 fn check_authorization_container(lock: &Multiproof) -> Result<(), Error> {
-    crate::proposal::check_authorization_form(lock)?;
+    if lock.purpose() != &Purpose::EventAuthorization {
+        return Err(GenesisError::CeremonyFailed {
+            step: "genesis container",
+            msg: "the genesis lock carries a purpose other than event-authorization".to_string(),
+        }
+        .into());
+    }
     Ok(())
 }
 
@@ -577,9 +583,7 @@ mod tests {
     use crate::pairs::Kvp;
     use crate::proof::Purpose;
     use crate::provider::{PlogProvider, SignStateGuard};
-    use crate::transcripts::{
-        entry_authorization_prover, verify_lock, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK,
-    };
+    use crate::transcripts::{verify_lock, ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
     use crate::types::{CheckCount, SeqNo, Version};
     use crate::value::Value;
     use multi_hash::Multihash;
@@ -835,12 +839,13 @@ mod tests {
         let signer = PlogProvider::new(Purpose::EventAuthorization, vec![primary.clone()])
             .persist_with(|_successor| {});
         let signature = crate::transcripts::prove(
-            &entry_authorization_prover(&primary_public),
+            &ENTRY_AUTHORIZATION_LOCK,
             &committed_a,
             &committed_a.clone(),
             &staged,
             &signer,
             None,
+            &primary_public,
         )
         .expect("the EA proof signs");
         let mut entry = staged;
