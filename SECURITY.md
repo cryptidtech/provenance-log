@@ -15,7 +15,7 @@ Report vulnerabilities by email to dwg@linuxprogrammer.org. Do not file public i
 
 This document describes the security model of the 5.0.0 design of the
 `provenance-log` crate. A log evaluates every entry through the
-two-role container model: the entry-authorization run over the
+container model: the entry-authorization run over the
 committed `/entry` lock, one leaf run per key publication, and the
 fail-closed gate ahead of the runs. The container rules, the decode
 caps, the role rules, the static stack-shape check, and the
@@ -31,3 +31,11 @@ an adopted log rejects a replayed leaf at the first append.
 
 The crate gives no evaluation semantics of its own above the run layer,
 and no wire form of this crate holds secret key material.
+
+The fork resolution carries its own rules:
+
+- No step of this plan changes the fork rule.
+- The recovery key of a provenance log is a threshold key held by a secret cohort.
+- A fork candidate is verified against the key state of the entry before the fork.
+- A recovery key that the owner replaced stays valid for a fork below that replacement. The owner accepts this risk.
+- The recovery key is a threshold key, and a cohort member destroys the share when the cohort changes.

@@ -38,6 +38,9 @@ pub enum Error {
     /// ProvenanceLog error
     #[error(transparent)]
     Log(#[from] LogError),
+    /// Ladder error
+    #[error(transparent)]
+    Ladder(#[from] crate::ladder::LadderError),
     /// Operation error
     #[error(transparent)]
     Op(#[from] OpError),
@@ -318,6 +321,79 @@ pub enum LogError {
     /// version of this library.
     #[error("Invalid provenance log version {0}")]
     InvalidVersion(usize),
+
+    /// The entry-authorization run passed with no check detail
+    ///
+    /// The authorization run of an entry must pass on a signature check
+    /// or a threshold check, and the pass of a plain check carries the
+    /// detail of the check that passed. A pass with no detail is the
+    /// pass of the other check forms, and the entry rejects.
+    ///
+    /// **Recovery**: build the entry-authorization lock over a check
+    /// that speaks for a public key.
+    #[error("the entry-authorization run passed with no check detail")]
+    AuthorizationDetailMissing {
+        /// The sequence number of the entry that failed verification, if known
+        seqno: Option<u64>,
+        /// The content address of the entry that failed verification, if known
+        entry_link: Option<multi_hash::Multihash>,
+    },
+
+    /// The candidates of a fork resolution disagree on the fields the
+    /// fork rule holds them to
+    ///
+    /// The candidates of one competition carry one sequence number and
+    /// one previous link, and a candidate that carries its own rejects
+    /// the resolution.
+    #[error("the fork candidates disagree: {msg}")]
+    ForkCandidatesDisagree {
+        /// the field the candidates disagree on
+        msg: String,
+    },
+
+    /// No candidate of a fork resolution verified
+    ///
+    /// Every candidate failed one step of the entry verification
+    /// against the committed state before the fork position, so the
+    /// ladder holds no competitor.
+    ///
+    /// **Recovery**: check that one candidate carries the proof data
+    /// the lock runs read, and that its sequence number follows the
+    /// chain.
+    #[error("no fork candidate verified: {msg}")]
+    ForkUnresolvable {
+        /// the rejection of the competition
+        msg: String,
+    },
+
+    /// A try-replace named the genesis sequence number of the log
+    ///
+    /// The genesis entry fixes the standing keys and the identity of
+    /// the log, and no replacement trades it away.
+    #[error("try-replace rejects the genesis sequence number")]
+    GenesisReplacement,
+
+    /// An entry carries a lipmaa link at a position that is not a
+    /// lipmaa position
+    ///
+    /// The lipmaa hop computation of the crate names the positions
+    /// that carry a lipmaa link, and the null link is the only link
+    /// form at the other positions.
+    ///
+    /// **Recovery**: build the entry with the null lipmaa link at the
+    /// positions the hop computation does not name.
+    ///
+    /// # Security
+    ///
+    /// A forged lipmaa link at a position that carries none could
+    /// break traversal and let an entry name a foreign chain position.
+    #[error(
+        "entry at seqno {seqno} carries a lipmaa link at a position that is not a lipmaa position"
+    )]
+    UnexpectedLipmaaLink {
+        /// The sequence number of the entry with the link
+        seqno: u64,
+    },
 }
 
 /// Errors created by this library

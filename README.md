@@ -10,7 +10,7 @@
 
 Programmable cryptographic provenance logs. A tamper-evident, cryptographically verifiable log system for tracking state changes over time.
 
-Each entry in the log represents a state transition whose authorization a two-role verifier container proves: the entry carries the lock container that frames the entry's acceptance checks, the lock containers each published key's leaf run evaluates, and the proofs map that carries the evidence those runs check, alongside links to its predecessor and its lipmaa ancestors as plain multihashes. Lipmaa links provide O(log n) random access to historical entries.
+Each entry in the log represents a state transition whose authorization a verifier container proves: the entry carries the lock container that frames the entry's acceptance checks, the lock containers each published key's leaf run evaluates, and the proofs map that carries the evidence those runs check, alongside links to its predecessor and its lipmaa ancestors as plain multihashes. Lipmaa links provide O(log n) random access to historical entries.
 
 ## Features
 
@@ -72,6 +72,16 @@ See [`docs/genesis.md`](docs/genesis.md) for the ceremony steps, the
 leaf-budget cadence, and the ledger and record semantics, and the
 specification's "The Canonical Genesis Construction" section for the
 normative text.
+
+## Pass details and fork resolution
+
+No step of this plan changes the fork rule.
+
+- The recovery key of a provenance log is a threshold key held by a secret cohort.
+- A fork candidate is verified against the key state of the entry before the fork.
+- A recovery key that the owner replaced stays valid for a fork below that replacement. The owner accepts this risk.
+- The recovery key is a threshold key, and a cohort member destroys the share when the cohort changes.
+- The authorization run of an entry must pass on a signature check or a threshold check. A pass with no check detail fails the verification of the entry.
 
 ## License
 

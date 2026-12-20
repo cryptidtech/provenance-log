@@ -529,7 +529,11 @@ pub(super) fn check_mpcith(inputs: &MpcithInputs<'_>) -> Result<Check, ProviderE
     )
     .map_err(|e| ProviderError::Mpcith(e.to_string()))?;
     let bits = committed_bits(inputs.public_key);
-    Ok(Check(engine.verify(inputs.proof, &bits).is_ok()))
+    Ok(if engine.verify(inputs.proof, &bits).is_ok() {
+        Check::pass(None)
+    } else {
+        Check::fail()
+    })
 }
 
 #[cfg(test)]

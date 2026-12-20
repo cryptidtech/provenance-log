@@ -367,7 +367,9 @@ fn a_lock_without_a_prover_rejects_the_proof_run() {
     let provider = signer.provider(Purpose::EventAuthorization);
     let checked = verify_lock(&lock, &committed, &committed, &entry, &provider, None);
     assert_eq!(
-        checked.expect("the verifier-only lock verifies"),
+        checked
+            .expect("the verifier-only lock verifies")
+            .map(|pass| pass.count),
         Some(CheckCount::new(0)),
         "the verifier-only lock is a valid checking container",
     );
@@ -913,6 +915,7 @@ fn the_wire_version_patch_of_one_entry_rejects() {
 #[cfg(not(feature = "fips"))]
 mod passing {
     use multi_proof::{CryptoProvider, MpcithInputs, Verdict};
+    use provenance_log::provider::{PassDetail, PassDetailled};
 
     /// the provider whose every check passes
     #[derive(Debug)]
@@ -937,6 +940,12 @@ mod passing {
     impl Verdict for PassVerdict {
         fn passed(&self) -> bool {
             true
+        }
+    }
+
+    impl PassDetailled for PassVerdict {
+        fn pass_detail(&self) -> Option<&PassDetail> {
+            None
         }
     }
 
@@ -1074,7 +1083,9 @@ fn the_sha3_sigil_lock_runs_in_the_default_build() {
         None,
     );
     assert_eq!(
-        checked.expect("the SHA3-512 lock runs"),
+        checked
+            .expect("the SHA3-512 lock runs")
+            .map(|pass| pass.count),
         Some(CheckCount::new(0)),
         "the SHA3-512 sigil runs in the default build",
     );

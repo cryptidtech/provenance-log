@@ -192,10 +192,11 @@ pub mod proof;
 
 /// The runtime crypto provider of the log and the container user
 pub mod provider;
+pub use provider::{PassDetail, PassDetailled};
 
 /// Type-safe wrappers
 pub mod types;
-pub use types::{CheckCount, SeqNo, StackValue, Version};
+pub use types::{CheckCount, Pass, SeqNo, StackValue, Version};
 
 /// The canonical locks of the log
 pub mod transcripts;

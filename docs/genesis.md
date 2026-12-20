@@ -25,8 +25,8 @@ source. The suite of every ceremony key is
    ceremony suite.
 2. Mint the ephemeral depth-1 two-leaf pair of the genesis binding. It
    signs exactly two signatures.
-3. Seal the genesis lock: the canonical genesis verifier
-   (`transcripts::genesis_verifier`) whose bytes value carries the
+3. Seal the genesis lock: the canonical genesis lock
+   (`transcripts::genesis_lock`) whose bytes value carries the
    ephemeral public key.
 4. Mint the VLAD: leaf 0 of the binding pair signs the genesis lock's
    canonical bytes combined, so the combined signature embeds the lock
@@ -145,9 +145,10 @@ A recovery signature combines `t` shares over the same challenge:
 
 1. Each holder signs the challenge with its share.
 2. The holder records the consumed leaf through
-   `record_recovery_share(&mut SignStateGuard, share_material)`, which
+   `record_recovery_share(&mut SignStateGuard, recovery_public, share_material)`, which
    reads the share's identifier and leaf index off the signature
-   share's wire form and records the pair. The holder persists the
+   share's wire form and records the pair over the recovery key it
+   comes from. The holder persists the
    guard's export across the signatures it backs.
 3. The `t` shares combine into the full threshold codec through the
    accumulator the signing view builds, and the combined signature

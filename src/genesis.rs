@@ -863,7 +863,7 @@ mod tests {
             None,
         )
         .expect("the standing lock runs");
-        assert_eq!(count, Some(CheckCount::new(1)));
+        assert_eq!(count.map(|pass| pass.count), Some(CheckCount::new(1)));
 
         // under the substituted recovery slot the same proof passes at
         // the first check: Success(0)
@@ -876,7 +876,7 @@ mod tests {
             None,
         )
         .expect("the standing lock runs");
-        assert_eq!(count, Some(CheckCount::new(0)));
+        assert_eq!(count.map(|pass| pass.count), Some(CheckCount::new(0)));
     }
 
     /// the ledger of the recovery shares records once and replays to a

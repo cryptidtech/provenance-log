@@ -23,6 +23,7 @@ use provenance_log::op::Op;
 use provenance_log::pairs::Kvp;
 use provenance_log::proof::{Multiproof, Purpose};
 use provenance_log::provider::PlogProvider;
+use provenance_log::provider::{PassDetail, PassDetailled};
 use provenance_log::transcripts::{
     genesis_lock, prove, verify_genesis_lock, verify_lock, ENTRY_AUTHORIZATION_LOCK,
     KEY_PUBLICATION_LOCK,
@@ -174,6 +175,12 @@ struct Recorded;
 impl Verdict for Recorded {
     fn passed(&self) -> bool {
         true
+    }
+}
+
+impl PassDetailled for Recorded {
+    fn pass_detail(&self) -> Option<&PassDetail> {
+        None
     }
 }
 

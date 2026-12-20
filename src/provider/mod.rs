@@ -67,6 +67,7 @@ mod xeddsa;
 
 use crate::pairs::OneTimePairs;
 use crate::proof::Purpose;
+use crate::provider::registry::{suite_for_key_codec, SchemeClass};
 pub use guard::LeafViolation;
 pub use guard::SignStateGuard;
 use multi_hash::Multihash;
@@ -84,26 +85,108 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 const SEAL_AEAD_CODEC: multi_codec::Codec = multi_codec::Codec::Xchacha20Poly1305;
 
 /// The pass or fail outcome of one check
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Check(bool);
+///
+/// A passed signature check carries the detail of the public key the
+/// check spoke for, the registry classification of its proof codec, and
+/// the one-time leaf the check consumed. A failed check and every check
+/// with no key material carry no detail. The values are not `Copy`: the
+/// detail moves with the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// whether the check passed
+    passed: bool,
+    /// the detail of the passed signature check
+    detail: Option<PassDetail>,
+}
 
 impl Check {
+    /// the outcome of one passed check, with its optional detail
+    #[must_use]
+    pub const fn pass(detail: Option<PassDetail>) -> Self {
+        Self {
+            passed: true,
+            detail,
+        }
+    }
+
+    /// the outcome of one failed check
+    #[must_use]
+    pub const fn fail() -> Self {
+        Self {
+            passed: false,
+            detail: None,
+        }
+    }
+
     /// whether the check passed
     #[must_use]
-    pub const fn passed(self) -> bool {
-        self.0
+    pub const fn passed(&self) -> bool {
+        self.passed
     }
 
     /// whether the check failed
     #[must_use]
-    pub const fn failed(self) -> bool {
-        !self.0
+    pub const fn failed(&self) -> bool {
+        !self.passed
     }
 }
 
 impl Verdict for Check {
     fn passed(&self) -> bool {
-        self.0
+        self.passed
+    }
+}
+
+/// The pass detail a check verdict exposes
+///
+/// The interpreter of the log binds the check type of the provider to
+/// this trait, so the passed plain check of a run records the detail of
+/// its verdict. A verdict type without signature details exposes none.
+pub trait PassDetailled {
+    /// the detail of the passed signature check
+    ///
+    /// A failed check, and a check with no signature key material,
+    /// expose none.
+    fn pass_detail(&self) -> Option<&PassDetail>;
+}
+
+impl PassDetailled for Check {
+    fn pass_detail(&self) -> Option<&PassDetail> {
+        self.detail.as_ref()
+    }
+}
+
+/// The detail of one passed signature check
+///
+/// The key carries the wire form of the public key the check spoke
+/// for, the class carries the registry classification of the proof
+/// codec, and the leaf carries the one-time leaf position the check
+/// consumed for a stateful codec. A codec that carries no one-time
+/// state carries no leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassDetail {
+    /// the public key the passed check spoke for
+    pub key: Vec<u8>,
+    /// the registry classification of the proof codec
+    pub class: SchemeClass,
+    /// the one-time leaf position the check consumed
+    pub leaf: Option<u64>,
+}
+
+impl PassDetail {
+    /// the detail of a threshold pass: the class is the threshold class,
+    /// and the leaf comes from the check of the key
+    ///
+    /// The threshold pass of the run sets the class of the detail to
+    /// [`SchemeClass::Threshold`] alone: the threshold rule outranks the
+    /// classification of the slot codec.
+    #[must_use]
+    pub fn threshold(key: Vec<u8>, leaf: Option<u64>) -> Self {
+        Self {
+            key,
+            class: SchemeClass::Threshold,
+            leaf,
+        }
     }
 }
 
@@ -327,11 +410,12 @@ impl PlogProvider {
                 return Err(ProviderError::CodecDecode("combined message"));
             };
             if ms.message.as_slice() != expected {
-                return Ok(Check(false));
+                return Ok(Check::fail());
             }
         }
         if xeddsa::is_xeddsa_codec(algorithm) {
-            return Ok(Check(signature::crypto_verify(&public, &ms, message)?));
+            return signature::crypto_verify(&public, &ms, message)
+                .map(|passed| signed_check(passed, public_key, algorithm, None));
         }
         signature::reject_high_s(algorithm, &ms)?;
         if signature::is_stateful_codec(algorithm) {
@@ -345,10 +429,34 @@ impl PlogProvider {
                 ledger.rollback_leaf(public_key, leaf);
             }
             drop(ledger);
-            return result.map(Check);
+            return result.map(|passed| signed_check(passed, public_key, algorithm, Some(leaf)));
         }
-        Ok(Check(signature::crypto_verify(&public, &ms, message)?))
+        signature::crypto_verify(&public, &ms, message)
+            .map(|passed| signed_check(passed, public_key, algorithm, None))
     }
+}
+
+/// the check outcome of one signature check
+///
+/// A failed check carries no detail. A passed check carries the pass
+/// detail of the check: the wire form of the checked public key, the
+/// registry classification of the proof codec, and the one-time leaf
+/// the check consumed.
+fn signed_check(
+    passed: bool,
+    public_key: &[u8],
+    algorithm: multi_codec::Codec,
+    leaf: Option<u64>,
+) -> Check {
+    if !passed {
+        return Check::fail();
+    }
+    let class = suite_for_key_codec(algorithm).map_or(SchemeClass::SingleSigner, |row| row.class);
+    Check::pass(Some(PassDetail {
+        key: Vec::from(public_key),
+        class,
+        leaf,
+    }))
 }
 
 impl CryptoProvider for PlogProvider {
@@ -420,7 +528,11 @@ impl CryptoProvider for PlogProvider {
             return Err(ProviderError::UnknownHandle);
         };
         let opened = open_sealed(sealed, key)?;
-        Ok(Check(opened == expected))
+        Ok(if opened == expected {
+            Check::pass(None)
+        } else {
+            Check::fail()
+        })
     }
 
     fn check_combined_signature(
@@ -593,7 +705,11 @@ fn check_preimage(preimage: &[u8], digest: &[u8]) -> Result<Check, ProviderError
     let built = builder
         .try_build()
         .map_err(|e| ProviderError::Hash(e.to_string()))?;
-    Ok(Check(built.as_ref() == want.as_slice()))
+    Ok(if built.as_ref() == want.as_slice() {
+        Check::pass(None)
+    } else {
+        Check::fail()
+    })
 }
 
 /// the fixed output length of one served hash codec

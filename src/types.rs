@@ -4,6 +4,7 @@
 //! This module provides newtype wrappers around primitive types to ensure type safety
 //! and prevent accidental misuse of raw integers as sequence numbers or versions.
 
+use crate::provider::PassDetail;
 use crate::Lipmaa;
 use std::fmt;
 
@@ -213,6 +214,34 @@ impl CheckCount {
             Some(Self(self.0 + 1))
         }
     }
+}
+
+/// The pass of one verifier run
+///
+/// A pass carries the check count the run reached at its first passing
+/// plain check, and the detail of that check. The detail of a check
+/// names the public key the check spoke for, the scheme class of its
+/// proof codec, and the one-time leaf the check consumed. A check with
+/// no key material carries no detail, and the verification of an entry
+/// rejects an authorization pass with no detail.
+///
+/// # Examples
+///
+/// ```
+/// use provenance_log::{CheckCount, Pass};
+///
+/// let pass = Pass {
+///     count: CheckCount::new(0),
+///     detail: None,
+/// };
+/// assert_eq!(pass.count.as_u32(), 0);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pass {
+    /// the check count of the run at the passing check
+    pub count: CheckCount,
+    /// the detail of the passing check
+    pub detail: Option<PassDetail>,
 }
 
 /// One value of the interpreter stack of a run

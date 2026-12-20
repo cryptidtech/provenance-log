@@ -60,11 +60,13 @@ pub enum SuiteStatus {
 /// the scheme class a registry row classifies its codec into
 ///
 /// A single-signer codec binds its proof to one public key, and a
-/// threshold codec checks its proof over a t-of-n share set. Every row of
-/// this table classifies single-signer: a threshold codec enters through
-/// a site-local extension. The class feeds the winner rules of the
-/// provenance-log protocol, where the threshold class outranks the
-/// single-signer class.
+/// threshold codec checks its proof over a t-of-n share set. The rows
+/// of this table classify single-signer codecs: a threshold
+/// signature runs as the threshold check of the run over the
+/// single-signer slot codecs, and the pass detail of that run
+/// classifies itself into the threshold class. The class feeds the
+/// winner rules of the provenance-log protocol, where the threshold
+/// class outranks the single-signer class.
 #[derive(Clone, Copy, Debug, Hash, Ord, PartialOrd, PartialEq, Eq)]
 pub enum SchemeClass {
     /// the codec binds its proof to one public key

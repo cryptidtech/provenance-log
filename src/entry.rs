@@ -34,6 +34,7 @@ use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY, MAX_PROOFS_PER_ENTRY
 use crate::op::Op;
 use crate::pairs::Kvp;
 use crate::proof::Multiproof;
+use crate::provider::PassDetailled;
 use crate::transcripts;
 use crate::types::{SeqNo, Version};
 use core::cmp::Ordering;
@@ -698,13 +699,17 @@ impl Builder {
     /// Returns [`EntryError::MissingVlad`] when no VLAD is staged, the
     /// entry cap errors when a staged section exceeds its cap, and the
     /// evaluation errors of the prover runs through [`Error::Eval`].
-    pub fn try_build<C: CryptoProvider>(
+    pub fn try_build<C>(
         self,
         committed: &Kvp,
         proposed: &Kvp,
         provider: &C,
         inputs: &BuildInputs,
-    ) -> Result<Entry, Error> {
+    ) -> Result<Entry, Error>
+    where
+        C: CryptoProvider,
+        C::Check: PassDetailled,
+    {
         // resolve the staged body fields
         let version = self.version.unwrap_or(Version::CURRENT);
         if !version.is_supported() {
@@ -811,6 +816,12 @@ mod tests {
     impl Verdict for NullVerdict {
         fn passed(&self) -> bool {
             false
+        }
+    }
+
+    impl crate::provider::PassDetailled for NullVerdict {
+        fn pass_detail(&self) -> Option<&crate::provider::PassDetail> {
+            None
         }
     }
 

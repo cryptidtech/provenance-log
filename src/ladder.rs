@@ -37,6 +37,7 @@
 //! reused one-time position, and [`select_winner`] re-checks the
 //! positions against the log's committed record before any rung runs.
 
+use crate::log::ReportedEntry;
 use crate::pairs::OneTimePairs;
 use crate::provider::registry::SchemeClass;
 use crate::types::CheckCount;
@@ -59,6 +60,33 @@ pub struct Candidate {
     pub declared_key: Vec<u8>,
     /// the one-time leaf position the passed check consumed
     pub state_position: Option<u64>,
+}
+
+impl From<&ReportedEntry> for Candidate {
+    /// the ladder candidate of one reported entry
+    ///
+    /// The pass of the entry-authorization run decides the fields: the
+    /// count of the pass, the class, the key, and the leaf of the
+    /// detail of the passed check. The verification of an entry holds
+    /// the detail of an authorization pass to the single-signer and
+    /// threshold checks, so the fallback for a pass with no detail
+    /// names no verified competitor.
+    fn from(reported: &ReportedEntry) -> Self {
+        match &reported.pass.detail {
+            Some(detail) => Self {
+                check_count: reported.pass.count,
+                scheme_class: detail.class,
+                declared_key: detail.key.clone(),
+                state_position: detail.leaf,
+            },
+            None => Self {
+                check_count: reported.pass.count,
+                scheme_class: SchemeClass::SingleSigner,
+                declared_key: Vec::new(),
+                state_position: None,
+            },
+        }
+    }
 }
 
 /// the failures of the ladder

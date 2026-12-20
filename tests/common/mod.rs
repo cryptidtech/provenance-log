@@ -25,6 +25,7 @@ use provenance_log::node::{LockAddress, NodeKind, NodeUpdate};
 use provenance_log::op::Op;
 use provenance_log::pairs::Kvp;
 use provenance_log::proof::{Multiproof, Purpose};
+use provenance_log::provider::{PassDetail, PassDetailled};
 use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;
@@ -574,6 +575,12 @@ pub struct NullVerdict;
 impl multi_proof::Verdict for NullVerdict {
     fn passed(&self) -> bool {
         false
+    }
+}
+
+impl PassDetailled for NullVerdict {
+    fn pass_detail(&self) -> Option<&PassDetail> {
+        None
     }
 }
 

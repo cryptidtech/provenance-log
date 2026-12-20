@@ -32,7 +32,7 @@
 //!   instruction passes unchanged.
 //! - A `Verifier` vector runs `verify_lock` with no context path, so
 //!   the run takes the entry-authorization kind. `Pass{count}` compares
-//!   with `Ok(Some(CheckCount))` over `as_u32()`, `NoPass` compares
+//!   with the check count of `Ok(Some(Pass))`, `NoPass` compares
 //!   with `Ok(None)`, and an error kind maps to the one `EvalError`
 //!   variant below.
 //! - A `Prover` vector runs `prove` with no context path and the empty
@@ -107,8 +107,9 @@ use provenance_log::context::EvalError;
 use provenance_log::engine::PlogEngine;
 use provenance_log::node::LockAddress;
 use provenance_log::proof::{Family, Multiproof, Purpose};
+use provenance_log::provider::{PassDetail, PassDetailled};
 use provenance_log::transcripts::{prove, verify_lock, ENTRY_AUTHORIZATION_LOCK};
-use provenance_log::types::CheckCount;
+use provenance_log::types::Pass;
 use provenance_log::value::Value;
 use provenance_log::{Entry, Kvp};
 use std::cell::RefCell;
@@ -262,6 +263,12 @@ struct ScriptedVerdict(bool);
 impl Verdict for ScriptedVerdict {
     fn passed(&self) -> bool {
         self.0
+    }
+}
+
+impl PassDetailled for ScriptedVerdict {
+    fn pass_detail(&self) -> Option<&PassDetail> {
+        None
     }
 }
 
@@ -426,14 +433,14 @@ fn outcome_kind(vector: &Vector, why: &EvalError) -> ErrorKind {
 
 /// The outcome of one verifier run against the expectation of the
 /// vector.
-fn assert_verifier_outcome(vector: &Vector, outcome: Result<Option<CheckCount>, EvalError>) {
+fn assert_verifier_outcome(vector: &Vector, outcome: Result<Option<Pass>, EvalError>) {
     match &vector.expected {
         ExpectedOutcome::Pass { count } => {
             let passed = outcome.unwrap_or_else(|why| {
                 panic!("vector {} must pass instead of {why:?}", vector.name)
             });
             assert_eq!(
-                passed.map(|check| check.as_u32()),
+                passed.map(|pass| pass.count.as_u32()),
                 Some(*count),
                 "vector {} carries the check count",
                 vector.name,

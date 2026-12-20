@@ -41,7 +41,8 @@ use crate::key::Key;
 use crate::node::LockAddress;
 use crate::pairs::Kvp;
 use crate::proof::Multiproof;
-use crate::types::{CheckCount, StackValue};
+use crate::provider::{PassDetail, PassDetailled};
+use crate::types::{CheckCount, Pass, StackValue};
 use crate::value::Value;
 use multi_proof::{
     Context, CryptoProvider, Engine, MpcithInputs, PublicValue, Stack, StackError, Verdict,
@@ -67,15 +68,15 @@ const CTX_PROPOSED: &str = "/ctx/proposed";
 
 /// The outcome of one run of a transcript
 ///
-/// A verifier run returns [`EvalOutcome::Verified`]: the check count of a
-/// pass, or `None` when the run ends without one. A lock passes only when
-/// the value is `Some`. A prover run returns [`EvalOutcome::Proof`], the
-/// single final stack value.
+/// A verifier run returns [`EvalOutcome::Verified`]: the pass of the
+/// run at its first passing plain check, or `None` when the run ends
+/// without one. A lock passes only when the value is `Some`. A prover
+/// run returns [`EvalOutcome::Proof`], the single final stack value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EvalOutcome {
-    /// the check count of a verifier run, `None` when no check passed
-    Verified(Option<CheckCount>),
+    /// the pass of a verifier run, `None` when no check passed
+    Verified(Option<Pass>),
     /// the proof data of a prover run
     Proof(Vec<u8>),
 }
@@ -533,7 +534,7 @@ impl<'a, C> RunCore<'a, C> {
     }
 }
 
-impl<C: CryptoProvider> RunCore<'_, C> {
+impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
     /// pop one byte-string operand
     fn pop_bytes(&mut self, tag: u64) -> Result<Vec<u8>, EvalError> {
         match self
@@ -559,14 +560,28 @@ impl<C: CryptoProvider> RunCore<'_, C> {
     }
 
     /// the effect of one plain check result on the run
-    fn flow_check(&mut self, passed: bool) -> Result<Option<CheckCount>, EvalError> {
-        if passed {
-            let count = self.count;
-            self.stack
-                .push(StackValue::Success(count))
-                .map_err(|error| EvalError::StackViolation { error })?;
-            return Ok(Some(count));
+    fn flow_check(&mut self, check: &C::Check) -> Result<Option<Pass>, EvalError> {
+        if check.passed() {
+            return Ok(Some(self.record_pass(check.pass_detail().cloned())?));
         }
+        self.record_fail()?;
+        Ok(None)
+    }
+
+    /// the effect of one passed plain check on the run
+    ///
+    /// The run records the pass with the check count the run carries at
+    /// the check, and with the detail of the check that produced it.
+    fn record_pass(&mut self, detail: Option<PassDetail>) -> Result<Pass, EvalError> {
+        let count = self.count;
+        self.stack
+            .push(StackValue::Success(count))
+            .map_err(|error| EvalError::StackViolation { error })?;
+        Ok(Pass { count, detail })
+    }
+
+    /// the effect of one failed plain check on the run
+    fn record_fail(&mut self) -> Result<(), EvalError> {
         let next = self.count.increment().ok_or(EvalError::CheckCountCap {
             max: CheckCount::MAX.as_u32(),
         })?;
@@ -574,7 +589,7 @@ impl<C: CryptoProvider> RunCore<'_, C> {
         self.stack
             .push(StackValue::Failed)
             .map_err(|error| EvalError::StackViolation { error })?;
-        Ok(None)
+        Ok(())
     }
 
     /// the effect of one verify form result on the run
@@ -593,12 +608,19 @@ impl<C: CryptoProvider> RunCore<'_, C> {
     /// provider call runs for one. Two slots that carry the same key stop
     /// the run before any provider call. Each non-absent slot goes to the
     /// provider in slot order, and the check passes at the minimum.
+    /// run the slot checks of one threshold form and report the detail
+    /// of its pass
+    ///
+    /// The form passes when the slot checks of the non-empty signatures
+    /// reach the minimum. The detail of the pass carries the threshold
+    /// class, the lowest key that verified, and the one-time leaf of
+    /// that key.
     fn threshold(
         &mut self,
         minimum: ThresholdMinimum,
         signers: ThresholdSigners,
         tag: u64,
-    ) -> Result<bool, EvalError> {
+    ) -> Result<Option<PassDetail>, EvalError> {
         let mut slots: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(signers.get() as usize);
         for _ in 0..signers.get() {
             let key = self.pop_bytes(tag)?;
@@ -614,6 +636,7 @@ impl<C: CryptoProvider> RunCore<'_, C> {
             }
         }
         let mut passes = 0usize;
+        let mut detail: Option<PassDetail> = None;
         for (signature, key) in &slots {
             if signature.is_empty() {
                 continue;
@@ -624,16 +647,26 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                 .map_err(boxed)?;
             if check.passed() {
                 passes += 1;
+                let leaf = check.pass_detail().and_then(|found| found.leaf);
+                let found = PassDetail::threshold(key.clone(), leaf);
+                detail = Some(match detail {
+                    Some(current) if current.key <= found.key => current,
+                    _ => found,
+                });
             }
         }
-        Ok(passes >= usize::from(minimum.get()))
+        if passes >= usize::from(minimum.get()) {
+            Ok(detail)
+        } else {
+            Ok(None)
+        }
     }
 
     /// run the instructions of one transcript in order and report the pass
     fn run_instructions(
         &mut self,
         instructions: &[LockInstruction],
-    ) -> Result<Option<CheckCount>, EvalError> {
+    ) -> Result<Option<Pass>, EvalError> {
         for instruction in instructions.iter().copied() {
             let tag = instruction.tag();
             match instruction {
@@ -732,8 +765,8 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         .provider
                         .check_decapsulate(&sealed, &expected, &handle)
                         .map_err(boxed)?;
-                    if let Some(count) = self.flow_check(check.passed())? {
-                        return Ok(Some(count));
+                    if let Some(pass) = self.flow_check(&check)? {
+                        return Ok(Some(pass));
                     }
                 }
                 LockInstruction::CheckDecapsulateVerify => {
@@ -754,8 +787,8 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         .provider
                         .check_combined_signature(&signature, &expected_message, &public_key)
                         .map_err(boxed)?;
-                    if let Some(count) = self.flow_check(check.passed())? {
-                        return Ok(Some(count));
+                    if let Some(pass) = self.flow_check(&check)? {
+                        return Ok(Some(pass));
                     }
                 }
                 LockInstruction::CheckCombinedSignatureVerify => {
@@ -776,8 +809,8 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         .provider
                         .check_detached_signature(&[], &signature, &message, &public_key)
                         .map_err(boxed)?;
-                    if let Some(count) = self.flow_check(check.passed())? {
-                        return Ok(Some(count));
+                    if let Some(pass) = self.flow_check(&check)? {
+                        return Ok(Some(pass));
                     }
                 }
                 LockInstruction::CheckDetachedSignatureVerify => {
@@ -797,8 +830,8 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         .provider
                         .check_preimage(&preimage, &digest)
                         .map_err(boxed)?;
-                    if let Some(count) = self.flow_check(check.passed())? {
-                        return Ok(Some(count));
+                    if let Some(pass) = self.flow_check(&check)? {
+                        return Ok(Some(pass));
                     }
                 }
                 LockInstruction::CheckPreimageVerify => {
@@ -822,8 +855,8 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                         circuit_steps: &circuit_steps,
                     };
                     let check = self.provider.check_mpcith(&inputs).map_err(boxed)?;
-                    if let Some(count) = self.flow_check(check.passed())? {
-                        return Ok(Some(count));
+                    if let Some(pass) = self.flow_check(&check)? {
+                        return Ok(Some(pass));
                     }
                 }
                 LockInstruction::CheckMpcithVerify => {
@@ -847,13 +880,15 @@ impl<C: CryptoProvider> RunCore<'_, C> {
                     Self::flow_verify(left == right, tag)?;
                 }
                 LockInstruction::CheckThreshold(minimum, signers) => {
-                    let passed = self.threshold(minimum, signers, tag)?;
-                    if let Some(count) = self.flow_check(passed)? {
-                        return Ok(Some(count));
+                    let detail = self.threshold(minimum, signers, tag)?;
+                    if let Some(detail) = detail {
+                        let pass = self.record_pass(Some(detail))?;
+                        return Ok(Some(pass));
                     }
+                    self.record_fail()?;
                 }
                 LockInstruction::CheckThresholdVerify(minimum, signers) => {
-                    let passed = self.threshold(minimum, signers, tag)?;
+                    let passed = self.threshold(minimum, signers, tag)?.is_some();
                     Self::flow_verify(passed, tag)?;
                 }
             }
@@ -964,7 +999,7 @@ impl<'a, C> GenesisContext<'a, C> {
     }
 }
 
-impl<C: CryptoProvider> Context<PlogEngine> for GenesisContext<'_, C> {
+impl<C: CryptoProvider<Check: PassDetailled>> Context<PlogEngine> for GenesisContext<'_, C> {
     type Name = String;
     type Value = Vec<u8>;
 
@@ -1023,7 +1058,7 @@ impl<'a, C> EntryContext<'a, C> {
     }
 }
 
-impl<C: CryptoProvider> Context<PlogEngine> for EntryContext<'_, C> {
+impl<C: CryptoProvider<Check: PassDetailled>> Context<PlogEngine> for EntryContext<'_, C> {
     type Name = String;
     type Value = Vec<u8>;
 
@@ -1087,7 +1122,7 @@ impl<'a, C> KeyPublicationContext<'a, C> {
     }
 }
 
-impl<C: CryptoProvider> Context<PlogEngine> for KeyPublicationContext<'_, C> {
+impl<C: CryptoProvider<Check: PassDetailled>> Context<PlogEngine> for KeyPublicationContext<'_, C> {
     type Name = String;
     type Value = Vec<u8>;
 
@@ -1144,6 +1179,12 @@ mod tests {
     impl Verdict for PermissiveVerdict {
         fn passed(&self) -> bool {
             true
+        }
+    }
+
+    impl crate::provider::PassDetailled for PermissiveVerdict {
+        fn pass_detail(&self) -> Option<&crate::provider::PassDetail> {
+            None
         }
     }
 

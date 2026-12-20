@@ -48,11 +48,12 @@
 
 use crate::entry::{Entry, SIGIL};
 use crate::error::{EntryError, LogError, ProposalError};
+use crate::ladder::{select_winner, Candidate, LadderError};
 use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::Purpose;
 use crate::provider::PlogProvider;
 use crate::transcripts::{verify_genesis_lock, verify_lock};
-use crate::types::{CheckCount, Version};
+use crate::types::{CheckCount, Pass, Version};
 use multi_base::Base;
 use multi_codec::Codec;
 use multi_hash::Multihash;
@@ -70,7 +71,7 @@ pub type Entries = BTreeMap<Multihash, Entry>;
 
 /// the validation outcome of one entry of a replay
 ///
-/// The items of a verification pass carry the check count of the
+/// The items of a verification pass carry the pass of the
 /// entry-authorization run, the entry, the state the entry's ops leave,
 /// and the one-time positions the entry's runs consumed against the keys
 /// the runs declared. The state is a snapshot the item owns alone: the
@@ -79,6 +80,9 @@ pub type Entries = BTreeMap<Multihash, Entry>;
 pub struct ReportedEntry {
     /// the check count of the entry-authorization run
     pub count: CheckCount,
+    /// the pass of the entry-authorization run: the count and the detail
+    /// of the check that passed
+    pub pass: Pass,
     /// the entry the pass validated
     pub entry: Entry,
     /// the state the entry's ops leave behind
@@ -404,39 +408,10 @@ impl<'a> VerifyIter<'a> {
             .into());
         }
 
-        // the lipmaa link of an entry at a lipmaa position names the
-        // exact address of its target
-        if entry.seqno().is_lipmaa() {
-            let expected = entry.seqno().lipmaa();
-            let target = self
-                .entries
-                .iter()
-                .find(|(_, target)| target.seqno().as_u64() == expected.as_u64())
-                .map(|(_, target)| *target);
-            match target {
-                Some(target) => {
-                    if entry.lipmaa_bytes() != Vec::from(target.address()).as_slice() {
-                        return Err(LogError::InvalidLipmaaLink {
-                            seqno: entry.seqno().as_u64(),
-                            expected_target: expected.as_u64(),
-                            actual_link: None,
-                        }
-                        .into());
-                    }
-                }
-                None => {
-                    return Err(LogError::VerifyFailed {
-                        msg: format!(
-                            "the lipmaa target entry at seqno {} is not in the log",
-                            expected.as_u64()
-                        ),
-                        seqno: Some(entry.seqno().as_u64()),
-                        entry_link: Some(entry.address().clone()),
-                    }
-                    .into());
-                }
-            }
-        }
+        // the lipmaa rules of the chain: a link at a lipmaa position
+        // names the exact address of its target, and a link at a
+        // position that is not a lipmaa position is the null form
+        check_lipmaa(entry, &self.entries)?;
 
         // the proposed state: a copy of the replay state with the ops of
         // the entry applied, which the state rules of the store enforce
@@ -478,7 +453,8 @@ impl<'a> VerifyIter<'a> {
         self.previous_link = entry.address().clone();
         self.count += 1;
         Ok(ReportedEntry {
-            count: run.count,
+            count: run.pass.count,
+            pass: run.pass,
             entry: entry.clone(),
             state: proposed,
             consumed: run.consumed,
@@ -506,17 +482,18 @@ impl<'a> VerifyIter<'a> {
         // the ledger the runs thread, grown from the seed of the entry
         let mut ledger = seed.clone();
 
-        // the entry-authorization run
-        let counted = match &runs.authorization {
+        // the entry-authorization run, whose pass must carry the detail
+        // of the check that passed
+        let pass = match &runs.authorization {
             crate::proposal::RunAuthority::Authorization(lock) => {
                 let provider = run_provider(Purpose::EventAuthorization, &ledger);
-                let counted = verify_lock(lock, committed, proposed, entry, &provider, None)?;
+                let pass = verify_lock(lock, committed, proposed, entry, &provider, None)?;
                 ledger = provider.consumed_snapshot();
-                counted
+                pass
             }
             crate::proposal::RunAuthority::Genesis(lock, vlad_multisig) => {
                 let provider = run_provider(Purpose::EventAuthorization, &ledger);
-                let counted = verify_genesis_lock(
+                let pass = verify_genesis_lock(
                     lock,
                     vlad_multisig,
                     committed,
@@ -525,10 +502,10 @@ impl<'a> VerifyIter<'a> {
                     &provider,
                 )?;
                 ledger = provider.consumed_snapshot();
-                counted
+                pass
             }
         };
-        let count = pass_of(counted, "the entry-authorization lock", entry)?;
+        let pass = authorization_pass(pass, entry)?;
 
         // one leaf run per key-publishing op, over the lock the proposed
         // state binds at the path of the op
@@ -541,7 +518,8 @@ impl<'a> VerifyIter<'a> {
                 entry,
                 &provider,
                 Some(leaf.path.as_str()),
-            )?;
+            )?
+            .map(|pass| pass.count);
             ledger = provider.consumed_snapshot();
             pass_of(
                 counted,
@@ -556,21 +534,76 @@ impl<'a> VerifyIter<'a> {
 
         let consumed = consume_delta(&ledger, record_seed);
         Ok(EntryRun {
-            count,
+            pass,
             record: ledger,
             consumed,
         })
+    }
+
+    /// run the pass over the entries before one position
+    ///
+    /// The method drives `validate` over the prefix, and leaves the
+    /// replay state and the record the prefix holds for the fork rules:
+    /// the seed of the fork candidates carries none of the leaves the
+    /// entries at and after the fork position consumed. A failed entry
+    /// ends the call with the error.
+    ///
+    /// # Errors
+    ///
+    /// Reports the first replay failure of the prefix.
+    fn replay_to(&mut self, position: usize) -> Result<(), crate::Error> {
+        while self.count < position {
+            let (alleged_link, entry) = match self.entries.get(self.count) {
+                Some((alleged_link, entry)) => (alleged_link.clone(), *entry),
+                // the position is a count over the entries list, and a
+                // list the call grew past is the rejection of the call
+                None => return Err(LogError::InvalidSeqno.into()),
+            };
+            self.validate(&alleged_link, entry)?;
+        }
+        Ok(())
     }
 }
 
 /// the run outcome of one entry
 struct EntryRun {
-    /// the check count of the entry-authorization run
-    count: CheckCount,
+    /// the pass of the entry-authorization run
+    pass: Pass,
     /// the record the pass holds after the entry
     record: OneTimePairs,
     /// the positions the entry's runs consumed over the seed
     consumed: OneTimePairs,
+}
+
+/// the pass of one entry-authorization run, with the detail rule
+///
+/// A run that ends without a success rejects the entry, and a pass
+/// whose detail is none rejects the entry: the authorization of an
+/// entry must pass on a signature check or a threshold check, and the
+/// detail of the passed check names the key, the scheme class, and the
+/// one-time leaf the run spoke for. The leaf runs of the key
+/// publications keep the count-only handling, because no competitor of
+/// the ladder reads their detail.
+///
+/// # Errors
+///
+/// Reports [`LogError::VerifyFailed`] when the run ended without a
+/// success, and [`LogError::AuthorizationDetailMissing`] when the pass
+/// carried no check detail.
+fn authorization_pass(pass: Option<Pass>, entry: &Entry) -> Result<Pass, crate::Error> {
+    let pass = pass.ok_or_else(|| LogError::VerifyFailed {
+        msg: "the entry-authorization lock ended without a success".to_string(),
+        seqno: Some(entry.seqno().as_u64()),
+        entry_link: Some(entry.address().clone()),
+    })?;
+    if pass.detail.is_none() {
+        return Err(LogError::AuthorizationDetailMissing {
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into());
+    }
+    Ok(pass)
 }
 
 /// one provider for one lock run, seeded on the threaded ledger
@@ -612,6 +645,226 @@ fn consume_delta(after: &OneTimePairs, before: &OneTimePairs) -> OneTimePairs {
     delta
 }
 
+/// the byte form of the null link
+fn null_link() -> Vec<u8> {
+    Vec::from(&Multihash::default())
+}
+
+/// the lipmaa rules of one entry of a chain, shared by the pass and the
+/// fork candidates
+///
+/// At a lipmaa position, which the lipmaa hop computation of the crate
+/// alone names, the link names the exact address of its target, and at
+/// a position that is not a lipmaa position the link is the null form.
+///
+/// # Errors
+///
+/// Reports [`LogError::InvalidLipmaaLink`] for a link that names
+/// another target, [`LogError::VerifyFailed`] for a target the chain
+/// carries no entry of, and [`LogError::UnexpectedLipmaaLink`] for a
+/// link at a position that is not a lipmaa position.
+fn check_lipmaa(entry: &Entry, entries: &[(Multihash, &Entry)]) -> Result<(), crate::Error> {
+    if entry.seqno().is_lipmaa() {
+        let expected = entry.seqno().lipmaa();
+        let target = entries
+            .iter()
+            .find(|(_, target)| target.seqno().as_u64() == expected.as_u64())
+            .map(|(_, target)| *target);
+        match target {
+            Some(target) => {
+                if entry.lipmaa_bytes() != Vec::from(target.address()).as_slice() {
+                    return Err(LogError::InvalidLipmaaLink {
+                        seqno: entry.seqno().as_u64(),
+                        expected_target: expected.as_u64(),
+                        actual_link: None,
+                    }
+                    .into());
+                }
+            }
+            None => {
+                return Err(LogError::VerifyFailed {
+                    msg: format!(
+                        "the lipmaa target entry at seqno {} is not in the log",
+                        expected.as_u64()
+                    ),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                }
+                .into());
+            }
+        }
+    } else if entry.lipmaa_bytes() != null_link() {
+        return Err(LogError::UnexpectedLipmaaLink {
+            seqno: entry.seqno().as_u64(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// the committed state one fork position fixes
+struct ForkState {
+    /// the entry position of the fork in the pass order, which carries
+    /// none for a fork before the first entry
+    position: usize,
+    /// the replay state the entries before the fork leave, which the
+    /// candidates verify against
+    committed: Kvp,
+    /// the one-time record the entries before the fork leave, which the
+    /// candidates' runs seed from and none of the leaves the entries at
+    /// and after the fork consumed carry
+    seed: OneTimePairs,
+    /// the sequence number of the last entry before the fork
+    previous: u64,
+    /// the address form the candidates carry in their previous link
+    previous_link: Multihash,
+}
+
+/// the replay to the state one sequence number fixes
+///
+/// The pass runs the entries of the log before the sequence number and
+/// leaves the state, the record, and the chain fields the fork rules
+/// hold the candidates to: the seed is the record of the replay through
+/// the previous sequence number, and it carries none of the leaves the
+/// entries at and after the position consumed.
+///
+/// # Errors
+///
+/// Reports the first replay failure of the prefix.
+fn fork_state(log: &Log, seqno: u64) -> Result<ForkState, crate::Error> {
+    let mut pass = build_pass(log, None, None);
+    let position = pass
+        .entries
+        .partition_point(|(_, entry)| entry.seqno().as_u64() < seqno);
+    pass.replay_to(position)?;
+    let (previous, previous_link) = match position
+        .checked_sub(1)
+        .and_then(|last| pass.entries.get(last))
+    {
+        Some((link, entry)) => (entry.seqno().as_u64(), link.clone()),
+        None => (0, Multihash::default()),
+    };
+    Ok(ForkState {
+        position,
+        committed: pass.state.clone(),
+        seed: pass.record.clone(),
+        previous,
+        previous_link,
+    })
+}
+
+/// one verified competing entry of a fork
+struct ForkRun {
+    /// the reported entry the candidate's verification produced
+    reported: ReportedEntry,
+    /// the one-time record the candidate's replay holds, the seed of the
+    /// fork with the leaves the candidate's runs consumed
+    record: OneTimePairs,
+}
+
+/// the fail-closed validation of one competing entry of a fork
+///
+/// The candidate runs the entry verification of the pass over the state
+/// and the seed the fork position fixes: the identity of the log, the
+/// continuity against the previous sequence number, the previous link,
+/// and the lipmaa rules come first, then the lock runs over a fresh
+/// provider of the candidate alone. Seed and record seed are the same
+/// record, for there is no committed site seed in a fork: the seed
+/// carries none of the leaves the entries at and after the fork
+/// position consumed, and no state passes from one candidate to the
+/// next.
+///
+/// # Errors
+///
+/// Reports the rejections of the chain checks and the runs of the
+/// candidate.
+fn validate_fork_candidate(
+    entry: &Entry,
+    vlad_bytes: &[u8],
+    fork: &ForkState,
+    entries: &[(Multihash, &Entry)],
+) -> Result<ForkRun, crate::Error> {
+    // the log identity: the candidate identifies the log's own VLAD, in
+    // the canonical byte form of the VLAD
+    if entry.vlad_bytes() != vlad_bytes {
+        return Err(LogError::VerifyFailed {
+            msg: "the entry does not identify the VLAD of the log".to_string(),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into());
+    }
+
+    // the continuity: the candidate follows the last entry before the
+    // fork position, and before the first position the continuity rule
+    // is silent
+    if fork.position > 0 && entry.seqno().as_u64() != fork.previous + 1 {
+        return Err(LogError::InvalidSeqno.into());
+    }
+
+    // the previous link is the exact address of that entry, and the
+    // null link before the first position
+    if entry.prev_bytes() != Vec::from(&fork.previous_link).as_slice() {
+        return Err(LogError::VerifyFailed {
+            msg: format!(
+                "the previous link of the entry does not match the address of \
+                 the previous entry at seqno {}",
+                entry.seqno()
+            ),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into());
+    }
+
+    // the lipmaa rules of the chain, the rules the pass enforces
+    check_lipmaa(entry, entries)?;
+
+    // the proposed state, over the committed state the fork position
+    // leaves
+    let mut proposed = fork.committed.clone();
+    proposed
+        .apply_entry_ops(entry)
+        .map_err(|why| LogError::UpdateKvpFailed {
+            msg: why.to_string(),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        })?;
+
+    // the runs of the candidate over the seed of the fork position
+    let run = VerifyIter::run_entry(entry, &fork.committed, &proposed, &fork.seed, &fork.seed)?;
+    let EntryRun {
+        pass,
+        record,
+        consumed,
+    } = run;
+    let count = pass.count;
+    Ok(ForkRun {
+        reported: ReportedEntry {
+            count,
+            pass,
+            entry: entry.clone(),
+            state: proposed,
+            consumed,
+        },
+        record,
+    })
+}
+
+/// the entries of one log in pass order, with their alleged links
+///
+/// The map carries the entry links, whose order is content order, so
+/// the list sorts the entries by their sequence numbers.
+fn pass_entries(log: &Log) -> Vec<(Multihash, &Entry)> {
+    let mut entries: Vec<(Multihash, &Entry)> = log
+        .entries
+        .iter()
+        .map(|(link, entry)| (link.clone(), entry))
+        .collect();
+    entries.sort_by_key(|(_, entry)| entry.seqno().as_u64());
+    entries
+}
+
 /// build the verification pass over the entries of one log
 ///
 /// The entries sort by sequence number under a stable sort, so equal
@@ -623,12 +876,7 @@ fn build_pass<'a>(
     committed_seed: Option<&OneTimePairs>,
     appended: Option<&Entry>,
 ) -> VerifyIter<'a> {
-    let mut entries: Vec<(Multihash, &Entry)> = log
-        .entries
-        .iter()
-        .map(|(link, entry)| (link.clone(), entry))
-        .collect();
-    entries.sort_by_key(|(_, entry)| entry.seqno().as_u64());
+    let entries = pass_entries(log);
     let appended = appended.and_then(|appended| {
         entries
             .iter()
@@ -662,8 +910,8 @@ impl Log {
     ///
     /// The pass replays from an empty state and an empty ledger, and the
     /// site's committed record plays no role: every entry re-owns the
-    /// leaves its own runs consumed. Each item carries the check count
-    /// of the entry-authorization run, the entry, the state the entry's
+    /// leaves its own runs consumed. Each item carries the pass of the
+    /// entry-authorization run, the entry, the state the entry's
     /// ops leave, and the one-time positions the entry's runs consumed.
     /// The first failure ends the pass.
     pub fn verify(&self) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + '_ {
@@ -719,6 +967,201 @@ impl Log {
         record.merge(&committed_seed);
         self.consumed_one_time = record.export();
         Ok(())
+    }
+
+    /// resolve the winner of one fork competition
+    ///
+    /// The call requires that every candidate carries one sequence
+    /// number and one previous link, verifies every candidate against
+    /// the committed state before that sequence number, and reports the
+    /// call-order position of the winner the ladder picks. The
+    /// one-time rules of the fork hold: every candidate runs over its
+    /// own provider, the seed of every run is the record of the replay
+    /// through the previous sequence number, and the seed carries none
+    /// of the leaves the entries at and after the fork position
+    /// consumed. A candidate that fails one step of the entry
+    /// verification leaves the candidate list and the call continues:
+    /// the provider of the candidate alone rejects every leaf position
+    /// the seed already holds, so the leaf rule of `select_winner` ranks
+    /// the verified candidates under no reuse, and the comparison stays
+    /// a pure function of the candidates. A second call with the same
+    /// candidates reports the same winner.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`LadderError::NoCompetitor`] for an empty candidate
+    /// list, [`LogError::ForkCandidatesDisagree`] for candidates that
+    /// carry different sequence numbers or previous links, the first
+    /// replay failure of the log's own prefix, and
+    /// [`LogError::ForkUnresolvable`] when no candidate verified
+    /// against the committed state.
+    pub fn resolve_fork(&self, candidates: &[Entry]) -> Result<usize, crate::Error> {
+        // an empty competition is the rejection the ladder reports
+        if candidates.is_empty() {
+            return Err(LadderError::NoCompetitor.into());
+        }
+        // the fork rule: the candidates carry one sequence number and
+        // one previous link
+        let first = &candidates[0];
+        for candidate in candidates.iter().skip(1) {
+            if candidate.seqno() != first.seqno() {
+                return Err(LogError::ForkCandidatesDisagree {
+                    msg: "the candidates carry different sequence numbers".to_string(),
+                }
+                .into());
+            }
+            if candidate.prev_bytes() != first.prev_bytes() {
+                return Err(LogError::ForkCandidatesDisagree {
+                    msg: "the candidates carry different previous links".to_string(),
+                }
+                .into());
+            }
+        }
+
+        // the state, the record, and the chain fields the fork position
+        // fixes
+        let fork = fork_state(self, first.seqno().as_u64())?;
+        let vlad_bytes = self.vlad.encode_into();
+        let entries = pass_entries(self);
+
+        // the verified candidates, in call order, each over its own
+        // provider, and each with the seed of the fork position
+        let mut verified: Vec<(usize, ForkRun)> = Vec::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            if let Ok(run) = validate_fork_candidate(candidate, &vlad_bytes, &fork, &entries) {
+                verified.push((index, run));
+            }
+        }
+        if verified.is_empty() {
+            return Err(LogError::ForkUnresolvable {
+                msg: format!(
+                    "no candidate at seqno {} verified against the committed state",
+                    first.seqno()
+                ),
+            }
+            .into());
+        }
+
+        // the ladder over the verified candidates, with the record of
+        // the replay before the fork position
+        let ladder_candidates: Vec<Candidate> = verified
+            .iter()
+            .map(|(_, run)| Candidate::from(&run.reported))
+            .collect();
+        let winner = select_winner(&ladder_candidates, &fork.seed)?;
+        Ok(verified[winner].0)
+    }
+
+    /// try to replace the entry at the sequence number of one competing
+    /// entry
+    ///
+    /// The call verifies the log's own entry at the sequence number and
+    /// the competing entry against the one committed state before the
+    /// sequence number, with the one-time rules of the fork, and the
+    /// ladder compares the two: the log's own entry enters the ladder
+    /// first, and the reported flag is `false` when the log's own entry
+    /// wins the comparison over the competing entry, which a full tie
+    /// of the rungs keeps. When the competing entry wins, the call
+    /// replaces the entry at the sequence number, discards every later
+    /// entry of the log, advances the head link to the new entry, and
+    /// keeps the one-time leaves of every discarded entry in the site's
+    /// committed record, so a discarded entry cannot be appended again.
+    ///
+    /// A competing entry that fails one step of the entry verification
+    /// loses the comparison, and the call keeps the log unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`EntryError::InvalidVersion`] for an entry whose
+    /// version differs from the current entry version,
+    /// [`LogError::GenesisReplacement`] for a competing entry at the
+    /// genesis sequence number, [`LogError::InvalidSeqno`] for a
+    /// sequence number no entry of the log carries, and the replay
+    /// failure of the log or the committed record of the site.
+    pub fn try_replace(&mut self, entry: &Entry) -> Result<bool, crate::Error> {
+        // the log plays only its own current entry version
+        if entry.version() != Version::CURRENT {
+            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+        }
+        // the replace works at each sequence number after the genesis
+        // entry, which no competitor trades away
+        if entry.seqno().as_u64() == 0 {
+            return Err(LogError::GenesisReplacement.into());
+        }
+        // the site's committed record, in the canonical export form
+        let committed_seed = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
+            ProposalError::ConsumedState {
+                msg: why.to_string(),
+            }
+        })?;
+        // the one-time leaves every entry of the log consumed, which
+        // the site's record keeps when the replacement discards their
+        // entries
+        let mut old_record = OneTimePairs::new();
+        for item in self.verify() {
+            old_record.merge(&item?.consumed);
+        }
+
+        // the replay to the position, and the two verified competitors
+        let seqno = entry.seqno().as_u64();
+        let replacement = {
+            let fork = fork_state(self, seqno)?;
+            let vlad_bytes = self.vlad.encode_into();
+            let entries = pass_entries(self);
+            // the position names an entry of the log, or nothing takes
+            // its place
+            let own_entry = match entries.get(fork.position) {
+                Some((_, entry)) if entry.seqno().as_u64() == seqno => *entry,
+                _ => return Err(LogError::InvalidSeqno.into()),
+            };
+            // the log's own entry carries the same rules, and its
+            // replay failure is the replay failure of the log itself
+            let own = validate_fork_candidate(own_entry, &vlad_bytes, &fork, &entries)?;
+            let competitor = match validate_fork_candidate(entry, &vlad_bytes, &fork, &entries) {
+                Ok(run) => run,
+                // a candidate that does not verify leaves the list,
+                // and with no candidate to compare the log remains the
+                // same
+                Err(_) => return Ok(false),
+            };
+            // the ladder over the two verified competitors, with the
+            // record of the replay before the position
+            let ladder_candidates = [
+                Candidate::from(&own.reported),
+                Candidate::from(&competitor.reported),
+            ];
+            if select_winner(&ladder_candidates, &fork.seed)? == 0 {
+                None
+            } else {
+                Some(competitor)
+            }
+        };
+        let Some(replacement) = replacement else {
+            // the log's own entry wins the rule, and the log remains
+            return Ok(false);
+        };
+
+        // the commit: the entry takes its position, every later entry
+        // of the log leaves the map, the head link advances, and the
+        // site's committed record keeps the leaves of the discarded
+        // entries
+        let mut record = committed_seed;
+        record.merge(&old_record);
+        record.merge(&replacement.record);
+        self.consumed_one_time = record.export();
+        let later: Vec<Multihash> = self
+            .entries
+            .iter()
+            .filter(|(_, later)| later.seqno().as_u64() >= seqno)
+            .map(|(link, _)| link.clone())
+            .collect();
+        for link in later {
+            self.entries.remove(&link);
+        }
+        let link = entry.address().clone();
+        self.entries.insert(link.clone(), entry.clone());
+        self.head = link;
+        Ok(true)
     }
 }
 

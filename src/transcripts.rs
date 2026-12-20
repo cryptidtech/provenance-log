@@ -30,7 +30,8 @@ use crate::context::{EntryContext, EvalError, EvalOutcome, GenesisContext, KeyPu
 use crate::entry::Entry;
 use crate::pairs::Kvp;
 use crate::proof::{Family, Multiproof, Purpose};
-use crate::types::CheckCount;
+use crate::provider::PassDetailled;
+use crate::types::Pass;
 use multi_proof::{Builder, Context, CryptoProvider, PublicValue, Reference, Stack};
 use multi_transcript::{Instruction, TranscriptRole, ValueIndex};
 use std::sync::LazyLock;
@@ -272,7 +273,7 @@ pub fn genesis_lock(ephemeral_public_key: &[u8]) -> Multiproof {
 ///
 /// Returns [`EvalError`] for every unresolved reference, every stack
 /// violation, and every check that the interpreter rejects.
-pub fn prove<C: CryptoProvider>(
+pub fn prove<C>(
     lock: &Multiproof,
     committed: &Kvp,
     proposed: &Kvp,
@@ -280,7 +281,11 @@ pub fn prove<C: CryptoProvider>(
     provider: &C,
     context_path: Option<&str>,
     key_handle: &[u8],
-) -> Result<Vec<u8>, EvalError> {
+) -> Result<Vec<u8>, EvalError>
+where
+    C: CryptoProvider,
+    C::Check: PassDetailled,
+{
     let mut stack = Stack::new();
     let signer = Some(key_handle.to_vec());
     let outcome = if let Some(context_path) = context_path {
@@ -315,8 +320,8 @@ pub fn prove<C: CryptoProvider>(
     }
 }
 
-/// run the verifier transcript of one entry lock and return the check
-/// count of its pass
+/// run the verifier transcript of one entry lock and return the pass of
+/// its run
 ///
 /// A verifier run of the entry-authorization kind takes no context path,
 /// and a verifier run of the key-publication kind takes the name-path of
@@ -326,14 +331,18 @@ pub fn prove<C: CryptoProvider>(
 ///
 /// Returns [`EvalError`] for every unresolved reference, every stack
 /// violation, and every check that the interpreter rejects.
-pub fn verify_lock<C: CryptoProvider>(
+pub fn verify_lock<C>(
     entry_lock: &Multiproof,
     committed: &Kvp,
     proposed: &Kvp,
     entry: &Entry,
     provider: &C,
     context_path: Option<&str>,
-) -> Result<Option<CheckCount>, EvalError> {
+) -> Result<Option<Pass>, EvalError>
+where
+    C: CryptoProvider,
+    C::Check: PassDetailled,
+{
     let mut stack = Stack::new();
     let outcome = if let Some(context_path) = context_path {
         let mut context = KeyPublicationContext::new(
@@ -377,14 +386,18 @@ pub fn verify_lock<C: CryptoProvider>(
 ///
 /// Returns [`EvalError`] for every unresolved reference, every stack
 /// violation, and every check that the interpreter rejects.
-pub fn verify_genesis_lock<C: CryptoProvider>(
+pub fn verify_genesis_lock<C>(
     genesis: &Multiproof,
     vlad_multisig: &[u8],
     committed: &Kvp,
     proposed: &Kvp,
     entry: &Entry,
     provider: &C,
-) -> Result<Option<CheckCount>, EvalError> {
+) -> Result<Option<Pass>, EvalError>
+where
+    C: CryptoProvider,
+    C::Check: PassDetailled,
+{
     let mut stack = Stack::new();
     let mut context = GenesisContext::new(
         &mut stack,
