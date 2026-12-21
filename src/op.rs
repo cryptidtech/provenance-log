@@ -1,249 +1,281 @@
-// SPDX-License-Identifier: FSL-1.1
-use crate::{error::OpError, Error, Key, Value};
-use core::fmt;
-use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
+// SPDX-License-Identifier: Apache-2.0
 
-/// the identifiers for the operations performed on the namespace in each entry
+//! The ops of the name-value namespace
+//!
+//! An entry carries zero or more ops that mutate the name-value store:
+//! one [`Op::Update`] puts the value of the op at a name path, and one
+//! [`Op::Delete`] removes the value at a name path. The update on an
+//! existing path replaces the stored value, and the update on a missing
+//! path creates the value there. The create needs no parent node and no
+//! lock: the store holds names and values alone, and the folders of the
+//! namespace are the prefixes of the stored names.
+//!
+//! There is no in-memory wire record on an op: the entry that carries the
+//! op frames it in the canonical multiformats op frame, and the update op
+//! carries the shared frame of the value. The framing lives in
+//! `crate::serde::multiformats::op`. A tag outside the set rejects the
+//! decode, and the trailing octets of one op frame stay exposed to the
+//! sequential parse behind ([sequential parse](multi_trait::TryDecodeFrom)),
+//! where the caller rejects them on the entry level.
+
+use crate::error::OpError;
+use crate::key::Key;
+use crate::value::Value;
+use multi_trait::TryDecodeFrom;
+
+/// the id of one op: the wire tag of the op frame
+///
+/// The update op carries id `0`, and the delete op carries id `1`. The
+/// ids ascend in the acceptance order of the name-value store, and any
+/// other tag rejects the op decode.
 #[repr(u8)]
-#[derive(Clone, Default, Eq, Hash, Ord, PartialOrd, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OpId {
-    /// noop, no operation
-    #[default]
-    Noop,
-    /// delete the associated key from the key-value store
-    Delete,
-    /// update/create the associated key with the associated value
-    Update,
+    /// put the value of the op at the path
+    Update = 0,
+    /// delete the value at the path
+    Delete = 1,
 }
 
 impl OpId {
-    /// Get the numerical code for the operation id
-    pub fn code(&self) -> u8 {
-        self.clone().into()
+    /// the wire code of the op id
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
     }
 
-    /// convert the operation id to a str
-    pub fn as_str(&self) -> &str {
+    /// the name of the op id
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Noop => "noop",
-            Self::Delete => "delete",
             Self::Update => "update",
+            Self::Delete => "delete",
         }
     }
-}
 
-impl From<OpId> for u8 {
-    fn from(val: OpId) -> Self {
-        val as u8
-    }
-}
-
-impl From<&Op> for OpId {
-    fn from(op: &Op) -> Self {
-        match op {
-            Op::Noop(_) => Self::Noop,
-            Op::Delete(_) => Self::Delete,
-            Op::Update(_, _) => Self::Update,
-        }
-    }
-}
-
-impl TryFrom<u8> for OpId {
-    type Error = Error;
-
-    fn try_from(c: u8) -> Result<Self, Self::Error> {
-        match c {
-            0 => Ok(Self::Noop),
+    /// the op id of one wire code
+    ///
+    /// # Errors
+    ///
+    /// Reports [`OpError::InvalidOperationId`] when the code names no op
+    /// id of this version.
+    pub const fn try_from_code(code: u8) -> Result<Self, OpError> {
+        match code {
+            0 => Ok(Self::Update),
             1 => Ok(Self::Delete),
-            2 => Ok(Self::Update),
-            _ => Err(OpError::InvalidOperationId(c).into()),
+            _ => Err(OpError::InvalidOperationId(code)),
         }
     }
 }
 
-impl From<OpId> for Vec<u8> {
-    fn from(val: OpId) -> Self {
-        let v: u8 = val.into();
-        v.encode_into()
-    }
-}
-
-impl<'a> TryFrom<&'a [u8]> for OpId {
-    type Error = Error;
-
-    fn try_from(bytes: &'a [u8]) -> Result<Self, Error> {
-        let (id, _) = Self::try_decode_from(bytes)?;
-        Ok(id)
-    }
-}
-
-impl<'a> TryDecodeFrom<'a> for OpId {
-    type Error = Error;
-
-    fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        let (code, ptr) = u8::try_decode_from(bytes)?;
-        Ok((Self::try_from(code)?, ptr))
-    }
-}
-
-impl TryFrom<&str> for OpId {
-    type Error = Error;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        match s {
-            "noop" => Ok(Self::Noop),
-            "delete" => Ok(Self::Delete),
-            "update" => Ok(Self::Update),
-            _ => Err(OpError::InvalidOperationName(s.to_string()).into()),
-        }
-    }
-}
-
-impl fmt::Debug for OpId {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{} ('{}')", self.as_str(), self.code())
-    }
-}
-
-/// Operations performed on the virtual namespace
+/// the op of one entry: the put or the removal of one name and its value
 ///
-/// Each entry in a provenance log contains zero or more operations that modify the virtual
-/// key-value store. Operations are applied in order and affect authorization decisions.
-///
-/// # Operation Types
-///
-/// - **Noop**: No operation; used to trigger lock script evaluation without modifying state
-/// - **Delete**: Remove a key-value pair from the namespace
-/// - **Update**: Create or modify a key-value pair (idempotent)
-///
-/// # Authorization
-///
-/// Operations trigger lock script evaluation based on their key paths. A lock script at `/users/`
-/// will be evaluated for operations on `/users/alice`, `/users/bob/email`, etc.
-///
-/// # Examples
-///
-/// ```
-/// use provenance_log::{Op, Key, Value};
-///
-/// // Update a value
-/// let update = Op::Update(
-///     Key::try_from("/config/timeout").unwrap(),
-///     Value::Data(vec![0, 0, 0, 60]) // 60 seconds
-/// );
-///
-/// // Delete a value
-/// let delete = Op::Delete(Key::try_from("/temp/session").unwrap());
-///
-/// // Noop to trigger authorization check without changing state
-/// let noop = Op::Noop(Key::try_from("/admin/").unwrap());
-///
-/// // Get the key from any operation
-/// assert_eq!(update.path().to_string(), "/config/timeout");
-/// ```
-///
-/// # Thread Safety
-///
-/// `Op` is `Send + Sync` as it contains only `Key` and `Value`.
-#[derive(Clone, Eq, Hash, Ord, PartialOrd, PartialEq)]
+/// The update op puts the value it carries at the name path, and the
+/// delete op removes the name. The path getter reads the op path on both
+/// variants, and the value getter reads the value on the update variant
+/// alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// no operation
-    Noop(Key),
-    /// delete the value associated with the key
-    Delete(Key),
-    /// update/create the key value pair
+    /// put the value at the name path
     Update(Key, Value),
+    /// delete the value at the name path
+    Delete(Key),
 }
 
 impl Op {
-    /// get the key in the op
-    pub fn path(&self) -> Key {
+    /// the name path of the op
+    #[must_use]
+    pub const fn path(&self) -> &Key {
         match self {
-            Self::Noop(p) => p.clone(),
-            Self::Delete(p) => p.clone(),
-            Self::Update(p, _) => p.clone(),
+            Self::Update(path, _) => path,
+            Self::Delete(path) => path,
         }
     }
-}
 
-impl Default for Op {
-    fn default() -> Self {
-        Op::Noop(Key::default())
-    }
-}
-
-impl From<Op> for Vec<u8> {
-    fn from(val: Op) -> Self {
-        let mut v = Vec::default();
-        val.encode_into_buffer(&mut v);
-        v
-    }
-}
-
-impl EncodeIntoBuffer for Op {
-    fn encode_into_buffer(&self, output: &mut Vec<u8>) {
-        // add in the operation
-        u8::from(OpId::from(self)).encode_into_buffer(output);
+    /// the value of the update op, and nothing on a delete
+    #[must_use]
+    pub const fn value(&self) -> Option<&Value> {
         match self {
-            Op::Noop(key) => {
-                // add in the key string
-                key.encode_into_buffer(output);
-            }
-            Op::Delete(key) => {
-                // add in the key string
-                key.encode_into_buffer(output);
-            }
-            Op::Update(key, value) => {
-                // add in the key string
-                key.encode_into_buffer(output);
-                // add in the value data
-                value.encode_into_buffer(output);
-            }
+            Self::Update(_, value) => Some(value),
+            Self::Delete(_) => None,
         }
-    }
-}
-
-impl<'a> TryFrom<&'a [u8]> for Op {
-    type Error = Error;
-
-    fn try_from(bytes: &'a [u8]) -> Result<Self, Error> {
-        let (op, _) = Self::try_decode_from(bytes)?;
-        Ok(op)
     }
 }
 
 impl<'a> TryDecodeFrom<'a> for Op {
-    type Error = Error;
+    type Error = OpError;
 
+    /// The decoder reads the canonical multiformats op frame, whose tag
+    /// varuint opens the frame.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        // decode the operation id
-        let (id, ptr) = OpId::try_decode_from(bytes)?;
-        let (v, ptr) = match id {
-            OpId::Noop => {
-                let (key, ptr) = Key::try_decode_from(ptr)?;
-                (Self::Noop(key), ptr)
-            }
-            OpId::Delete => {
-                let (key, ptr) = Key::try_decode_from(ptr)?;
-                (Self::Delete(key), ptr)
-            }
-            OpId::Update => {
-                let (key, ptr) = Key::try_decode_from(ptr)?;
-                let (value, ptr) = Value::try_decode_from(ptr)?;
-                (Self::Update(key, value), ptr)
-            }
-        };
-        Ok((v, ptr))
+        crate::serde::multiformats::op::parse(bytes)
     }
 }
 
-impl fmt::Debug for Op {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let id = OpId::from(self);
-        match self {
-            Self::Noop(key) => write!(f, "{:?} - {}", id, key),
-            Self::Delete(key) => write!(f, "{:?} - {}", id, key),
-            Self::Update(key, value) => write!(f, "{:?} - {} => {:?}", id, key, value),
+#[cfg(test)]
+mod tests {
+    use super::{Op, OpId};
+    use crate::key::Key;
+    use crate::value::Value;
+
+    #[test]
+    fn test_op_ids() {
+        assert_eq!(OpId::Update.code(), 0);
+        assert_eq!(OpId::Delete.code(), 1);
+        assert_eq!(OpId::Update.as_str(), "update");
+        assert_eq!(OpId::Delete.as_str(), "delete");
+        assert_eq!(OpId::try_from_code(0).ok(), Some(OpId::Update));
+        assert_eq!(OpId::try_from_code(1).ok(), Some(OpId::Delete));
+        assert!(OpId::try_from_code(2).is_err());
+        assert!(OpId::try_from_code(255).is_err());
+    }
+
+    #[test]
+    fn test_op_path_and_value_accessors() {
+        let path = Key::try_from("/one".to_string()).unwrap();
+        let op = Op::Update(path.clone(), Value::Str("one".to_string()));
+        assert_eq!(op.path(), &path);
+        assert_eq!(op.value(), Some(&Value::Str("one".to_string())));
+
+        let delete = Op::Delete(path.clone());
+        assert_eq!(delete.path(), &path);
+        assert_eq!(delete.value(), None);
+    }
+
+    /// The round trip and the frame tests run on the multiformats
+    /// framing the op carries.
+    mod framing {
+        use super::Op;
+        use crate::key::Key;
+        use crate::value::Value;
+        use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
+
+        /// the varuint bytes of one small number, for the hand-built frames
+        fn varint(number: u8) -> Vec<u8> {
+            let mut out = Vec::new();
+            number.encode_into_buffer(&mut out);
+            out
+        }
+
+        /// the canonical value frame of one value
+        fn value_frame(value: &Value) -> Vec<u8> {
+            let mut frame = Vec::new();
+            value.encode_into_buffer(&mut frame);
+            frame
+        }
+
+        #[test]
+        fn test_op_round_trip() {
+            // a delete frame is the tag, the path envelope, and nothing else
+            let path = Key::try_from("/one".to_string()).unwrap();
+            let delete = Op::Delete(path.clone());
+            let frame = delete.encode_into();
+            let mut expected = vec![1u8];
+            path.encode_into_buffer(&mut expected);
+            assert_eq!(frame, expected);
+            let (decoded, rest) = Op::try_decode_from(frame.as_slice()).unwrap();
+            assert_eq!(decoded, delete);
+            assert_eq!(rest.len(), 0);
+
+            // the update frame appends the value envelope to the tag and path
+            for value in [
+                Value::Str("one".to_string()),
+                Value::Data(vec![0x01, 0x02]),
+                Value::Nil,
+            ] {
+                let op = Op::Update(path.clone(), value);
+                let frame = op.encode_into();
+                let (decoded, rest) = Op::try_decode_from(frame.as_slice()).unwrap();
+                assert_eq!(decoded, op);
+                assert_eq!(rest.len(), 0);
+            }
+        }
+
+        #[test]
+        fn test_op_frame_carries_tag_bytes() {
+            // the op tag is one varuint byte on the small ids
+            let path = Key::try_from("/one".to_string()).unwrap();
+            let frame = Op::Delete(path.clone()).encode_into();
+            assert_eq!(frame[0], 1);
+            let update = Op::Update(path, Value::Nil).encode_into();
+            assert_eq!(update[0], 0);
+        }
+
+        #[test]
+        fn test_op_value_envelope_frame() {
+            // the value envelope carries the canonical value frame: the id
+            // byte, the payload length, and the payload
+            let path = Key::try_from("/one".to_string()).unwrap();
+            let frame = Op::Update(path, Value::Str("one".to_string())).encode_into();
+            let mut expected = vec![0u8];
+            let path = Key::try_from("/one".to_string()).unwrap();
+            path.encode_into_buffer(&mut expected);
+            let value = value_frame(&Value::Str("one".to_string()));
+            value.len().encode_into_buffer(&mut expected);
+            expected.extend_from_slice(&value);
+            assert_eq!(frame, expected);
+        }
+
+        #[test]
+        fn test_op_decode_rejects() {
+            let path = Key::try_from("/one".to_string()).unwrap();
+
+            // no tag
+            assert!(Op::try_decode_from(&[][..]).is_err());
+            // the tag bytes of the old three-op model reject
+            assert!(Op::try_decode_from([2u8].as_slice()).is_err());
+            // a multibyte varuint tag outside the set rejects
+            let multibyte = varint(128);
+            assert!(Op::try_decode_from(multibyte.as_slice()).is_err());
+            // a truncation behind the tag rejects
+            assert!(Op::try_decode_from([1u8].as_slice()).is_err());
+            // a path envelope that claims more bytes than it carries rejects
+            let mut short_path = vec![1u8];
+            9u8.encode_into_buffer(&mut short_path);
+            short_path.push(b'/');
+            assert!(Op::try_decode_from(short_path.as_slice()).is_err());
+            // an update whose value envelope stops short rejects
+            let mut short_value = vec![0u8];
+            path.encode_into_buffer(&mut short_value);
+            9u8.encode_into_buffer(&mut short_value);
+            short_value.push(0x01);
+            assert!(Op::try_decode_from(short_value.as_slice()).is_err());
+            // an update whose value frame rejects rejects
+            let mut bad_value = vec![0u8];
+            path.encode_into_buffer(&mut bad_value);
+            1u8.encode_into_buffer(&mut bad_value);
+            9u8.encode_into_buffer(&mut bad_value);
+            bad_value.push(0x09);
+            assert!(Op::try_decode_from(bad_value.as_slice()).is_err());
+            // an update whose value frame carries trailing octets rejects
+            let mut trailing_value = vec![0u8];
+            path.encode_into_buffer(&mut trailing_value);
+            let value = value_frame(&Value::Str("one".to_string()));
+            let mut framed = value.clone();
+            framed.push(0x00);
+            framed.len().encode_into_buffer(&mut trailing_value);
+            trailing_value.extend_from_slice(&framed);
+            assert!(Op::try_decode_from(trailing_value.as_slice()).is_err());
+
+            // a path that does not parse as a key path rejects
+            let mut bad_path = vec![1u8];
+            // a key path with no root separator
+            b"one".to_vec().len().encode_into_buffer(&mut bad_path);
+            bad_path.extend_from_slice(b"one");
+            assert!(Op::try_decode_from(bad_path.as_slice()).is_err());
+        }
+
+        #[test]
+        fn test_op_decode_exposes_the_rest() {
+            // the trailing octets of a complete op frame stay exposed to the
+            // sequential parse behind the rest slice
+            let path = Key::try_from("/one".to_string()).unwrap();
+            let frame = Op::Delete(path).encode_into();
+            let mut framed = frame.clone();
+            framed.push(0xAA);
+            let (decoded, rest) = Op::try_decode_from(framed.as_slice()).unwrap();
+            assert!(matches!(decoded, Op::Delete(_)));
+            assert_eq!(rest, [0xAA]);
         }
     }
 }

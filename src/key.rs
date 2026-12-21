@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: FSL-1.1
-use crate::{error::KeyError, Error};
+// SPDX-License-Identifier: Apache-2.0
+use crate::{Error, error::KeyError};
 use multi_base::Base;
 use multi_trait::{EncodeIntoBuffer, TryDecodeFrom};
 use multi_util::{EncodingInfo, Varbytes};
@@ -16,8 +16,9 @@ pub const KEY_SEPARATOR: char = '/';
 /// - **Leaf** (value): No trailing `/` → `/foo/bar/baz`
 ///
 /// Branches identify namespaces that can contain other branches and leaves. Leaves identify
-/// individual values. This distinction is critical for authorization: lock scripts can be
-/// associated with branches to control all operations within that namespace.
+/// individual values. This distinction is critical for authorization: a path-scoped lock
+/// container associated with a branch governs the entries whose operations write within that
+/// namespace.
 ///
 /// # Path Structure
 ///

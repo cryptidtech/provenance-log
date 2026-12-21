@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 /// Trait for calculating Lipmaa numbers for unsigned integers
 pub trait Lipmaa {
     /// Tests if this is a number with a long lipmaa backlink

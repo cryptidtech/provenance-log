@@ -1,648 +1,2094 @@
-#![allow(
-    clippy::needless_collect,
-    clippy::unnecessary_wraps,
-    clippy::too_many_lines,
-    clippy::match_same_arms
-)]
 // SPDX-License-Identifier: Apache-2.0
-//! Integration tests for verification scenarios
+
+//! Integration tests for the verification flows
 //!
-//! This test suite covers:
-//! - Valid signature verification
-//! - Invalid signature rejection
-//! - Preimage verification
-//! - Lock script precedence rules
-//! - Check counter mechanism
+//! The suite covers the standing root binding over appended entries and
+//! the reported check counts, a foreign signer's rejection, the entry
+//! proof erasure, the canonical proof order, key replacement, the root
+//! binding that takes effect for the following entries, the published
+//! proof names of the genesis entry, the concurrent verification of one
+//! log, the entry links, the wire version patch, the direct run of a
+//! prover-less lock, the SHA3-512 sigil run of the entry context, the
+//! unresolved `signer` reference of a direct prover run, and the
+//! full-set rebind of an out-of-set verifier guard.
 
-use multi_cid::cid;
+#[path = "common/mod.rs"]
+mod common;
+
+use common::{
+    NullProvider, Signer, Site, append_entry_over, append_site_entry, build_entry, bytes_value,
+    custom_lock, custom_verifier, data_op, links_of, ml_dsa_key_of, next_seqno, public_bytes, push,
+    reference, stage_appended_entry, standing_inputs, stateful_key, value_op,
+};
+use multi_cid::Cid;
 use multi_codec::Codec;
-use multi_hash::mh;
-use multi_key::{EncodedMultikey, Multikey, ViewBuilder};
-use multi_vlad::{vlad, Vlad};
-use provenance_log::{entry, log, Key, Op, Script, SeqNo, Value, Version};
-use std::path::PathBuf;
+use multi_proof::{Builder, Context as _, FullSet, PublicValue, Stack};
+use multi_trait::EncodeInto as _;
+use multi_trait::Null as _;
+use multi_transcript::{Instruction, TranscriptRole, ValueIndex};
+use provenance_log::Log;
+use provenance_log::context::{EntryContext, EvalError, EvalOutcome};
+use provenance_log::engine::LockInstruction;
+use provenance_log::entry;
+use provenance_log::entry::BuildInputs;
+use provenance_log::entry::canonical_address;
+use provenance_log::error::{EntryError, Error, LogError, ProposalError};
+use provenance_log::lock::{
+    LockBinding, ProofName,
+    ProofNameError::{Empty, InvalidIndex, UnknownForm},
+};
+use provenance_log::node::LockAddress;
+use provenance_log::op::Op;
+use provenance_log::pairs::Kvp;
+use provenance_log::proof::{Family, Multiproof, Purpose};
+use provenance_log::proposal::gate;
+use provenance_log::provider::ProviderError;
+use provenance_log::types::{CheckCount, SeqNo, Version};
+use provenance_log::value::Value;
+use provenance_log::{Entry, Key, PlogEngine};
+use std::collections::BTreeMap;
 
-/// Helper function to load a WAST script from the examples directory
-fn load_script(path: &Key, file_name: &str) -> Script {
-    let mut pb = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    pb.push("examples/provenance-log/wast");
-    pb.push(file_name);
-    provenance_log::script::Builder::from_code_file(&pb)
-        .with_path(path)
-        .try_build()
-        .unwrap()
-}
-
-/// Helper function to create a test multikey
-fn create_test_key(_hint: &str) -> Multikey {
-    EncodedMultikey::try_from(
-        "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-    )
-    .unwrap()
-    .to_inner()
-}
-
-/// Helper function to create a test VLAD
-fn create_test_vlad(key: &Multikey) -> Vlad {
-    let wasm_bytes: Vec<u8> = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    vlad::Builder::default()
-        .with_signing_key(key)
-        .with_message(&wasm_bytes)
-        .try_build()
-        .unwrap()
-}
-
-/// Helper function to create an update op with a public key
-fn get_key_update_op(k: &str, key: &Multikey) -> Op {
-    let kcv = ViewBuilder::new(key).conv().build().unwrap();
-    let pk = kcv.to_public_key().unwrap();
-    Op::Update(k.try_into().unwrap(), Value::Data(pk.into()))
-}
-
-/// Helper function to create a hash update op
-fn get_hash_update_op(k: &str, preimage: &str) -> Op {
-    let mut hash_builder = mh::Builder::new(Codec::Sha3512)
-        .expect("SHA3-512 is a hashing codec, a builder for it should always be created");
-    hash_builder.update(preimage.as_bytes());
-    let mh = hash_builder.try_build().unwrap();
-    Op::Update(k.try_into().unwrap(), Value::Data(mh.into()))
+#[test]
+fn a_site_log_verifies_and_reports_its_flows() {
+    let mut site = Site::new();
+    let bindings = vec![site.root_binding.clone()];
+    let entry = append_site_entry(
+        &mut site,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        bindings,
+        Vec::new(),
+    );
+    // every check of the standing root binding rides its first check,
+    // and the first check of the site lock passes
+    let counts: Vec<CheckCount> = site
+        .log
+        .verify()
+        .map(|item| item.expect("the log verifies").count)
+        .collect();
+    assert_eq!(
+        counts,
+        vec![CheckCount::new(0), CheckCount::new(0)],
+        "the site root binding checks first and passes first",
+    );
+    // the last item carries the appended entry, the state its ops leave,
+    // and the one-time positions its runs consumed
+    let mut items: Vec<_> = site.log.verify().collect();
+    assert_eq!(items.len(), 2);
+    let last = items
+        .pop()
+        .expect("two entries")
+        .expect("the second entry verifies");
+    assert_eq!(last.entry, entry, "the last item is the appended entry");
+    assert_eq!(
+        last.state
+            .get_value(&"/notes/hello".try_into().expect("the path parses")),
+        Some(&Value::Str(String::from("hello"))),
+        "the state carries the op",
+    );
+    // the site keys carry no one-time leaves, so the runs of the site
+    // consume nothing
+    assert!(
+        last.consumed.is_empty(),
+        "no one-time leaf rides a stateless signer",
+    );
+    // the entry carries exactly its root binding, and the binding lock
+    // is the lock the site bound at the ceremony
+    assert_eq!(entry.locks().len(), 1);
+    let entry_lock = LockAddress::of_lock(entry.locks()[0].lock()).expect("the lock digests");
+    let site_lock = LockAddress::of_lock(&site.root_lock).expect("the site lock digests");
+    assert_eq!(entry_lock, site_lock, "the entry carries the site lock");
 }
 
 #[test]
-fn test_valid_signature_verification() {
-    let ephemeral = create_test_key("ephemeral");
-    let key = create_test_key("signing_key");
-    let vlad = create_test_vlad(&ephemeral);
+fn a_foreign_signer_rejects_the_append() {
+    let mut site = Site::new();
+    let committed = site.committed.clone();
+    // the staged entry signs under a foreign key, and the root binding
+    // lock checks the committed site key, so the replay rejects
+    let mut foreign = Signer::new(stateful_key());
+    let site_governing = vec![site.root_binding.clone()];
+    let inputs = standing_inputs(&foreign, site_governing.clone(), site_governing);
+    let entry = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &committed,
+        &[],
+        &inputs,
+        &mut foreign,
+    );
+    let before = site.log.entries.len();
+    let rejected = site.log.try_append(&entry);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the foreign signature rejects at replay: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    // the direct verifier run over the root binding lock with a provider
+    // that holds no key keeps the foreign proof from any passing check
+    let mut stack = Stack::new();
+    let run = EntryContext::new(
+        &mut stack,
+        &committed,
+        &committed,
+        &entry,
+        &site.root_lock,
+        &provenance_log::provider::PlogProvider::new(Purpose::EventAuthorization, Vec::new()),
+        TranscriptRole::Verifier,
+        None,
+    )
+    .and_then(|mut context| context.evaluate());
+    // the foreign signature rides a codec the committed key pairs not,
+    // and the provider reports the pairing before any check passes
+    assert!(
+        matches!(&run, Err(EvalError::Provider { .. })),
+        "the foreign proof passes no check: {run:?}",
+    );
+}
 
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
+#[test]
+fn the_erased_entry_proof_rejects_the_append() {
+    let mut site = Site::new();
+    // the staged entry rides the next sequence number without
+    // committing, so the replay of the erased variant is the caller's
+    // decision
+    let site_governing = vec![site.root_binding.clone()];
+    let inputs = standing_inputs(&site.signer, site_governing.clone(), site_governing);
+    let entry = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        &inputs,
+        &mut site.signer,
+    );
+    assert!(
+        entry.proof(&ProofName::entry()).is_some(),
+        "the proof carries"
+    );
+    // the erased wire drops the entry proof from the proofs map, and the
+    // decode of the erased wire loses the entry proof alone
+    let erased = entry.encode_without_proof(Some(&ProofName::entry()));
+    let decoded = Entry::try_from(erased.as_slice()).expect("the erased wire decodes");
+    assert!(
+        decoded.proof(&ProofName::entry()).is_none(),
+        "the proof erased",
+    );
+    assert_eq!(
+        decoded.proof_names().count(),
+        0,
+        "the entry carried one proof alone",
+    );
+    // the exact-proofs rule of the gate rejects the missing entry proof
+    let rejected = gate(&decoded, &site.committed, &[site.root_binding.clone()]);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Proposal(ProposalError::MissingProof { name }))
+                if name == "entry",
+        ),
+        "the erased proof rejects at the gate: {rejected:?}",
+    );
+    // and the replay of the log over the erased entry rejects: the
+    // verifier transcript reads `/proofs/entry` from an empty proof map
+    let rejected = site.log.try_append(&decoded);
+    assert!(rejected.is_err(), "the erased entry rejects: {rejected:?}");
+}
 
-    // Create entry with valid signature
-    let entry = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &ephemeral))
-        .add_op(&get_key_update_op("/keys/primary", &key))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&ephemeral).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create log
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&entry)
-        .try_build()
-        .unwrap();
-
-    // Verify the log
-    let mut verify_count = 0;
-    for result in log.verify() {
-        assert!(
-            result.is_ok(),
-            "Verification should succeed with valid signature"
+#[test]
+fn the_wire_rejects_an_out_of_order_proof_list() {
+    let mut site = Site::new();
+    // one entry with the entry proof and one possession proof: the map
+    // carries the names in ascending order
+    let fresh = ml_dsa_key_of(33);
+    let fresh_public = public_bytes(&fresh);
+    site.signer.add_key(fresh);
+    let bindings = vec![site.root_binding.clone()];
+    let entry = append_site_entry(
+        &mut site,
+        &[data_op("/keys/relay", &fresh_public)],
+        bindings,
+        Vec::from([Some(fresh_public)]),
+    );
+    let names: Vec<&str> = entry.proof_names().map(ProofName::as_str).collect();
+    assert_eq!(
+        names,
+        vec!["entry", "op/0/possession"],
+        "the ascending map order",
+    );
+    // the canonical wire digests into the address, and one replay of the
+    // wire decodes to the same entry bytes
+    let canonical = entry.encode_canonical();
+    let replayed = Entry::try_from(canonical.as_slice()).expect("the canonical wire decodes");
+    assert_eq!(replayed, entry);
+    assert_eq!(
+        canonical_address(&canonical).expect("the address digests"),
+        *entry.address(),
+        "the address digests the canonical bytes",
+    );
+    // the same two proofs in one reversed wire list reject with the
+    // unordered-proofs rule: the wire order is canonical
+    let proofs: Vec<(&ProofName, &[u8])> = entry.proofs().collect();
+    let mut reversed = entry.encode_body();
+    reversed.extend(
+        u64::try_from(proofs.len())
+            .expect("the count fits")
+            .encode_into(),
+    );
+    for (name, bytes) in proofs.iter().rev() {
+        reversed.extend(
+            u64::try_from(name.as_str().len())
+                .expect("the name length fits")
+                .encode_into(),
         );
-        verify_count += 1;
+        reversed.extend_from_slice(name.as_str().as_bytes());
+        reversed.extend(
+            u64::try_from(bytes.len())
+                .expect("the byte length fits")
+                .encode_into(),
+        );
+        reversed.extend_from_slice(bytes);
     }
-    assert_eq!(verify_count, 1, "Should verify exactly one entry");
+    let rejected = Entry::try_from(reversed.as_slice());
+    assert!(
+        matches!(rejected, Err(Error::Entry(EntryError::UnorderedProofs))),
+        "the reversed proof list rejects: {rejected:?}",
+    );
 }
 
 #[test]
-fn test_invalid_signature_rejection() {
-    let ephemeral = create_test_key("ephemeral");
-    let wrong_key = EncodedMultikey::try_from(
-        "fba2480260874657374206b6579010120d784f92e18bdba433b8b0f6cbf140bc9629ff607a59997357b40d22c3883a3b8"
+fn key_replacement_publishes_and_keeps_the_standing_authorization() {
+    let mut site = Site::new();
+    let fresh = ml_dsa_key_of(33);
+    let fresh_public = public_bytes(&fresh);
+    // the signer admits the fresh key, so the build proves the
+    // possession of the key it publishes
+    site.signer.add_key(fresh);
+    let bindings = vec![site.root_binding.clone()];
+    let _appended = append_site_entry(
+        &mut site,
+        &[data_op("/keys/primary", &fresh_public.clone())],
+        bindings,
+        Vec::from([Some(fresh_public.clone())]),
+    );
+    assert_eq!(
+        site.committed
+            .get_value(&"/keys/primary".try_into().expect("the path parses")),
+        Some(&Value::Data(fresh_public)),
+        "the committed primary holds the replacement",
+    );
+    // a signature of a key the root binding lock knows not fails every
+    // check of the verifier, so its append rejects
+    let outsider = Signer::new(stateful_key());
+    let site_governing = vec![site.root_binding.clone()];
+    let inputs = standing_inputs(&outsider, site_governing.clone(), site_governing);
+    let mut staging = Signer::new(outsider.key().clone());
+    let rejected_entry = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[],
+        &inputs,
+        &mut staging,
+    );
+    let rejected = site.log.try_append(&rejected_entry);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the unpublished key's signature rejects: {rejected:?}",
+    );
+    // the standing authorization of the root binding rides the fixed
+    // key bytes the lock carries, so the next appends sign under the
+    // site signer's first member over the replaced primary
+    let bindings = vec![site.root_binding.clone()];
+    let _next = append_site_entry(
+        &mut site,
+        &[value_op("/notes/after", Value::Str(String::from("after")))],
+        bindings,
+        Vec::new(),
+    );
+    let counts: Vec<CheckCount> = site
+        .log
+        .verify()
+        .map(|item| item.expect("the log verifies").count)
+        .collect();
+    assert_eq!(counts, vec![CheckCount::new(0); 3], "the appends verify");
+}
+
+/// the event-authorization lock whose two checks read the recovery key
+/// first and the primary key second
+///
+/// The verifier folds the entry proof and the message into the squeeze
+/// label the way the standing locks do, copies the challenge for both
+/// checks, and checks the detached signature against the state key the
+/// reference names. The prover repeats the fold and the squeeze and
+/// signs with the key the relative name `signer` names.
+#[must_use]
+fn two_path_lock() -> Multiproof {
+    custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            reference("/proofs/entry"),
+            bytes_value(b"entry"),
+            reference("/entry"),
+            bytes_value(b"sign-message"),
+            reference("/keys/recovery"),
+            reference("/keys/primary"),
+            reference("signer"),
+        ],
+        vec![
+            push(1),
+            push(2),
+            push(3),
+            LockInstruction::Absorb,
+            push(4),
+            LockInstruction::Squeeze,
+            LockInstruction::Over,
+            LockInstruction::Over,
+            push(5),
+            LockInstruction::CheckDetachedSignature,
+            LockInstruction::Pop,
+            push(6),
+            LockInstruction::CheckDetachedSignature,
+        ],
+        vec![
+            push(2),
+            push(3),
+            LockInstruction::Absorb,
+            push(4),
+            LockInstruction::Squeeze,
+            push(7),
+            LockInstruction::Sign,
+        ],
     )
-    .unwrap()
-    .to_inner();
-    let vlad = create_test_vlad(&ephemeral);
+}
 
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    // Create entry with INVALID signature (signed with wrong key)
-    let entry = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &ephemeral))
-        .add_op(&get_key_update_op("/keys/primary", &ephemeral))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            // Sign with WRONG key
-            let sv = ViewBuilder::new(&wrong_key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create log
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&entry)
-        .try_build()
-        .unwrap();
-
-    // Verify the log - should fail
-    // The test will fail because the signature was created with wrong_key but
-    // the entry still has ephemeral key in /ephemeral, so verification checks
-    // against the wrong signature.
-    let mut found_error = false;
-    for result in log.verify() {
-        if result.is_err() {
-            found_error = true;
-            break;
-        }
-    }
-    assert!(
-        found_error,
-        "Verification should fail with invalid signature"
+#[test]
+fn a_new_root_binding_takes_effect_for_the_following_entries() {
+    // the first entry swaps the root binding to the two-path lock and
+    // publishes the fresh recovery key, under the genesis root binding
+    let mut site = Site::new();
+    let fresh_recovery = ml_dsa_key_of(44);
+    let fresh_recovery_public = public_bytes(&fresh_recovery);
+    site.signer.add_key(fresh_recovery.clone());
+    let two_path = two_path_lock();
+    let bindings =
+        vec![LockBinding::new(Key::default(), two_path.clone()).expect("the root binds")];
+    let _swap = append_site_entry(
+        &mut site,
+        &[data_op("/keys/recovery", &fresh_recovery_public)],
+        bindings,
+        Vec::from([Some(fresh_recovery_public)]),
+    );
+    // the swap-entry itself still rides the genesis root binding: one
+    // lock, first check, count zero
+    let counts: Vec<CheckCount> = site
+        .log
+        .verify()
+        .map(|item| item.expect("the log verifies").count)
+        .collect();
+    assert_eq!(
+        counts,
+        vec![CheckCount::new(0), CheckCount::new(0)],
+        "the swap entry rides the genesis root binding",
+    );
+    // the next entry signs under the primary, whose check the two-path
+    // lock reads second: the pass counts the failed first check
+    let mut primary = Signer::with_keys(vec![site.signer.key().clone()]);
+    let site_governing =
+        vec![LockBinding::new(Key::default(), two_path.clone()).expect("the root binds")];
+    let inputs = BuildInputs {
+        authorization_lock: two_path.clone(),
+        authorization_signer: public_bytes(primary.key()),
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let _primary_entry = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[],
+        &inputs,
+        &mut primary,
+    );
+    // the next entry signs under the fresh recovery, whose check the
+    // two-path lock reads first
+    let mut recovery = Signer::with_keys(vec![fresh_recovery.clone()]);
+    let site_governing =
+        vec![LockBinding::new(Key::default(), two_path.clone()).expect("the root binds")];
+    let inputs = BuildInputs {
+        authorization_lock: two_path,
+        authorization_signer: public_bytes(&fresh_recovery),
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let _recovered_entry = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[],
+        &inputs,
+        &mut recovery,
+    );
+    let counts: Vec<CheckCount> = site
+        .log
+        .verify()
+        .map(|item| item.expect("the log verifies").count)
+        .collect();
+    assert_eq!(
+        counts,
+        vec![
+            CheckCount::new(0),
+            CheckCount::new(0),
+            CheckCount::new(1),
+            CheckCount::new(0),
+        ],
+        "the two-path lock orders the check counts over the state keys",
     );
 }
 
 #[test]
-fn test_preimage_verification() {
-    let preimage = "for great justice";
-
-    // Create a signing key for the VLAD
-    let signing_key = create_test_key("preimage_vlad");
-    let wasm_bytes: Vec<u8> = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-
-    let vlad = vlad::Builder::default()
-        .with_signing_key(&signing_key)
-        .with_message(&wasm_bytes)
-        .try_build()
-        .unwrap();
-
-    // Build a cid for Script::Cid
-    let mut hash_builder = mh::Builder::new(Codec::Sha3512)
-        .expect("SHA3-512 is a hashing codec, a builder for it should always be created");
-    hash_builder.update(b"for great justice, move every zig!");
-    let cid = cid::Builder::new(Codec::Cidv1)
-        .with_target_codec(Codec::DagCbor)
-        .with_hash(&hash_builder.try_build().unwrap())
-        .try_build()
-        .unwrap();
-
-    // Use Script::Cid for preimage verification
-    let script = Script::Cid(Key::default(), cid);
-
-    // Create entry with preimage proof (VLAD bytes)
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .add_lock(&script)
-        .with_unlock(&script)
-        .add_op(&get_hash_update_op("/hash", preimage))
-        .try_build(|e| {
-            let vlad_bytes: Vec<u8> = e.vlad().into();
-            Ok(std::collections::BTreeMap::from([(
-                "primary".to_string(),
-                vlad_bytes,
-            )]))
-        })
-        .unwrap();
-
-    // Verify the entry was created successfully with Script::Cid and VLAD proof
-    assert_eq!(entry.seqno(), SeqNo::FIRST);
-
-    // The entry should have operations
-    let mut op_count = 0;
-    for _op in entry.ops() {
-        op_count += 1;
-    }
-    assert_eq!(op_count, 1, "Should have one hash update operation");
-}
-
-#[test]
-fn test_invalid_preimage_rejection() {
-    let correct_preimage = "for great justice";
-    let wrong_preimage = "wrong preimage";
-
-    // Create a signing key for the VLAD
-    let signing_key = create_test_key("preimage_reject_vlad");
-    let wasm_bytes: Vec<u8> = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-
-    let vlad = vlad::Builder::default()
-        .with_signing_key(&signing_key)
-        .with_message(&wasm_bytes)
-        .try_build()
-        .unwrap();
-
-    // Build a cid for Script::Cid
-    let mut hash_builder = mh::Builder::new(Codec::Sha3512)
-        .expect("SHA3-512 is a hashing codec, a builder for it should always be created");
-    hash_builder.update(b"for great justice, move every zig!");
-    let cid = cid::Builder::new(Codec::Cidv1)
-        .with_target_codec(Codec::DagCbor)
-        .with_hash(&hash_builder.try_build().unwrap())
-        .try_build()
-        .unwrap();
-
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-
-    let script = Script::Cid(Key::default(), cid);
-
-    // Create entry with CORRECT hash but WRONG preimage as proof
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .add_lock(&script)
-        .with_unlock(&script)
-        .add_op(&get_hash_update_op("/hash", correct_preimage))
-        .try_build(|_| {
-            Ok(std::collections::BTreeMap::from([(
-                "primary".to_string(),
-                wrong_preimage.as_bytes().to_vec(),
-            )]))
-        })
-        .unwrap();
-
-    // Create log
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&entry)
-        .try_build()
-        .unwrap();
-
-    // Verify the log - should fail
-    let mut found_error = false;
-    for result in log.verify() {
-        if result.is_err() {
-            found_error = true;
-            break;
-        }
-    }
+fn the_genesis_entry_carries_exactly_its_published_proofs() {
+    let site = Site::new();
+    // the genesis runs the VLAD's genesis lock, whose root binding the
+    // entry carries at `/`, and the possession proofs of the published
+    // keys
+    assert!(site.log.entries[&site.log.foot].is_genesis());
+    let genesis = &site.log.entries[&site.log.foot];
+    assert_eq!(genesis.locks().len(), 1);
+    assert_eq!(
+        genesis.locks()[0].lock().encode(),
+        site.root_lock.encode(),
+        "the genesis carries the root binding of the genesis lock",
+    );
+    let names: Vec<&str> = genesis.proof_names().map(ProofName::as_str).collect();
+    assert_eq!(
+        names,
+        vec!["entry", "op/0/possession", "op/1/possession"],
+        "the possession proofs of the published keys ride their op indices",
+    );
+    // the root binding of the genesis entry is the genesis lock the VLAD
+    // carries as its message: the compare the gate holds a genesis
+    // binding list to
+    assert_eq!(
+        genesis.locks()[0].path(),
+        &Key::default(),
+        "the binding rides the root path",
+    );
+    // and the committed state publishes both keys
     assert!(
-        found_error,
-        "Verification should fail with invalid preimage"
+        site.committed
+            .get_value(&"/keys/primary".try_into().expect("the path parses"))
+            .is_some(),
+    );
+    assert!(
+        site.committed
+            .get_value(&"/keys/recovery".try_into().expect("the path parses"))
+            .is_some(),
     );
 }
 
 #[test]
-fn test_lock_script_precedence() {
-    let key1 = create_test_key("key1");
-    let _key2 = create_test_key("key2");
-    let vlad = create_test_vlad(&key1);
+fn the_concurrent_verification_of_one_log_is_deterministic() {
+    let site = Site::new();
+    let counts: Vec<CheckCount> = site
+        .log
+        .verify()
+        .map(|item| item.expect("the log verifies").count)
+        .collect();
+    let shared = std::sync::Arc::new(site.log);
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let log = std::sync::Arc::clone(&shared);
+            std::thread::spawn(move || {
+                log.verify()
+                    .map(|item| item.expect("the concurrent pass verifies").count)
+                    .collect::<Vec<CheckCount>>()
+            })
+        })
+        .collect();
+    for handle in handles {
+        assert_eq!(
+            handle.join().expect("the thread runs"),
+            counts,
+            "every concurrent pass agrees",
+        );
+    }
+}
 
-    // Load scripts
-    let _first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
+#[test]
+fn an_appended_entry_links_the_head_and_advances_it() {
+    let site = Site::new();
+    let seqno = next_seqno(&site.log);
+    let links = links_of(&site.log, seqno);
+    let prev_wire = links.0.encode_into();
+    let lipmaa_wire = links.1.encode_into();
+    let null_wire = Cid::null().encode_into();
+    let governing = vec![site.root_binding.clone()];
+    let inputs = standing_inputs(&site.signer, governing.clone(), governing);
+    let (entry, _proposed) = build_entry(
+        &site.vlad,
+        &site.committed,
+        seqno,
+        &links.0,
+        &links.1,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        &inputs,
+        &mut site.signer.clone(),
+    );
+    // the previous link is the head of the log before the append
+    assert_eq!(
+        entry.prev().encode_into().as_slice(),
+        prev_wire.as_slice(),
+        "the head link"
+    );
+    // the lipmaa link rides the lipmaa position of the sequence number,
+    // and stays null elsewhere
+    if seqno.is_lipmaa() {
+        assert_eq!(
+            entry.lipmaa().encode_into().as_slice(),
+            lipmaa_wire.as_slice(),
+            "the backlink"
+        );
+    } else {
+        assert_eq!(
+            entry.lipmaa().encode_into().as_slice(),
+            null_wire.as_slice(),
+            "the null link"
+        );
+    }
+    let mut log = site.log;
+    log.try_append(&entry).expect("the entry appends");
+    assert_eq!(log.head, *entry.address(), "the head advanced");
+    assert_eq!(&log.foot, log.iter().next().expect("one entry").address());
+}
 
-    // Create a CID for an alternate lock script
-    let mut hash_builder = mh::Builder::new(Codec::Sha2256)
-        .expect("SHA2-256 is a hashing codec, a builder for it should always be created");
-    hash_builder.update(b"lock script 1");
-    let cid1 = cid::Builder::new(Codec::Cidv1)
-        .with_target_codec(Codec::DagCbor)
-        .with_hash(&hash_builder.try_build().unwrap())
+#[test]
+fn the_wire_version_patch_of_one_entry_rejects() {
+    let site = Site::new();
+    let governing = vec![site.root_binding.clone()];
+    let inputs = standing_inputs(&site.signer, governing.clone(), governing);
+    let (entry, _proposed) = build_entry(
+        &site.vlad,
+        &site.committed,
+        SeqNo::FIRST,
+        &Cid::null(),
+        &Cid::null(),
+        &[],
+        &inputs,
+        &mut site.signer.clone(),
+    );
+    assert_eq!(entry.version(), Version::CURRENT);
+    // the version field of the wire sits behind the two-byte sigil
+    // varuint of 0x1209, so one patched byte makes an unsupported version
+    let mut wired = entry.encode_canonical();
+    wired[2] = 2;
+    let rejected = Entry::try_from(wired.as_slice());
+    assert!(
+        matches!(rejected, Err(Error::Entry(EntryError::InvalidVersion(2)))),
+        "the patched version rejects: {rejected:?}",
+    );
+}
+
+#[test]
+fn a_lock_without_a_prover_rejects_the_proof_run() {
+    let mut site = Site::new();
+    // the verifier-only container is a valid lock: the direct verifier
+    // run over the genesis entry checks the proof at the committed
+    // state key and passes
+    let lock = custom_verifier(
+        Purpose::EventAuthorization,
+        vec![
+            reference("/proofs/entry"),
+            bytes_value(b"entry"),
+            reference("/entry"),
+            bytes_value(b"sign-message"),
+            reference("/keys/primary"),
+        ],
+        vec![
+            push(1),
+            push(2),
+            push(3),
+            LockInstruction::Absorb,
+            push(4),
+            LockInstruction::Squeeze,
+            push(5),
+            LockInstruction::CheckDetachedSignature,
+        ],
+    );
+    let genesis = &site.log.entries[&site.log.foot];
+    let committed = site.committed.clone();
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    let mut stack = Stack::new();
+    let checked = EntryContext::new(
+        &mut stack,
+        &committed,
+        &committed,
+        genesis,
+        &lock,
+        &provider,
+        TranscriptRole::Verifier,
+        None,
+    )
+    .and_then(|mut context| context.evaluate());
+    // the check passes at its first check, and the pass rides the
+    // detail of the check: read the count over the full pass
+    let checked = checked.expect("the verifier-only lock verifies");
+    let EvalOutcome::Verified(pass) = checked else {
+        panic!("the verifier-only lock verifies: {checked:?}");
+    };
+    assert_eq!(
+        pass.map(|item| item.count),
+        Some(CheckCount::new(0)),
+        "the verifier-only lock is a valid checking container",
+    );
+    // the proof run of the same container rejects: the container carries
+    // no prover transcript, and the named error reports it
+    let mut stack = Stack::new();
+    let failed = EntryContext::new(
+        &mut stack,
+        &committed,
+        &committed,
+        genesis,
+        &lock,
+        &provider,
+        TranscriptRole::Prover,
+        Some(public_bytes(site.signer.key())),
+    )
+    .and_then(|mut context| context.evaluate());
+    assert!(
+        matches!(failed, Err(EvalError::MissingProver)),
+        "the empty prover transcript rejects the proof run: {failed:?}",
+    );
+    // and the build over the same container rejects at its authorization
+    // run, before the seal
+    let site_governing = vec![site.root_binding.clone()];
+    let inputs = BuildInputs {
+        authorization_lock: lock,
+        authorization_signer: site.signer.public(),
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    drop(provider);
+    site.signer.absorb();
+    let staging_signer = Signer::new(site.signer.key().clone());
+    let rejected = provenance_log::entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_prev(&Cid::null())
+        .with_lipmaa(&Cid::null())
+        .with_seqno(&SeqNo::FIRST)
+        .with_ops(&[])
+        .try_build(
+            &committed,
+            &committed,
+            &staging_signer.provider(Purpose::EventAuthorization),
+            &inputs,
+        );
+    // the staging provider holds the site key, whose handle the caller
+    // carries into the run: the rejection stays the prover shape
+    drop(staging_signer);
+    assert!(
+        matches!(&rejected, Err(Error::Eval(EvalError::MissingProver))),
+        "the build over the prover-less lock rejects: {rejected:?}",
+    );
+}
+
+/// the provider that passes every check, and its verdict
+///
+/// The check-answer provider of the SHA3-512 sigil run of the default
+/// build: the one plain check of the verifier transcript passes, so the
+/// default-build run proves the sigil. The `fips` build rejects the
+/// sigil before any provider call, so the twin carries no cfg twin of
+/// its own.
+#[cfg(not(feature = "fips"))]
+mod passing {
+    use multi_proof::{CryptoProvider, MpcithInputs, Verdict};
+    use provenance_log::provider::{PassDetail, PassDetailled};
+
+    /// the provider whose every check passes
+    #[derive(Debug)]
+    pub struct PassProvider;
+
+    /// the error of the passing provider, which no method raises
+    #[derive(Debug)]
+    pub struct PassError;
+
+    impl core::fmt::Display for PassError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "the passing provider does no work")
+        }
+    }
+
+    impl std::error::Error for PassError {}
+
+    /// the check verdict of the passing provider, always passed
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PassVerdict;
+
+    impl Verdict for PassVerdict {
+        fn passed(&self) -> bool {
+            true
+        }
+    }
+
+    impl PassDetailled for PassVerdict {
+        fn pass_detail(&self) -> Option<&PassDetail> {
+            None
+        }
+    }
+
+    impl CryptoProvider for PassProvider {
+        type Check = PassVerdict;
+        type Error = PassError;
+
+        fn hash(&self, data: &[u8], _codec: &[u8]) -> Result<Vec<u8>, Self::Error> {
+            Ok(data.to_vec())
+        }
+
+        fn sign(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok([0x11, 0x22].to_vec())
+        }
+
+        fn encapsulate(
+            &self,
+            _plaintext: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok([0x33, 0x44].to_vec())
+        }
+
+        fn check_decapsulate(
+            &self,
+            _sealed: &[u8],
+            _expected: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+
+        fn check_combined_signature(
+            &self,
+            _signature: &[u8],
+            _expected_msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+
+        fn check_detached_signature(
+            &self,
+            _context: &[u8],
+            _signature: &[u8],
+            _msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+
+        fn check_preimage(
+            &self,
+            _preimage: &[u8],
+            _digest: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+
+        fn check_mpcith(&self, _inputs: &MpcithInputs) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+
+        fn prove_possession(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok(b"possession-proof".to_vec())
+        }
+
+        fn check_possession(
+            &self,
+            _context: &[u8],
+            _proof: &[u8],
+            _message: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(PassVerdict)
+        }
+    }
+}
+
+/// the event-authorization lock whose public value 0 carries the sigil
+/// of SHA3-512
+///
+/// The builder owns public value 0, so the caller's three byte values
+/// take the positions `1..=3` of the table, and the verifier checks one
+/// detached signature over them. Every check-answer provider passes that
+/// check.
+#[must_use]
+fn sha3_sigil_lock() -> Multiproof {
+    Builder::<Purpose, Family, PlogEngine>::engine(Purpose::EventAuthorization, Family::Signature)
+        .public_values(vec![
+            PublicValue::Bytes(b"proof-bytes".to_vec()),
+            PublicValue::Bytes(b"message-bytes".to_vec()),
+            PublicValue::Bytes(b"public-key-bytes".to_vec()),
+        ])
+        .hash(multi_codec::Codec::Sha3512)
+        .verifier(vec![
+            push(1),
+            push(2),
+            push(3),
+            LockInstruction::CheckDetachedSignature,
+        ])
         .try_build()
-        .unwrap();
+        .expect("the SHA3-512 lock builds")
+}
 
-    let mut hash_builder = mh::Builder::new(Codec::Sha3256)
-        .expect("SHA3-256 is a hashing codec, a builder for it should always be created");
-    hash_builder.update(b"lock script 2");
-    let cid2 = cid::Builder::new(Codec::Cidv1)
-        .with_target_codec(Codec::DagCbor)
-        .with_hash(&hash_builder.try_build().unwrap())
-        .try_build()
-        .unwrap();
+/// the lock with the sigil of SHA3-512 in public value 0 runs in a
+/// default build: the one plain check passes, so the run reports the
+/// pass at count zero
+#[cfg(not(feature = "fips"))]
+#[test]
+fn the_sha3_sigil_lock_runs_in_the_default_build() {
+    let site = Site::new();
+    let genesis = &site.log.entries[&site.log.foot];
+    // the interpreter builds its transcript state from public value 0,
+    // and the SHA3-512 sigil starts one multi-sponge run of the default
+    // build, so the check-answer provider carries the pass through
+    let lock = sha3_sigil_lock();
+    let committed = site.committed.clone();
+    let mut stack = Stack::new();
+    let checked = EntryContext::new(
+        &mut stack,
+        &committed,
+        &committed,
+        genesis,
+        &lock,
+        &passing::PassProvider,
+        TranscriptRole::Verifier,
+        None,
+    )
+    .and_then(|mut context| context.evaluate());
+    let checked = checked.expect("the SHA3-512 lock runs");
+    let EvalOutcome::Verified(pass) = checked else {
+        panic!("the SHA3-512 sigil runs: {checked:?}");
+    };
+    assert_eq!(
+        pass.map(|item| item.count),
+        Some(CheckCount::new(0)),
+        "the SHA3-512 sigil runs in the default build",
+    );
+}
 
-    // Create lock scripts with different paths (precedence: root < /bar/ < /foo)
-    let lock_root = provenance_log::script::Builder::from_code_cid(&cid1)
-        .with_path(&Key::default())
-        .try_build()
-        .unwrap();
+/// the lock with the sigil of SHA3-512 in public value 0 fails in a
+/// `fips` build with `EvalError::UnsupportedHash { code: 0x14 }`
+///
+/// The `fips` build accepts only the sigil of SHA2-512 at the run start,
+/// so the rejection happens before the first instruction, and the run
+/// makes no provider call: the null provider is a stand-in for one.
+#[cfg(feature = "fips")]
+#[test]
+fn the_sha3_sigil_lock_rejects_in_the_fips_build() {
+    let site = Site::new();
+    let genesis = &site.log.entries[&site.log.foot];
+    let lock = sha3_sigil_lock();
+    let committed = site.committed.clone();
+    let mut stack = Stack::new();
+    let rejected = EntryContext::new(
+        &mut stack,
+        &committed,
+        &committed,
+        genesis,
+        &lock,
+        &NullProvider,
+        TranscriptRole::Verifier,
+        None,
+    )
+    .and_then(|mut context| context.evaluate());
+    assert!(
+        matches!(&rejected, Err(EvalError::UnsupportedHash { code }) if *code == 0x14),
+        "the SHA3-512 sigil rejects in the fips build: {rejected:?}",
+    );
+}
 
-    let lock_bar = provenance_log::script::Builder::from_code_cid(&cid1)
-        .with_path(&Key::try_from("/bar/").unwrap())
-        .try_build()
-        .unwrap();
+/// a prover run with no `signer` binding fails with
+/// `EvalError::UnresolvedReference`, naming `signer`
+///
+/// The public build order always binds the relative name `signer`, so
+/// the test drives the entry context directly: with the signer name left
+/// unbound, the prover run of a lock whose transcript pushes the
+/// `signer` reference rejects at the push.
+#[test]
+fn a_prover_run_without_a_signer_binding_rejects() {
+    let site = Site::new();
+    let genesis = &site.log.entries[&site.log.foot];
+    // the verifier transcript satisfies the one-check rule of the
+    // builder and stays unread: the run below opens the prover
+    // transcript alone, whose absorb and squeeze steps fold the fixed
+    // byte values and whose last push resolves relative name `signer`
+    let lock = custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            bytes_value(b"absorb-label"),
+            bytes_value(b"absorb-data"),
+            bytes_value(b"squeeze-label"),
+            reference("signer"),
+        ],
+        vec![
+            push(1),
+            push(2),
+            push(3),
+            LockInstruction::CheckDetachedSignature,
+        ],
+        vec![
+            push(1),
+            push(2),
+            LockInstruction::Absorb,
+            push(3),
+            LockInstruction::Squeeze,
+            push(4),
+            LockInstruction::Sign,
+        ],
+    );
+    // the run start passes for the empty stack and the SHA2-512 sigil,
+    // and the instructions behind the push call no provider, so the
+    // rejection of the run is the push of the unbound reference alone
+    let committed = Kvp::new();
+    let proposed = Kvp::new();
+    let mut stack = Stack::new();
+    let rejected = EntryContext::new(
+        &mut stack,
+        &committed,
+        &proposed,
+        genesis,
+        &lock,
+        &NullProvider,
+        TranscriptRole::Prover,
+        None,
+    )
+    .and_then(|mut context| context.evaluate());
+    assert!(
+        matches!(&rejected, Err(EvalError::UnresolvedReference { name }) if name == "signer"),
+        "the unbound signer reference rejects: {rejected:?}",
+    );
+}
 
-    let lock_foo = provenance_log::script::Builder::from_code_cid(&cid2)
-        .with_path(&Key::try_from("/foo").unwrap())
-        .try_build()
-        .unwrap();
+/// a `FullSet` container with an out-of-set instruction fails
+/// `rebind::<PlogEngine>` with `InstructionNotInSet { tag: 21 }`
+///
+/// The container wire of the log carries the lock-engine instruction
+/// set, so the rebind to the lock engine converts each transcript
+/// instruction through the set: the verifier `check_ne_verify` guard of
+/// tag 21 is one CHECK and rides the verifier transcript, and the set of
+/// the log carries no such guard.
+#[test]
+fn a_full_set_container_with_an_out_of_set_instruction_fails_the_rebind() {
+    let container =
+        Builder::<Purpose, Family, FullSet>::new(Purpose::EventAuthorization, Family::Signature)
+            .public_values(vec![
+                PublicValue::Bytes(b"one".to_vec()),
+                PublicValue::Bytes(b"two".to_vec()),
+            ])
+            .verifier(vec![
+                Instruction::Push(ValueIndex::new(1)),
+                Instruction::Push(ValueIndex::new(2)),
+                Instruction::CheckNeVerify,
+            ])
+            .try_build()
+            .expect("the full-table container builds");
+    // the rebind of the container to the lock engine rejects the guard
+    // of the verifier transcript before the empty prover transcript runs
+    let rejected = container.rebind::<PlogEngine>();
+    assert!(
+        matches!(
+            &rejected,
+            Err(multi_proof::Error::Transcript(
+                multi_transcript::Error::InstructionNotInSet { tag: 21 }
+            ))
+        ),
+        "the out-of-set guard rejects the rebind: {rejected:?}",
+    );
+}
 
-    // Create entry with multiple lock scripts
-    let entry = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock) // Use working lock for actual verification
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &key1))
-        .add_op(&Op::Update(
-            "/foo/bar".try_into().unwrap(),
-            Value::Str("test".to_string()),
+// the evaluation clusters
+//
+// The clusters below take the test list of the evaluation stage: the
+// root-to-leaf collection, the binding-list checks, the forged, stale,
+// and missing `entry` proofs, the possession cluster of the key
+// publications, the binding changes under governance, the proof-name
+// forms, and the self-approval denial.
+
+/// the build inputs over one custom binding list and per-run signer
+/// table
+///
+/// The authorization lock stays the lock of the governing root binding,
+/// because the authorization run of the entry reads the governing list.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+fn custom_inputs(
+    signer: &Signer,
+    bindings: Vec<LockBinding>,
+    governing: Vec<LockBinding>,
+    op_signers: Vec<Option<Vec<u8>>>,
+    change_signers: BTreeMap<usize, Vec<u8>>,
+) -> BuildInputs {
+    let authorization_lock = governing
+        .iter()
+        .find(|binding| *binding.path() == Key::default())
+        .map_or_else(
+            || (*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
+            |binding| binding.lock().clone(),
+        );
+    BuildInputs {
+        authorization_lock,
+        authorization_signer: signer.public(),
+        bindings,
+        governing,
+        op_signers,
+        change_signers,
+        genesis: false,
+    }
+}
+
+/// the folder binding lock over one key's public form
+///
+/// The verifier folds the entry body the run carries into the squeeze
+/// label, and checks the run's own proof against the key the lock fixes.
+/// The prover repeats the fold and signs with the handle the run
+/// selects, so a run under a foreign handle fails the check.
+#[must_use]
+fn folder_lock(public: &[u8]) -> Multiproof {
+    custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            reference("/ctx/entry/body"),
+            bytes_value(b"sub-run"),
+            bytes_value(b"sub-challenge"),
+            bytes_value(public),
+            reference("proof"),
+            reference("signer"),
+        ],
+        vec![
+            push(5),
+            push(2),
+            push(1),
+            LockInstruction::Absorb,
+            push(3),
+            LockInstruction::Squeeze,
+            push(4),
+            LockInstruction::CheckDetachedSignature,
+        ],
+        vec![
+            push(2),
+            push(1),
+            LockInstruction::Absorb,
+            push(3),
+            LockInstruction::Squeeze,
+            push(6),
+            LockInstruction::Sign,
+        ],
+    )
+}
+
+/// the proof names of the per-target runs of the last entry of one
+/// verification pass
+#[must_use]
+fn last_reported_runs(log: &Log) -> Vec<String> {
+    log.verify()
+        .map(|item| item.expect("the log verifies"))
+        .last()
+        .map_or_default(|item| {
+            item.runs
+                .iter()
+                .map(|run| String::from(run.name.as_str()))
+                .collect()
+        })
+}
+
+#[test]
+fn a_binding_at_a_folder_governs_its_subtree_only() {
+    let mut site = Site::new();
+    let secondary = ml_dsa_key_of(41);
+    let secondary_public = public_bytes(&secondary);
+    let sub_lock = folder_lock(&secondary_public);
+    let sub_path = Key::try_from("/keys-sub/").expect("the path parses");
+    let sub_binding = LockBinding::new(sub_path, sub_lock).expect("the binding builds");
+    // the first entry installs the folder binding under the standing
+    // authorization, whose root run covers the list
+    let root = site.root_binding.clone();
+    let install_inputs = custom_inputs(
+        &site.signer,
+        Vec::from([root.clone(), sub_binding.clone()]),
+        Vec::from([root.clone()]),
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let _installed = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[],
+        &install_inputs,
+        &mut site.signer,
+    );
+    site.signer.add_key(secondary);
+    // entry a: the two ops under the folder carry the runs the folder's
+    // own binding and itself run over the targets
+    let governing = Vec::from([root, sub_binding]);
+    let _entry_a = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[
+            value_op("/keys-sub/primary", Value::Str(String::from("alpha"))),
+            value_op("/keys-sub/recovery", Value::Str(String::from("beta"))),
+        ],
+        &custom_inputs(
+            &site.signer,
+            governing.clone(),
+            governing.clone(),
+            Vec::new(),
+            BTreeMap::from([(1, secondary_public.clone())]),
+        ),
+        &mut site.signer,
+    );
+    assert_eq!(
+        last_reported_runs(&site.log),
+        Vec::from([
+            String::from("bind/1/lock/1"),
+            String::from("op/0/lock/1"),
+            String::from("op/1/lock/1")
+        ]),
+        "the folder binding covers its subtree",
+    );
+    // entry b: one op outside the folder rides no run of the folder
+    // binding, and still appends
+    let _entry_b = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[value_op("/notes/only", Value::Str(String::from("only")))],
+        &custom_inputs(
+            &site.signer,
+            governing.clone(),
+            governing.clone(),
+            Vec::new(),
+            BTreeMap::from([(1, secondary_public)]),
+        ),
+        &mut site.signer,
+    );
+    assert_eq!(
+        last_reported_runs(&site.log),
+        Vec::from([String::from("bind/1/lock/1")]),
+        "the folder binding covers no outside target",
+    );
+    // entry c: the run of the folder binding rejects a signer the folder
+    // key pairs not, and the append rejects
+    let before = site.log.entries.len();
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[value_op(
+            "/keys-sub/primary",
+            Value::Str(String::from("gamma")),
+        )],
+        &custom_inputs(
+            &site.signer,
+            governing.clone(),
+            governing,
+            Vec::new(),
+            BTreeMap::from([(1, site.signer.public())]),
+        ),
+        &mut site.signer,
+    );
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the foreign signer of the folder run rejects at replay: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}
+
+#[test]
+fn a_binding_list_without_the_root_binding_rejects_the_append() {
+    let mut site = Site::new();
+    // the list carries one folder binding alone, and no binding at `/`
+    let public = public_bytes(site.signer.key_of(0));
+    let path = Key::try_from("/keys-sub/").expect("the path parses");
+    let only_folder = LockBinding::new(path, folder_lock(&public)).expect("the binding builds");
+    let governing = Vec::from([site.root_binding.clone()]);
+    let inputs = custom_inputs(
+        &site.signer,
+        Vec::from([only_folder]),
+        governing,
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[],
+        &inputs,
+        &mut site.signer,
+    );
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Proposal(ProposalError::MissingRootBinding))
+        ),
+        "the list without the root binding rejects at the gate: {rejected:?}",
+    );
+}
+
+#[test]
+fn the_removal_of_the_root_binding_rejects_the_append() {
+    let mut site = Site::new();
+    // the log installs the folder binding, whose seat the removal entry
+    // keeps while it drops the binding at `/`
+    let secondary = ml_dsa_key_of(41);
+    let secondary_public = public_bytes(&secondary);
+    let sub_path = Key::try_from("/keys-sub/").expect("the path parses");
+    let sub_binding =
+        LockBinding::new(sub_path, folder_lock(&secondary_public)).expect("the binding builds");
+    let root = site.root_binding.clone();
+    let install_inputs = custom_inputs(
+        &site.signer,
+        Vec::from([root.clone(), sub_binding.clone()]),
+        Vec::from([root.clone()]),
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let _installed = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[],
+        &install_inputs,
+        &mut site.signer,
+    );
+    site.signer.add_key(secondary);
+    // the removal entry keeps the folder binding and drops the root, and
+    // the replay of it passes before the gate decides
+    let governing = Vec::from([root, sub_binding.clone()]);
+    let inputs = custom_inputs(
+        &site.signer,
+        Vec::from([sub_binding]),
+        governing,
+        Vec::new(),
+        BTreeMap::from([(1, secondary_public)]),
+    );
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[],
+        &inputs,
+        &mut site.signer,
+    );
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Proposal(ProposalError::MissingRootBinding))
+        ),
+        "the removal of the root binding rejects at the gate: {rejected:?}",
+    );
+}
+
+#[test]
+fn a_root_binding_outside_the_event_authorization_purpose_rejects_the_append() {
+    let mut site = Site::new();
+    // the replacement root binding rides the key publication purpose,
+    // whose lock the replay runs not, and the gate decides
+    let public = public_bytes(site.signer.key_of(0));
+    let wrong_purpose = custom_lock(
+        Purpose::KeyPublication,
+        vec![
+            reference("/ctx/entry/body"),
+            bytes_value(b"sub-run"),
+            bytes_value(b"sub-challenge"),
+            bytes_value(&public),
+            reference("proof"),
+            reference("signer"),
+        ],
+        vec![
+            push(5),
+            push(2),
+            push(1),
+            LockInstruction::Absorb,
+            push(3),
+            LockInstruction::Squeeze,
+            push(4),
+            LockInstruction::CheckDetachedSignature,
+        ],
+        vec![
+            push(2),
+            push(1),
+            LockInstruction::Absorb,
+            push(3),
+            LockInstruction::Squeeze,
+            push(6),
+            LockInstruction::Sign,
+        ],
+    );
+    let binding = LockBinding::new(Key::default(), wrong_purpose).expect("the binding builds");
+    let governing = Vec::from([site.root_binding.clone()]);
+    let inputs = custom_inputs(
+        &site.signer,
+        Vec::from([binding]),
+        governing,
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[],
+        &inputs,
+        &mut site.signer,
+    );
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Proposal(
+                ProposalError::RootBindingNotEventAuthorization
+            ))
+        ),
+        "the root binding of another purpose rejects at the gate: {rejected:?}",
+    );
+}
+
+#[test]
+fn a_root_binding_without_a_grant_rejects_the_append() {
+    let mut site = Site::new();
+    // the verifier of the lock carries no grant-tag check form: its
+    // equality check is a check the grant set names not, so the lock is
+    // no grant, and the binding list check rejects it
+    let public = public_bytes(site.signer.key_of(0));
+    let no_grant = custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            reference("/ctx/entry/body"),
+            bytes_value(b"sub-run"),
+            bytes_value(b"sub-challenge"),
+            bytes_value(&public),
+            reference("proof"),
+            reference("signer"),
+        ],
+        vec![push(2), push(1), LockInstruction::CheckEqVerify],
+        vec![
+            push(2),
+            push(1),
+            LockInstruction::Absorb,
+            push(3),
+            LockInstruction::Squeeze,
+            push(6),
+            LockInstruction::Sign,
+        ],
+    );
+    let binding = LockBinding::new(Key::default(), no_grant).expect("the binding builds");
+    let governing = Vec::from([site.root_binding.clone()]);
+    let inputs = custom_inputs(
+        &site.signer,
+        Vec::from([binding]),
+        governing,
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[],
+        &inputs,
+        &mut site.signer,
+    );
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Proposal(ProposalError::RootBindingNotGrant))
+        ),
+        "the root binding without a grant rejects at the gate: {rejected:?}",
+    );
+}
+
+#[test]
+fn a_forged_entry_proof_rejects_the_append() {
+    let mut site = Site::new();
+    let site_governing = vec![site.root_binding.clone()];
+    let entry = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        &standing_inputs(&site.signer, site_governing.clone(), site_governing),
+        &mut site.signer,
+    );
+    // the forged wire carries the genuine body with one junk
+    // authorization proof, whose check the entry-authorization run fails
+    let junk = Vec::from([0x07u8, 0x11, 0x41]);
+    let mut wire = entry.encode_body();
+    wire.extend(u64::try_from(1usize).expect("the count fits").encode_into());
+    wire.extend(
+        u64::try_from(ProofName::entry().as_str().len())
+            .expect("the name length fits")
+            .encode_into(),
+    );
+    wire.extend_from_slice(ProofName::entry().as_str().as_bytes());
+    wire.extend(
+        u64::try_from(junk.len())
+            .expect("the proof length fits")
+            .encode_into(),
+    );
+    wire.extend_from_slice(&junk);
+    let forged = Entry::try_from(wire.as_slice()).expect("the forged wire decodes");
+    let before = site.log.entries.len();
+    let rejected = site.log.try_append(&forged);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the forged authorization rejects at replay: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}
+
+#[test]
+fn a_stale_entry_proof_rejects_the_append() {
+    let mut site = Site::new();
+    let site_governing = vec![site.root_binding.clone()];
+    // the sibling entry rides the same shape over another op, whose
+    // authorization proof covers the sibling body alone: both entries
+    // stage over the log, whose replay the caller decides
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        &standing_inputs(&site.signer, site_governing.clone(), site_governing.clone()),
+        &mut site.signer,
+    );
+    let sibling = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[value_op("/notes/other", Value::Str(String::from("other")))],
+        &standing_inputs(&site.signer, site_governing.clone(), site_governing),
+        &mut site.signer,
+    );
+    assert_ne!(staged, sibling, "the sibling entry differs");
+    // the wire of the entry carries the sibling authorization proof,
+    // whose bytes the entry-authorization run checks against this body
+    let stale_proof = sibling
+        .proof(&ProofName::entry())
+        .expect("the sibling carries its proof");
+    let mut wire = staged.encode_body();
+    wire.extend(u64::try_from(1usize).expect("the count fits").encode_into());
+    wire.extend(
+        u64::try_from(ProofName::entry().as_str().len())
+            .expect("the name length fits")
+            .encode_into(),
+    );
+    wire.extend_from_slice(ProofName::entry().as_str().as_bytes());
+    wire.extend(
+        u64::try_from(stale_proof.len())
+            .expect("the proof length fits")
+            .encode_into(),
+    );
+    wire.extend_from_slice(stale_proof);
+    let stale = Entry::try_from(wire.as_slice()).expect("the stale wire decodes");
+    let before = site.log.entries.len();
+    let rejected = site.log.try_append(&stale);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the stale authorization rejects at replay: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}
+
+#[test]
+fn a_key_publication_accepts_a_possession_proof_of_its_published_key() {
+    let mut site = Site::new();
+    let fresh = ml_dsa_key_of(33);
+    let fresh_public = public_bytes(&fresh);
+    // the key publication carries the possession proof of the published
+    // key, and the replay checks the proof over the challenge the entry
+    // body and the op index derive
+    site.signer.add_key(fresh);
+    let root = site.root_binding.clone();
+    let _published = append_site_entry(
+        &mut site,
+        &[data_op("/keys/relay", &fresh_public)],
+        vec![root],
+        Vec::from([Some(fresh_public)]),
+    );
+    let counts: Vec<CheckCount> = site
+        .log
+        .verify()
+        .map(|item| item.expect("the log verifies").count)
+        .collect();
+    assert_eq!(
+        counts,
+        vec![CheckCount::new(0), CheckCount::new(0)],
+        "the publication verifies against the standing root",
+    );
+}
+
+#[test]
+fn a_possession_proof_of_a_foreign_key_rejects_the_append() {
+    let mut site = Site::new();
+    let fresh = ml_dsa_key_of(35);
+    let fresh_public = public_bytes(&fresh);
+    let foreign = ml_dsa_key_of(17);
+    let foreign_public = public_bytes(&foreign);
+    // the publication rides one possession proof the foreign key signs,
+    // and the replay checks the proof against the published key alone
+    site.signer.add_key(foreign);
+    let bindings = vec![site.root_binding.clone()];
+    let inputs = custom_inputs(
+        &site.signer,
+        bindings.clone(),
+        bindings,
+        Vec::from([Some(foreign_public)]),
+        BTreeMap::new(),
+    );
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[data_op("/keys/relay", &fresh_public)],
+        &inputs,
+        &mut site.signer,
+    );
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the foreign possession rejects at replay: {rejected:?}",
+    );
+}
+
+#[test]
+fn the_possession_proof_a_key_publication_misses_rejects_the_append() {
+    let mut site = Site::new();
+    let fresh = ml_dsa_key_of(37);
+    let fresh_public = public_bytes(&fresh);
+    let bindings = vec![site.root_binding.clone()];
+    // the build itself rejects the key publication that names no signer,
+    // whose possession run resolves the `signer` reference alone
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    let mut proposed = site.committed.clone();
+    proposed
+        .apply_op(&Op::Update(
+            "/keys/relay".try_into().expect("the path parses"),
+            Value::Data(fresh_public.clone()),
         ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key1).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Test lock script sorting
-    let locks_in = vec![lock_bar, lock_root.clone(), lock_foo];
-    let sorted = entry.sort_locks(&locks_in).unwrap();
-
-    // Verify precedence order: root first, then branch paths, then leaves
-    assert_eq!(sorted[0], lock_root);
-    // The exact order of lock_bar and lock_foo depends on the operation paths
+        .expect("the op applies");
+    let inputs = custom_inputs(
+        &site.signer,
+        bindings.clone(),
+        bindings.clone(),
+        Vec::from([Option::<Vec<u8>>::None]),
+        BTreeMap::new(),
+    );
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    let built = entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_op(&Op::Update(
+            "/keys/relay".try_into().expect("the path parses"),
+            Value::Data(fresh_public.clone()),
+        ))
+        .try_build(&site.committed, &proposed, &provider, &inputs);
+    drop(provider);
+    site.signer.absorb();
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Eval(EvalError::UnresolvedReference { name })) if name == "signer",
+        ),
+        "the publication without a signer handle rejects at the build: {built:?}",
+    );
+    // the genuine publication carries its possession proof, and the
+    // erasure of the proof from the wire rejects at replay: the
+    // exact-proofs rule requires it
+    site.signer.add_key(fresh);
+    let genuine = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[data_op("/keys/relay", &fresh_public)],
+        &custom_inputs(
+            &site.signer,
+            bindings.clone(),
+            bindings,
+            Vec::from([Some(fresh_public)]),
+            BTreeMap::new(),
+        ),
+        &mut site.signer,
+    );
+    assert!(
+        genuine.proof(&ProofName::op_possession(0)).is_some(),
+        "the genuine publication carries its possession proof",
+    );
+    let erased_wire = genuine.encode_without_proof(Some(&ProofName::op_possession(0)));
+    let erased = Entry::try_from(erased_wire.as_slice()).expect("the erased wire decodes");
+    assert!(
+        erased.proof(&ProofName::op_possession(0)).is_none(),
+        "the possession proof erased",
+    );
+    let rejected = site.log.try_append(&erased);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the publication without its possession proof rejects at replay: {rejected:?}",
+    );
 }
 
 #[test]
-fn test_multi_entry_verification_chain() {
-    let key1 = create_test_key("chain1");
-    let key2 = create_test_key("chain2");
-    let key3 = create_test_key("chain3");
-    let vlad = create_test_vlad(&key1);
-
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    // Create first entry
-    let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &key1))
-        .add_op(&get_key_update_op("/keys/primary", &key1))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key1).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create second entry
-    let e2 = entry::Builder::from(&e1)
-        .with_version(Version::LEGACY)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Delete("/vlad/key".try_into().unwrap()))
-        .add_op(&get_key_update_op("/keys/primary", &key2))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key1).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create third entry
-    let e3 = entry::Builder::from(&e2)
-        .with_version(Version::LEGACY)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/keys/primary", &key3))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key2).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create log
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&e1)
-        .append_entry(&e2)
-        .append_entry(&e3)
+fn a_kem_publication_rejects_a_signature_possession_proof() {
+    let mut site = Site::new();
+    let kem = multi_key::Builder::new_from_random_bytes(Codec::Mlkem768Priv, &mut rand_010::rng())
+        .expect("the key builder stages")
         .try_build()
-        .unwrap();
+        .expect("the key mints");
+    let kem_public = public_bytes(&kem);
+    let foreign = ml_dsa_key_of(17);
+    let foreign_public = public_bytes(&foreign);
+    // the publication of the KEM key rides one signature possession
+    // proof of the foreign key, which is no possession proof of a KEM
+    // key: the replay rejects in every build
+    site.signer.add_key(kem);
+    site.signer.add_key(foreign);
+    let bindings = vec![site.root_binding.clone()];
+    let inputs = custom_inputs(
+        &site.signer,
+        bindings.clone(),
+        bindings,
+        Vec::from([Some(foreign_public)]),
+        BTreeMap::new(),
+    );
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[data_op("/keys/kem", &kem_public)],
+        &inputs,
+        &mut site.signer,
+    );
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the signature possession of a KEM key rejects at replay: {rejected:?}",
+    );
+}
 
-    // Verify all entries
-    let mut verify_count = 0;
-    for result in log.verify() {
-        assert!(result.is_ok(), "All entries should verify successfully");
-        let (_, verified_entry, kvp) = result.unwrap();
-        assert_eq!(verified_entry.seqno().as_u64(), verify_count);
-        assert!(!kvp.is_empty() || verify_count == 0);
-        verify_count += 1;
+#[test]
+fn a_kem_key_publication_fails_closed_in_every_build() {
+    let mut site = Site::new();
+    let kem = multi_key::Builder::new_from_random_bytes(Codec::Mlkem768Priv, &mut rand_010::rng())
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the key mints");
+    let kem_public = public_bytes(&kem);
+    site.signer.add_key(kem);
+    let bindings = vec![site.root_binding.clone()];
+    let inputs = custom_inputs(
+        &site.signer,
+        bindings.clone(),
+        bindings,
+        Vec::from([Some(kem_public.clone())]),
+        BTreeMap::new(),
+    );
+    let ops = [data_op("/keys/kem", &kem_public)];
+    let before = site.log.entries.len();
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    let mut proposed = site.committed.clone();
+    for op in &ops {
+        proposed.apply_op(op).expect("the op applies");
     }
-    assert_eq!(verify_count, 3, "Should verify all three entries");
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    let built = entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&ops)
+        .try_build(&site.committed, &proposed, &provider, &inputs);
+    drop(provider);
+    site.signer.absorb();
+    // the publication of one KEM key fails closed in every build: the
+    // build without the mpcith feature carries no KEM possession method,
+    // and the build with it rides an engine whose gate cap the
+    // key-generation circuit of the suite exceeds, whose proof the
+    // provider therefore rejects at the build alone
+    let source = match &built {
+        Err(Error::Eval(EvalError::Provider { source })) => source.as_ref(),
+        _ => panic!("the KEM publication must fail closed: {built:?}"),
+    };
+    let rejected = source
+        .downcast_ref::<ProviderError>()
+        .expect("the provider error rides the run");
+    #[cfg(not(feature = "mpcith"))]
+    {
+        assert!(
+            matches!(rejected, ProviderError::PossessionUnsupported { .. }),
+            "the build without the feature rejects closed: {rejected:?}",
+        );
+    }
+    #[cfg(feature = "mpcith")]
+    {
+        assert!(
+            matches!(rejected, ProviderError::Mpcith(_)),
+            "the build with the feature rejects closed: {rejected:?}",
+        );
+    }
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
 }
 
 #[test]
-fn test_verification_fails_on_broken_chain() {
-    let key1 = create_test_key("broken1");
-    let key2 = create_test_key("broken2");
-    let vlad = create_test_vlad(&key1);
-
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    // Create first entry with seqno 0
-    let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &key1))
-        .add_op(&get_key_update_op("/keys/primary", &key1))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key1).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create second entry with proper seqno 1
-    let e2 = entry::Builder::from(&e1)
-        .with_version(Version::LEGACY)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/keys/primary", &key2))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key1).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create third entry with seqno that skips (seqno 3 instead of 2)
-    let e3 = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::new(3)) // Wrong! Should be 2
-        .with_prev(&e2.cid())
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/keys/primary", &key2))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key2).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Build log with entries where seqnos are not sequential (0, 1, 3)
-    // The Builder sorts entries by seqno, so they'll be at positions 0, 1, 2 in the array
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&e1) // seqno 0
-        .append_entry(&e2) // seqno 1
-        .append_entry(&e3) // seqno 3 (gap!)
-        .try_build()
-        .unwrap();
-
-    // Test passes if we can build a log with non-sequential seqnos.
-    // This demonstrates that the current implementation sorts entries by seqno
-    // and processes them in order, even if there are gaps in the sequence.
-    // A future enhancement could add validation to ensure seqno values are
-    // strictly sequential without gaps.
-
-    // For now, just verify the log was built successfully
-    assert_eq!(log.entries.len(), 3);
-    assert_eq!(log.entries.get(&e1.cid()).unwrap().seqno(), SeqNo::FIRST);
-    assert_eq!(log.entries.get(&e2.cid()).unwrap().seqno(), SeqNo::new(1));
-    assert_eq!(log.entries.get(&e3.cid()).unwrap().seqno(), SeqNo::new(3));
+fn a_binding_change_under_governance_replaces_and_removes() {
+    let mut site = Site::new();
+    // the log installs two folder bindings, whose seats the change entry
+    // replaces and removes under the standing authorization
+    let secondary = ml_dsa_key_of(41);
+    let replacement = ml_dsa_key_of(42);
+    let tertiary = ml_dsa_key_of(43);
+    let sub_old = LockBinding::new(
+        Key::try_from("/keys-sub/").expect("the path parses"),
+        folder_lock(&public_bytes(&secondary)),
+    )
+    .expect("the binding builds");
+    let sub_alternate = LockBinding::new(
+        Key::try_from("/keys-alt/").expect("the path parses"),
+        folder_lock(&public_bytes(&tertiary)),
+    )
+    .expect("the binding builds");
+    let root = site.root_binding.clone();
+    let install_inputs = custom_inputs(
+        &site.signer,
+        Vec::from([root.clone(), sub_old.clone(), sub_alternate.clone()]),
+        Vec::from([root.clone()]),
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let _installed = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[],
+        &install_inputs,
+        &mut site.signer,
+    );
+    site.signer.add_key(secondary.clone());
+    site.signer.add_key(tertiary.clone());
+    // the change entry replaces the first folder binding and removes the
+    // second, whose seats the governing bindings themselves authorize:
+    // the list rides its canonical path order, so the seat at
+    // `/keys-alt/` sits before the seat at `/keys-sub/`
+    let governing = Vec::from([root, sub_alternate, sub_old]);
+    let sub_new = LockBinding::new(
+        Key::try_from("/keys-sub/").expect("the path parses"),
+        folder_lock(&public_bytes(&replacement)),
+    )
+    .expect("the binding builds");
+    let _changed = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[value_op(
+            "/keys-sub/primary",
+            Value::Str(String::from("alpha")),
+        )],
+        &custom_inputs(
+            &site.signer,
+            Vec::from([governing[0].clone(), sub_new]),
+            governing.clone(),
+            Vec::new(),
+            BTreeMap::from([(1, public_bytes(&tertiary)), (2, public_bytes(&secondary))]),
+        ),
+        &mut site.signer,
+    );
+    assert_eq!(
+        last_reported_runs(&site.log),
+        Vec::from([
+            String::from("bind/1/lock/2"),
+            String::from("op/0/lock/2"),
+            String::from("unbind/1/lock/1"),
+        ]),
+        "the replaced and removed seats ride their governing runs",
+    );
+    let last = site
+        .log
+        .verify()
+        .map(|item| item.expect("the log verifies"))
+        .last()
+        .expect("the change entry verifies");
+    assert_eq!(
+        last.entry.locks().len(),
+        2,
+        "the list carries the root seat and the new seat"
+    );
+    assert_eq!(
+        last.state
+            .get_value(&"/keys-sub/primary".try_into().expect("the path parses")),
+        Some(&Value::Str(String::from("alpha"))),
+        "the op of the change lands in the state",
+    );
 }
 
 #[test]
-fn test_check_counter_mechanism() {
-    let key = create_test_key("counter");
-    let vlad = create_test_vlad(&key);
-
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    // Create entry
-    let entry = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &key))
-        .add_op(&get_key_update_op("/keys/primary", &key))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create log
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&entry)
-        .try_build()
-        .unwrap();
-
-    // Verify and check counter
-    for result in log.verify() {
-        assert!(result.is_ok());
-        // The check counter is returned by successful lock script execution
-        // Just verify that the entry validates successfully
+fn every_proof_name_form_parses_and_the_malformed_forms_reject() {
+    // the five forms of the set each parse, and ride the name back
+    for form in [
+        "entry",
+        "op/0/lock/1",
+        "op/2/possession",
+        "bind/1/lock/0",
+        "unbind/1/lock/0",
+    ] {
+        let parsed = ProofName::parse(form).expect("the form parses");
+        assert_eq!(parsed.as_str(), form, "the form parses over itself: {form}");
+    }
+    assert_eq!(
+        ProofName::parse("op/2/possession")
+            .expect("the form parses")
+            .op_index(),
+        Some(2),
+        "the op index of the possession form",
+    );
+    assert_eq!(
+        ProofName::parse("bind/1/lock/0")
+            .expect("the form parses")
+            .bind_index(),
+        Some(1),
+        "the added index of the bind form",
+    );
+    // the empty form, the unknown forms, and one leading zero on every
+    // index of every form each reject
+    assert!(matches!(ProofName::parse(""), Err(Empty)));
+    for form in [
+        "entry/",
+        "proof",
+        "op/1/locks/1",
+        "op/1/possession/x",
+        "bind/0",
+    ] {
+        assert!(
+            matches!(ProofName::parse(form), Err(UnknownForm(_))),
+            "the unknown form rejects: {form}",
+        );
+    }
+    for form in [
+        "op/01/lock/1",
+        "op/1/lock/01",
+        "op/0/lock/001",
+        "op//lock/1",
+        "op/1/lock/",
+        "op/01/possession",
+        "bind/01/lock/0",
+        "bind/1/lock/01",
+        "unbind/1/lock/001",
+        "unbind/01/lock/1",
+    ] {
+        assert!(
+            matches!(ProofName::parse(form), Err(InvalidIndex(_, _))),
+            "the leading zero index rejects: {form}",
+        );
     }
 }
 
-// ============================================================================
-// CRIT-2: Lipmaa Link Validation Tests
-// ============================================================================
+#[test]
+fn a_proof_name_out_of_the_entry_range_rejects_the_append() {
+    let mut site = Site::new();
+    let site_governing = vec![site.root_binding.clone()];
+    let entry = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        &standing_inputs(&site.signer, site_governing.clone(), site_governing),
+        &mut site.signer,
+    );
+    // the proof name whose op index is out of the range of the entry
+    // rejects at the decode alone
+    let out_of_range = ProofName::parse("op/9/lock/9").expect("the out-of-range name parses");
+    let real_proof = entry
+        .proof(&ProofName::entry())
+        .expect("the proof carries")
+        .to_vec();
+    let extra_bytes = Vec::from([0x01u8]);
+    let mut wire = entry.encode_body();
+    wire.extend(u64::try_from(2usize).expect("the count fits").encode_into());
+    for (name, bytes) in [
+        (ProofName::entry(), real_proof.as_slice()),
+        (out_of_range, extra_bytes.as_slice()),
+    ] {
+        wire.extend(
+            u64::try_from(name.as_str().len())
+                .expect("the name length fits")
+                .encode_into(),
+        );
+        wire.extend_from_slice(name.as_str().as_bytes());
+        wire.extend(
+            u64::try_from(bytes.len())
+                .expect("the proof length fits")
+                .encode_into(),
+        );
+        wire.extend_from_slice(bytes);
+    }
+    let decoded = Entry::try_from(wire.as_slice());
+    assert!(
+        matches!(
+            &decoded,
+            Err(Error::Entry(EntryError::ProofIndexOutOfRange { name })) if name == "op/9/lock/9"
+        ),
+        "the out-of-range name rejects at the decode: {decoded:?}",
+    );
+    // the wire of one in-range extra name carries both proofs and the
+    // decode accepts it, so the exact-proofs rule of the replay and the
+    // gate rule stay the only checks over the extra name
+    let extra = ProofName::parse("op/0/lock/0").expect("the extra name parses");
+    let mut wire = entry.encode_body();
+    wire.extend(u64::try_from(2usize).expect("the count fits").encode_into());
+    for (name, bytes) in [
+        (ProofName::entry(), real_proof.as_slice()),
+        (extra, extra_bytes.as_slice()),
+    ] {
+        wire.extend(
+            u64::try_from(name.as_str().len())
+                .expect("the name length fits")
+                .encode_into(),
+        );
+        wire.extend_from_slice(name.as_str().as_bytes());
+        wire.extend(
+            u64::try_from(bytes.len())
+                .expect("the proof length fits")
+                .encode_into(),
+        );
+        wire.extend_from_slice(bytes);
+    }
+    let bloated = Entry::try_from(wire.as_slice()).expect("the bloated wire decodes");
+    assert_eq!(
+        bloated.proof_names().count(),
+        2,
+        "the decode carries both names"
+    );
+    // the extra name rides the entry authorization with the original
+    // proof bytes, whose challenge the extra name shifts: the
+    // entry-authorization run of the replay rejects the append
+    let before = site.log.entries.len();
+    let rejected = site.log.try_append(&bloated);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the extra name rejects at replay: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}
 
-// ============================================================================
-// HIGH-1: prev Link Validation Tests
-// ============================================================================
-
-// Note: HIGH-1 prev link validation is tested implicitly by existing tests.
-// The validation is active in VerifyIter::next() and all existing multi-entry
-// tests (test_entry_iterator, test_multi_entry_verification_chain) verify that
-// entries with correct prev links pass verification.
+#[test]
+fn a_new_binding_cannot_approve_its_own_installation() {
+    let mut site = Site::new();
+    // the first attempt installs the attacker binding over a fresh log,
+    // whose entry authorization the attacker signs: the binding at `/`
+    // of the governing list alone authorizes the install, and its run
+    // rejects the attacker signature
+    let mut attacker = Signer::new(ml_dsa_key_of(53));
+    let attacker_public = attacker.public();
+    let attacker_binding = LockBinding::new(
+        Key::try_from("/keys-sub/").expect("the path parses"),
+        folder_lock(&attacker_public),
+    )
+    .expect("the binding builds");
+    let governing = Vec::from([site.root_binding.clone()]);
+    let inputs = custom_inputs(
+        &attacker,
+        Vec::from([site.root_binding.clone(), attacker_binding.clone()]),
+        governing,
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[],
+        &inputs,
+        &mut attacker,
+    );
+    let before = site.log.entries.len();
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the self-authorized install rejects at replay: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    // the second attempt takes the seat of the standing folder binding,
+    // whose governing run the attacker signs with its own key: the
+    // governing binding of the seat alone decides, and rejects
+    let secondary = ml_dsa_key_of(41);
+    let secondary_public = public_bytes(&secondary);
+    let sub_old = LockBinding::new(
+        Key::try_from("/keys-sub/").expect("the path parses"),
+        folder_lock(&secondary_public),
+    )
+    .expect("the binding builds");
+    let root = site.root_binding.clone();
+    let install_inputs = custom_inputs(
+        &site.signer,
+        Vec::from([root.clone(), sub_old.clone()]),
+        Vec::from([root.clone()]),
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let _installed = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[],
+        &install_inputs,
+        &mut site.signer,
+    );
+    site.signer.add_key(secondary);
+    let governing = Vec::from([root, sub_old]);
+    let takeover_inputs = custom_inputs(
+        &attacker,
+        Vec::from([site.root_binding.clone(), attacker_binding]),
+        governing,
+        Vec::new(),
+        BTreeMap::from([(1, attacker_public)]),
+    );
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[],
+        &takeover_inputs,
+        &mut attacker,
+    );
+    let before = site.log.entries.len();
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the seat takeover rejects at replay: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}

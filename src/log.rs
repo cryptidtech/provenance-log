@@ -1,173 +1,170 @@
-// SPDX-License-Identifier: FSL-1.1
-//
-//! # WACC VM Execution Limits
+// SPDX-License-Identifier: Apache-2.0
+
+//! The log and the verification of an entry
 //!
-//! The provenance log verification process executes WASM scripts (lock/unlock) using
-//! the wacc VM with the following security limits configured:
+//! A log is one content-addressed chain of entries: the version, the
+//! VLAD the log identifies by, the foot link, the head link, and the
+//! entry map. The site's one-time consumption record rides the log as
+//! site state: the equality of the log compares and carries the chain
+//! alone, and the record is the data the admission rules grow.
 //!
-//! ## StoreLimits (Memory & Resource Constraints)
-//! - **Memory Size**: 64 KB (1 << 16) - Limits linear memory size to prevent memory exhaustion
-//! - **Instances**: 8 - Maximum number of WASM instances (component guests
-//!   from the wit-bindgen recipe embed three core modules, so instantiation
-//!   creates three core instances and needs headroom)
-//! - **Memories**: 1 - Maximum number of WASM linear memories
-//! - **Tables**: 0 (default) - WASM table count (not explicitly set)
+//! The verification of an entry runs in the order the provenance-log
+//! specification fixes:
 //!
-//! These limits are applied to both unlock and lock script execution contexts;
-//! see the two `StoreLimitsBuilder` uses in `VerifyIter::next`.
+//! 1. the entry-authorization lock: the committed `/entry` lock of a
+//!    normal entry, or the genesis lock of the VLAD for a genesis entry
+//! 2. the leaf lock of each key-publishing op, over the proposed state
+//! 3. the locks rule: `Entry.locks` carries exactly the evaluated locks
+//! 4. the ops of the entry, which the replay state applies
 //!
-//! ## Fuel Limits (Instruction Counting)
-//! The wacc VM uses Wasmtime's fuel-based execution limiting, which provides instruction-level
-//! control over script execution to prevent infinite loops and DoS attacks. Fuel limits are
-//! configured when building the VM instance via `vm::Builder::new()`, which defaults to:
+//! Each lock run evaluates as a verifier over an empty stack, with a
+//! fresh transcript and a check count of zero. One provider run serves
+//! one lock run, and its one-time ledger seeds from the ledger the pass
+//! threads. A failed step rejects the entry, and a failed append leaves
+//! the log unchanged.
 //!
-//! - **Production Default**: 1,000,000 fuel units (FuelAmount::DEFAULT)
-//! - **Development Mode**: 10,000,000 fuel units (10× default)
-//! - **Strict Mode**: 100,000 fuel units (for untrusted code)
+//! The append re-verifies the whole log: the append builds the pending
+//! log as a copy with the entry inserted, replays the copy, and commits
+//! the entry, the head link, and the grown one-time record only after
+//! every step of the replay passes. The structural acceptance gate runs
+//! once more over the committed state the entry lands on, because a
+//! well-formed log plays by the gate's duties alone.
 //!
-//! Each WASM instruction consumes fuel, and execution is interrupted if fuel is exhausted.
-//! The fuel mechanism is always enabled for security via `Config::consume_fuel(true)` in
-//! the wacc VM builder.
+//! # The one-time ledger of a replay
 //!
-//! ## Security Considerations
-//! - StoreLimits protect against memory exhaustion attacks
-//! - Fuel limits protect against infinite loops and excessive computation
-//! - Combined, these limits ensure script execution cannot DoS the verification process
-//! - Timeout limits are NOT directly configurable in StoreLimitsBuilder (as they're handled
-//!   by fuel consumption)
-//! - For more details on security configuration, see `wacc::SecurityLimits`
+//! A replay starts with an empty ledger: every entry re-owns the leaves
+//! its own runs consumed, so a second replay over a consumed log
+//! verifies the same way the first one did. The ledger of the replay
+//! grows entry by entry, and the seed the runs of one entry read is the
+//! ledger the replay holds when the entry starts. A leaf position the
+//! seed carries rejects the entry, so a log cannot consume one one-time
+//! leaf twice.
 //!
-use crate::{
-    entry::{self, carried_script_violation, required_script_kind},
-    error::LogError,
-    Entry, Error, Kvp, Script, Stk, Version,
-};
-use core::fmt;
+//! The site's committed record joins the seed of the appended entry
+//! alone, so the admission of one entry rejects every leaf position the
+//! site's record already holds, and keeps the positions of the earlier
+//! entries out of the reuse check of their own replay.
+
+use crate::entry::{Entry, SIGIL};
+use crate::error::{EntryError, LogError, ProposalError};
+use crate::ladder::{Candidate, LadderError, select_winner};
+use crate::lock::LockBinding;
+use crate::lock::ProofName;
+use crate::pairs::{Kvp, OneTimePairs};
+use crate::proof::Purpose;
+use crate::provider::PlogProvider;
+use crate::types::{CheckCount, Pass, Version};
 use multi_base::Base;
 use multi_cid::Cid;
 use multi_codec::Codec;
+use multi_proof::Context;
+use multi_proof::provider::CryptoProvider;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, Null, TryDecodeFrom};
-use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varuint};
+use multi_util::{BaseEncoded, CodecInfo as CodecInfoTrait, EncodingInfo};
 use multi_vlad::Vlad;
 use std::collections::BTreeMap;
-use wacc::ScriptKind;
-use wacc::{prelude::StoreLimitsBuilder, types::ContextPath, vm};
-use wasmtime::AsContextMut;
+use std::fmt as core_fmt;
 
-/// the multicodec provenance log codec
-pub const SIGIL: Codec = Codec::ProvenanceLog;
-
-/// the current version of provenance entries this supports
-pub const LOG_VERSION: u64 = 2;
-
-/// a base encoded provenance log
-pub type EncodedLog = BaseEncoded<Log>;
-
-/// the log entries type
+/// The entry map of a log
 pub type Entries = BTreeMap<Cid, Entry>;
 
-/// A cryptographically verifiable provenance log
+/// the validated run of one binding of the collection of one target
 ///
-/// A `Log` is a tamper-evident, append-only data structure composed of linked [`Entry`] objects.
-/// Each entry represents a state transition that must be cryptographically authorized by the
-/// previous entry's lock scripts.
+/// The verification report lists, for one target of the entry, the runs
+/// of the target's collection each with its proof name and its pass, in
+/// the order the rule fixes: the target's own binding first, then each
+/// folder above it, up to the binding at `/`, whose single run is the
+/// entry-authorization pass of the item itself. The targets sit in their
+/// canonical (proof-name) order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedRun {
+    /// the proof name the run carried
+    pub name: ProofName,
+    /// the pass of the run over its target
+    pub pass: Pass,
+}
+
+/// the validation outcome of one entry of a replay
 ///
-/// # Structure
-///
-/// - **VLAD**: Verifiable Log Address - a stable identifier for the log
-/// - **Entries**: Content-addressed entry objects stored in a `BTreeMap<Cid, Entry>`
-/// - **Head/Foot**: CIDs of the most recent and first entries
-/// - **First Lock**: The initial lock script that authorizes the first entry
-///
-/// # Linking
-///
-/// Entries are linked via:
-/// - **Prev links**: Each entry points to its immediate predecessor
-/// - **Lipmaa links**: Skip-list style links providing O(log n) traversal
-///
-/// # Verification Process
-///
-/// Call [`verify()`](Self::verify) to validate the entire log:
-///
-/// 1. For each entry, confirm the entry against its alleged Cid
-/// 2. For each entry, execute its unlock script
-/// 3. Execute applicable lock scripts from the previous entry
-/// 4. If all scripts succeed, apply the entry's operations to the virtual key-value store
-/// 5. Continue with the next entry
-///
-/// ```rust,no_run
-/// # use provenance_log::Log;
-/// # let log = Log::default();
-/// for result in log.verify() {
-///     match result {
-///         Ok((check_count, entry, kvp)) => {
-///             println!("Entry {} verified", entry.seqno());
-///         }
-///         Err(e) => {
-///             eprintln!("Verification failed: {}", e);
-///             break;
-///         }
-///     }
-/// }
-/// ```
-///
-/// # Builder Pattern
-///
-/// Use [`Builder`] to construct logs:
-///
-/// ```rust,no_run
-/// use provenance_log::{Log, log, Entry, Script};
-/// use multi_vlad::Vlad;
-///
-/// # let vlad = Vlad::default();
-/// # let first_lock = Script::default();
-/// # let entry = Entry::default();
-/// let log = log::Builder::new()
-///     .with_vlad(&vlad)
-///     .with_first_lock(&first_lock)
-///     .append_entry(&entry)
-///     .try_build()
-///     .unwrap();
-/// ```
-///
-/// # Common Operations
-///
-/// ```rust,no_run
-/// # use provenance_log::Log;
-/// # let mut log = Log::default();
-/// # let entry = provenance_log::Entry::default();
-/// // Iterate over entries in chronological order
-/// for entry in log.iter() {
-///     println!("Entry #{}: {:?}", entry.seqno(), entry.cid());
-/// }
-///
-/// // Append a new entry with verification
-/// log.try_append(&entry).unwrap();
-/// ```
+/// The items of a verification pass carry the pass of the
+/// entry-authorization run, the entry, the state the entry's ops leave,
+/// and the one-time positions the entry's runs consumed against the keys
+/// the runs declared. The state is a snapshot the item owns alone: the
+/// pass does not share it with later entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedEntry {
+    /// the check count of the entry-authorization run
+    pub count: CheckCount,
+    /// the pass of the entry-authorization run: the count and the detail
+    /// of the check that passed
+    pub pass: Pass,
+    /// the entry the pass validated
+    pub entry: Entry,
+    /// the state the entry's ops leave behind
+    pub state: Kvp,
+    /// the one-time positions the entry's runs consumed in this pass
+    pub consumed: OneTimePairs,
+    /// the per-target runs of the entry, each from the target to `/`
+    pub runs: Vec<ReportedRun>,
+}
+
+/// The provenance log object
 ///
 /// # Thread Safety
 ///
 /// `Log` is `Send + Sync` as all fields are thread-safe.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Log {
     /// The version of this log format
     pub version: Version,
     /// Every log has a vlad identifier
     pub vlad: Vlad,
-    /// The lock script for the first entry
-    pub first_lock: Script,
-    /// The first entry in the log
+    /// The CID of the first entry in the log
     pub foot: Cid,
-    /// The latest entry in the log
+    /// The CID of the latest entry in the log
     pub head: Cid,
-    /// Entry objects are stored in a hashmap indexed by their Cid
+    /// Entry objects are stored in a map indexed by their content address
     pub entries: Entries,
+    /// The committed one-time-key consumption record of the site, in the
+    /// canonical ledger export form the append rules seed the appended
+    /// entry's runs from
+    pub consumed_one_time: Vec<u8>,
 }
 
-impl CodecInfo for Log {
+impl Default for Log {
+    /// The default log carries the null links, which a complete log
+    /// always replaces
+    fn default() -> Self {
+        Self {
+            version: Version::default(),
+            vlad: Vlad::default(),
+            foot: Cid::null(),
+            head: Cid::null(),
+            entries: Entries::default(),
+            consumed_one_time: Vec::new(),
+        }
+    }
+}
+
+impl PartialEq for Log {
+    /// Equality compares the log's encoded content alone: the one-time
+    /// record is site state, so carrying it in the comparison would
+    /// break content equality
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.vlad == other.vlad
+            && self.foot == other.foot
+            && self.head == other.head
+            && self.entries == other.entries
+    }
+}
+
+impl Eq for Log {}
+
+impl CodecInfoTrait for Log {
     /// Return that we are a Log object
     fn preferred_codec() -> Codec {
-        entry::SIGIL
+        SIGIL
     }
 
     /// Return that we are a Log
@@ -186,6 +183,9 @@ impl EncodingInfo for Log {
     }
 }
 
+/// The base-encoded form of a log
+pub type EncodedLog = BaseEncoded<Log>;
+
 impl From<Log> for Vec<u8> {
     fn from(val: Log) -> Self {
         let mut v = Vec::default();
@@ -196,25 +196,7 @@ impl From<Log> for Vec<u8> {
 
 impl EncodeIntoBuffer for Log {
     fn encode_into_buffer(&self, v: &mut Vec<u8>) {
-        // add in the provenance log sigil
-        u64::from(SIGIL).encode_into_buffer(v);
-        // add in the version
-        Varuint(self.version.as_u64()).encode_into_buffer(v);
-        // add in the vlad
-        self.vlad.encode_into_buffer(v);
-        // add in the lock script for the first entry
-        self.first_lock.encode_into_buffer(v);
-        // add in the foot cid
-        self.foot.encode_into_buffer(v);
-        // add in the head cid
-        self.head.encode_into_buffer(v);
-        // add in the entry count
-        Varuint(self.entries.len()).encode_into_buffer(v);
-        // add in the entries
-        self.entries.iter().for_each(|(cid, entry)| {
-            cid.encode_into_buffer(v);
-            entry.encode_into_buffer(v);
-        });
+        crate::serde::multiformats::log::encode_into_buffer(self, v);
     }
 }
 
@@ -227,7 +209,7 @@ impl EncodeInto for Log {
 }
 
 impl<'a> TryFrom<&'a [u8]> for Log {
-    type Error = Error;
+    type Error = crate::Error;
 
     fn try_from(bytes: &'a [u8]) -> Result<Self, Self::Error> {
         let (pl, _) = Self::try_decode_from(bytes)?;
@@ -236,64 +218,17 @@ impl<'a> TryFrom<&'a [u8]> for Log {
 }
 
 impl<'a> TryDecodeFrom<'a> for Log {
-    type Error = Error;
+    type Error = crate::Error;
 
+    /// The decoder reads the canonical multiformats sigil frame, whose
+    /// sigil varuint opens the frame.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        // decode the sigil
-        let (sigil, ptr) = Codec::try_decode_from(bytes)?;
-        if sigil != SIGIL {
-            return Err(LogError::MissingSigil.into());
-        }
-        // decode the version
-        let (version, ptr) = Varuint::<u64>::try_decode_from(ptr)?;
-        let version = Version::new(version.to_inner());
-        // decode the vlad
-        let (vlad, ptr) = Vlad::try_decode_from(ptr)?;
-        // decode the lock script for the first entry
-        let (first_lock, ptr) = Script::try_decode_from(ptr)?;
-        // decode the foot cid
-        let (foot, ptr) = Cid::try_decode_from(ptr)?;
-        // decode the head cid if there is one
-        let (head, ptr) = Cid::try_decode_from(ptr)?;
-        // decode the number of entries
-        let (num_entries, ptr) = Varuint::<usize>::try_decode_from(ptr)?;
-        if *num_entries > crate::limits::MAX_ENTRIES_PER_LOG {
-            return Err(
-                LogError::TooManyEntries(*num_entries, crate::limits::MAX_ENTRIES_PER_LOG).into(),
-            );
-        }
-        // decode the entries
-        let (entries, ptr) = if *num_entries == 0 {
-            (Entries::default(), ptr)
-        } else {
-            let mut entries = Entries::new();
-            let mut p = ptr;
-            for _ in 0..*num_entries {
-                let (cid, ptr) = Cid::try_decode_from(p)?;
-                let (entry, ptr) = Entry::try_decode_from(ptr)?;
-                if entries.insert(cid.clone(), entry).is_some() {
-                    return Err(LogError::DuplicateEntry(cid).into());
-                }
-                p = ptr;
-            }
-            (entries, p)
-        };
-        Ok((
-            Self {
-                version,
-                vlad,
-                first_lock,
-                foot,
-                head,
-                entries,
-            },
-            ptr,
-        ))
+        crate::serde::multiformats::log::parse(bytes)
     }
 }
 
-impl fmt::Debug for Log {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl core_fmt::Debug for Log {
+    fn fmt(&self, f: &mut core_fmt::Formatter) -> core_fmt::Result {
         write!(
             f,
             "{:?} - {:?} - {:?} - {:?} - {:?} - Entries: {}",
@@ -307,63 +242,13 @@ impl fmt::Debug for Log {
     }
 }
 
+/// get an iterator over the entries in sequence number order
+///
+/// The map carries the entry links, whose order is content order, so
+/// the iterator sorts the entries by their sequence numbers.
 struct EntryIter<'a> {
     entries: Vec<&'a Entry>,
     current: usize,
-}
-
-/// A built script ready to execute, on either execution model.
-///
-/// Verification dispatches on the script kind detected in the payload bytes:
-/// a core module runs through [`vm::Instance`] and a WASM component through
-/// [`vm::ComponentInstance`]. Both hold the same [`vm::Context`] store, so
-/// stack reads work identically through [`Self::store`].
-enum ScriptVm {
-    Module(vm::Instance),
-    Component(vm::ComponentInstance),
-}
-
-impl ScriptVm {
-    /// Builds the script payload on the execution model that its detected
-    /// kind demands. Undetectable payloads (empty payloads, `Script::Cid`
-    /// references) fall back to the kind the owning entry's version demands,
-    /// which preserves their compile-time failure behavior.
-    fn build(
-        bytes: &[u8],
-        entry_version: Version,
-        context: vm::Context,
-    ) -> Result<Self, wacc::Error> {
-        let component_path = match ScriptKind::detect(bytes) {
-            Some(ScriptKind::Component) => true,
-            Some(ScriptKind::Module) => false,
-            None => required_script_kind(entry_version) == ScriptKind::Component,
-        };
-        let builder = vm::Builder::new().with_context(context);
-        if component_path {
-            Ok(Self::Component(
-                builder.with_component_bytes(bytes).try_build_component()?,
-            ))
-        } else {
-            Ok(Self::Module(builder.with_bytes(bytes).try_build()?))
-        }
-    }
-
-    /// Runs the script's export entry point; non-zero results mean success.
-    fn run(&mut self, fname: &str) -> Result<bool, wacc::Error> {
-        match self {
-            Self::Module(instance) => instance.run(fname),
-            Self::Component(component) => component.run(fname),
-        }
-    }
-
-    /// Mutable context over the script's virtual machine store, the same
-    /// borrow the module path takes to read the stacks
-    fn store_context_mut(&mut self) -> wasmtime::StoreContextMut<'_, vm::Context> {
-        match self {
-            Self::Module(instance) => instance.store.as_context_mut(),
-            Self::Component(component) => component.store.as_context_mut(),
-        }
-    }
 }
 
 impl<'a> Iterator for EntryIter<'a> {
@@ -380,533 +265,1189 @@ impl<'a> Iterator for EntryIter<'a> {
     }
 }
 
+/// the verification pass over the entries of one log
+///
+/// The pass walks the entries in sequence-number order. Every entry
+/// pairs with its alleged link, the map key it is stored under, and the
+/// pass confirms the entry against its link before the chain checks
+/// run, because the decode paths insert the keys unchecked.
 struct VerifyIter<'a> {
-    /// each entry paired with its alleged Cid (the map key it is stored
-    /// under). `next` confirms every entry against its alleged Cid before
-    /// the chain checks run.
+    /// the entries of the pass with their alleged links, in entry order
     entries: Vec<(Cid, &'a Entry)>,
-    seqno: usize,
-    prev_seqno: usize,
-    /// CID of the previously-validated entry (null for the genesis check).
-    /// The current entry's prev link must match this exactly — a null prev
-    /// link mid-chain is a splice and must fail verification.
-    prev_cid: Cid,
-    kvp: Kvp<'a>,
-    lock_scripts: Vec<Script>,
-    error: Option<Error>,
-    /// Enforces XMSS leaf-index monotonicity across this verification pass;
-    /// installed for the lifetime of the iterator (thread-local, RAII).
-    xmss_enforcement: vm::XmssEnforcement,
+    /// the number of entries the pass validated
+    count: usize,
+    /// the sequence number of the last validated entry
+    previous: u64,
+    /// the address of the last validated entry, null for the genesis
+    previous_link: Cid,
+    /// the replay state, the ops of every validated entry applied
+    state: Kvp,
+    /// the governing binding list, the locks list of the last validated
+    /// entry, which the runs of the next entry read
+    governing: Vec<LockBinding>,
+    /// the canonical VLAD bytes every entry of the pass identifies
+    vlad_bytes: Vec<u8>,
+    /// the committed record the appended entry seeds from in addition
+    committed_seed: Option<OneTimePairs>,
+    /// the position of the appended entry in the pass
+    appended: Option<usize>,
+    /// the record the pass threads across the entries
+    record: OneTimePairs,
 }
 
 impl<'a> Iterator for VerifyIter<'a> {
-    type Item = Result<(usize, Entry, Kvp<'a>), Error>;
+    type Item = Result<ReportedEntry, crate::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        //println!("iter::next({})", self.seqno);
-        let (alleged_cid, entry) = self.entries.get(self.seqno)?;
+        // the next entry of the pass, with its alleged link
+        let (alleged_link, entry) = self.entries.get(self.count)?;
+        let alleged_link = alleged_link.clone();
         let entry = *entry;
 
-        // confirm the entry against its alleged Cid, the map key it is stored
-        // under. Entry::cid() recomputes the CID from the serialized entry
-        // content, so a mismatch means the stored key is not the content
-        // address of the entry. The decode paths stay permissive and insert
-        // keys unchecked, so verification is the enforcement gate for this
-        // invariant.
-        if entry.cid() != *alleged_cid {
-            self.seqno = self.entries.len();
-            self.error = Some(LogError::EntryCidMismatch.into());
-            return Some(Err(self
-                .error
-                .take()
-                .expect("error should be Some as it was just set above")));
-        }
-
-        // the first entry processed MUST be a true
-        // genesis — sequence number 0 with a null prev link. The iterator
-        // walks entries sorted by seqno and seeds `first_lock`; without this
-        // guard, a log whose real genesis was stripped (truncation/splice)
-        // would verify against `first_lock` as if a later surviving entry
-        // were the genesis. A valid genesis always satisfies this, so honest
-        // logs are unaffected.
-        if self.seqno == 0 && (entry.seqno.as_u64() != 0 || !entry.prev().is_null()) {
-            self.seqno = self.entries.len();
-            self.error = Some(
-                LogError::VerifyFailed {
-                    msg: "first entry is not a valid genesis (seqno != 0 or prev not null)"
-                        .to_string(),
-                    seqno: Some(entry.seqno.as_u64()),
-                    entry_cid: Some(entry.cid()),
-                }
-                .into(),
-            );
-            return Some(Err(self
-                .error
-                .take()
-                .expect("error should be Some as it was just set above")));
-        }
-
-        // this is the check count if successful
-        let mut count = 0;
-
-        // set up the stacks
-        let pstack = Stk::default();
-        let rstack = Stk::default();
-
-        // check the seqno meet the criteria
-        if self.seqno > 0 && self.seqno != self.prev_seqno + 1 {
-            // set our index out of range
-            self.seqno = self.entries.len();
-            // set the error state
-            self.error = Some(LogError::InvalidSeqno.into());
-            if let Some(error) = self.error.take() {
-                return Some(Err(error));
+        // the fail-closed wrap of one entry: every rejection below ends
+        // the pass with the error, and the pass returns no further item
+        match self.validate(&alleged_link, entry) {
+            Ok(item) => Some(Ok(item)),
+            Err(error) => {
+                self.count = self.entries.len();
+                Some(Err(error))
             }
-            return None;
+        }
+    }
+}
+
+impl<'a> VerifyIter<'a> {
+    /// the fail-closed validation of one entry, in specification order
+    fn validate(
+        &mut self,
+        alleged_link: &Cid,
+        entry: &'a Entry,
+    ) -> Result<ReportedEntry, crate::Error> {
+        // the log identity: every entry of the pass identifies the log's
+        // own VLAD, in the canonical byte form of the VLAD
+        if entry.vlad_bytes() != self.vlad_bytes {
+            return Err(LogError::VerifyFailed {
+                msg: "the entry does not identify the VLAD of the log".to_string(),
+                seqno: Some(entry.seqno().as_u64()),
+                entry_link: Some(entry.address().clone()),
+            }
+            .into());
         }
 
-        // HIGH-1: Validate prev link points to actual previous entry's CID.
-        // `prev_cid` is seeded null: at seqno 0 the genesis guard already
-        // required a null prev (matching the seed), and at seqno > 0 a null
-        // prev link mid-chain is a splice that must fail verification.
-        if entry.prev() != self.prev_cid {
-            self.seqno = self.entries.len();
-            self.error = Some(
+        // the alleged link is the content address of the entry. The
+        // verify is the enforcement point of the invariant the decode
+        // paths leave unchecked.
+        if entry.address() != alleged_link {
+            return Err(LogError::EntryLinkMismatch.into());
+        }
+
+        // the first entry processed must be a true genesis, so a log
+        // whose real genesis was stripped refuses every replay that
+        // would treat a surviving entry as the genesis
+        if self.count == 0 && !entry.is_genesis() {
+            return Err(LogError::VerifyFailed {
+                msg: "the first entry is not a genesis entry: the entry carries a \
+                      sequence number above the first or a previous link that is \
+                      not the null link"
+                    .to_string(),
+                seqno: Some(entry.seqno().as_u64()),
+                entry_link: Some(entry.address().clone()),
+            }
+            .into());
+        }
+
+        // the sequence number of the entry is the sequence number of the
+        // last validated entry plus one, so a gap and a duplicate
+        // sequence number reject alike
+        if self.count > 0 && entry.seqno().as_u64() != self.previous + 1 {
+            return Err(LogError::InvalidSeqno.into());
+        }
+
+        // the previous link is the exact address of the previous entry,
+        // and the null link at the genesis entry
+        if entry.prev() != &self.previous_link {
+            return Err(LogError::VerifyFailed {
+                msg: format!(
+                    "the previous link of the entry does not match the address of \
+                     the previous entry at seqno {}",
+                    entry.seqno()
+                ),
+                seqno: Some(entry.seqno().as_u64()),
+                entry_link: Some(entry.address().clone()),
+            }
+            .into());
+        }
+
+        // the lipmaa rules of the chain: a link at a lipmaa position
+        // names the exact address of its target, and a link at a
+        // position that is not a lipmaa position is the null form
+        check_lipmaa(entry, &self.entries)?;
+
+        // the proposed state: a copy of the replay state with the ops of
+        // the entry applied, which the state rules of the store enforce
+        let mut proposed = self.state.clone();
+        proposed
+            .apply_entry_ops(entry)
+            .map_err(|why| LogError::UpdateKvpFailed {
+                msg: why.to_string(),
+                seqno: Some(entry.seqno().as_u64()),
+                entry_link: Some(entry.address().clone()),
+            })?;
+        let committed = self.state.clone();
+
+        // the seed the entry's runs read. The appended entry seeds from
+        // the site's committed record in addition, so every leaf
+        // position the record holds rejects the entry's runs.
+        let record_seed = self.record.clone();
+        let mut seed = record_seed.clone();
+        if self.appended == Some(self.count)
+            && let Some(committed) = &self.committed_seed
+        {
+            seed.merge(committed);
+        }
+
+        // the runs, the rules of the locks, and the applied replay state
+        let run = Self::run_entry(
+            entry,
+            &committed,
+            &proposed,
+            &self.governing,
+            &seed,
+            &record_seed,
+        )?;
+
+        // the replay state applies the ops of the validated entry, and
+        // the pass advances over the entry
+        self.state
+            .apply_entry_ops(entry)
+            .map_err(|why| LogError::UpdateKvpFailed {
+                msg: why.to_string(),
+                seqno: Some(entry.seqno().as_u64()),
+                entry_link: Some(entry.address().clone()),
+            })?;
+        self.record = run.record;
+        self.previous = entry.seqno().as_u64();
+        self.previous_link = entry.address().clone();
+        self.governing = entry.locks().to_vec();
+        self.count += 1;
+        Ok(ReportedEntry {
+            count: run.pass.count,
+            pass: run.pass,
+            entry: entry.clone(),
+            state: proposed,
+            consumed: run.consumed,
+            runs: run.runs,
+        })
+    }
+
+    /// resolve the schedule of the decision rule and run it
+    ///
+    /// The resolution fixes the entry-authorization run and the
+    /// possession targets, whose positions the rule places in entry
+    /// order, and emits the op and binding run schedule that
+    /// [`Self::run_scheduled`] runs in the order the schedule carries.
+    /// The schedule is canonical by construction: `required_runs` sorts
+    /// it by proof name, and the governing list ascends by path, the
+    /// order `LockBinding::canonical` and the entry decoder enforce, so
+    /// the schedule order, the report order, and the decision stand on
+    /// the canonical forms alone.
+    fn run_entry(
+        entry: &'a Entry,
+        committed: &Kvp,
+        proposed: &Kvp,
+        governing: &[LockBinding],
+        seed: &OneTimePairs,
+        record_seed: &OneTimePairs,
+    ) -> Result<EntryRun, crate::Error> {
+        // the resolved runs of the entry over the governing list
+        let runs = crate::proposal::resolve_runs(entry, governing)?;
+        Self::run_scheduled(
+            entry,
+            committed,
+            proposed,
+            governing,
+            seed,
+            record_seed,
+            &runs.authorization,
+            &runs.possessions,
+            &runs.bindings,
+        )
+    }
+
+    /// run the locks of one entry over one resolved schedule
+    ///
+    /// The entry-authorization run goes first, then the possession check
+    /// of every key-publishing op, then the op and binding runs in the
+    /// schedule order the caller passes, and the exact-proofs rule
+    /// closes. One provider run serves one run, and the ledger threads
+    /// across them, so a leaf position one run consumed rejects every
+    /// later run of the same entry. The entry-authorization pass carries
+    /// the detail of the check that passed; the other runs are count-only
+    /// and carry their passes in the report.
+    ///
+    /// The order-independence of the decision holds by construction, and
+    /// the schedule is the only part of the evaluation whose order
+    /// varies. Every run reads the state and the bindings the entry
+    /// replaces, whose bytes are fixed before any run opens, and no run
+    /// writes them. The schedule itself is a pure function of the
+    /// entry and the governing list, and the governing list carries the
+    /// canonical ascending binding order the lock binding constructor and
+    /// the decoder enforce, so the only order the caller may permute is
+    /// the run order. The one-time ledger, whose record threads across
+    /// the runs per entry, cannot flip a decision: it grows its consumed
+    /// sets and no run reads it except to consult the leaf positions the
+    /// seed and the earlier runs consumed, so a decision flip would need
+    /// two runs of one entry to demand the same leaf position of one key.
+    /// A well formed log cannot carry one, because the build threads its
+    /// own ledger across the same runs and rejects a double assignment,
+    /// and a log that carries one rejects under every order: one run
+    /// consumes the position first and the other fails after it, so the
+    /// failing run differs and the decision does not.
+    ///
+    /// The governing list is the locks list of the previous entry, and a
+    /// genesis entry runs over the genesis lock of its VLAD alone.
+    fn run_scheduled(
+        entry: &'a Entry,
+        committed: &Kvp,
+        proposed: &Kvp,
+        governing: &[LockBinding],
+        seed: &OneTimePairs,
+        record_seed: &OneTimePairs,
+        authorization: &crate::proposal::RunAuthority,
+        possessions: &[usize],
+        schedule: &[crate::proposal::RequiredRun],
+    ) -> Result<EntryRun, crate::Error> {
+        // the schedule is the sole authority for the order of the op and
+        // binding runs of the target: the run order varies with the
+        // schedule alone, and the entry-authorization run and the
+        // possession checks run in the entry order the rule fixes
+        let mut ledger = seed.clone();
+
+        // the entry-authorization run, whose pass must carry the detail
+        // of the check that passed
+        let pass = match authorization {
+            crate::proposal::RunAuthority::Authorization(lock) => {
+                let provider = run_provider(*lock.purpose(), &ledger);
+                let mut stack = multi_proof::Stack::new();
+                let outcome = crate::context::EntryContext::new(
+                    &mut stack,
+                    committed,
+                    proposed,
+                    entry,
+                    lock,
+                    &provider,
+                    multi_transcript::TranscriptRole::Verifier,
+                    None,
+                )
+                .map_err(run_failed(entry))?
+                .evaluate();
+                ledger = provider.consumed_snapshot();
+                let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
+                authorization_pass(pass, entry)?
+            }
+            crate::proposal::RunAuthority::Genesis(lock, vlad_multisig) => {
+                let provider = run_provider(Purpose::EventAuthorization, &ledger);
+                let mut stack = multi_proof::Stack::new();
+                let outcome = crate::context::GenesisContext::new(
+                    &mut stack,
+                    committed,
+                    proposed,
+                    entry,
+                    lock,
+                    vlad_multisig.clone(),
+                    &provider,
+                    multi_transcript::TranscriptRole::Verifier,
+                    None,
+                )
+                .map_err(run_failed(entry))?
+                .evaluate();
+                ledger = provider.consumed_snapshot();
+                let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
+                authorization_pass(pass, entry)?
+            }
+        };
+
+        // the possession check of every key-publishing op, over the
+        // challenge the body and the op index derive. The check runs a
+        // provider of the key-publication purpose, like the publication
+        // proofs of the old wire ran
+        let body = entry.encode_body();
+        for index in possessions {
+            let name = ProofName::op_possession(*index);
+            let Some(proof) = entry.proof(&name) else {
+                return Err(LogError::VerifyFailed {
+                    msg: format!("the entry carries no possession proof {name}"),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                }
+                .into());
+            };
+            let Some(op) = entry.ops().get(*index) else {
+                return Err(LogError::VerifyFailed {
+                    msg: format!("the possession proof {name} names an op the entry carries not"),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                }
+                .into());
+            };
+            let public = match op {
+                crate::op::Op::Update(_, value) => {
+                    match value {
+                        crate::value::Value::Data(bytes) => bytes,
+                        other => {
+                            return Err(LogError::VerifyFailed {
+                            msg: format!("the possession proof {name} names an op whose value is {other:?}"),
+                            seqno: Some(entry.seqno().as_u64()),
+                            entry_link: Some(entry.address().clone()),
+                        }
+                        .into());
+                        }
+                    }
+                }
+                crate::op::Op::Delete(_) => {
+                    return Err(LogError::VerifyFailed {
+                        msg: format!("the possession proof {name} names one delete op"),
+                        seqno: Some(entry.seqno().as_u64()),
+                        entry_link: Some(entry.address().clone()),
+                    }
+                    .into());
+                }
+            };
+            let key = crate::serde::decode_multikey(public.as_slice()).map_err(|_| {
                 LogError::VerifyFailed {
                     msg: format!(
-                        "Entry prev link does not match previous entry CID (seqno {})",
-                        entry.seqno
+                        "the possession proof {name} names an op whose key does not parse"
                     ),
-                    seqno: Some(entry.seqno.as_u64()),
-                    entry_cid: Some(entry.cid()),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
                 }
-                .into(),
-            );
-            return Some(Err(self
-                .error
-                .take()
-                .expect("error should be Some as it was just set above")));
-        }
-
-        // CRIT-2: Validate Lipmaa link if this entry should have one
-        if entry.seqno.is_lipmaa() {
-            let expected_lipmaa_seqno = entry.seqno.lipmaa();
-
-            // Find the entry at the expected Lipmaa target sequence number
-            let lipmaa_target_entry = self
-                .entries
-                .iter()
-                .find(|(_, e)| e.seqno == expected_lipmaa_seqno);
-
-            if let Some((_, target_entry)) = lipmaa_target_entry {
-                // Verify the Lipmaa link points to the correct entry's CID
-                if entry.lipmaa != target_entry.cid() {
-                    self.seqno = self.entries.len();
-                    self.error = Some(
-                        LogError::InvalidLipmaaLink {
-                            seqno: entry.seqno.as_u64(),
-                            expected_target: expected_lipmaa_seqno.as_u64(),
-                            actual_cid: None,
-                        }
-                        .into(),
-                    );
-                    return Some(Err(self
-                        .error
-                        .take()
-                        .expect("error should be Some as it was just set above")));
+            })?;
+            let challenge = crate::provider::possession_challenge(&body, *index)?;
+            let provider = run_provider(Purpose::KeyPublication, &ledger);
+            let check = provider
+                .check_possession(
+                    crate::provider::POSSESSION_CONTEXT,
+                    proof,
+                    &challenge,
+                    &Vec::from(&key),
+                )
+                .map_err(|error| LogError::VerifyFailed {
+                    msg: format!("the possession check of op {index} could not run: {error}"),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                })?;
+            ledger = provider.consumed_snapshot();
+            if !check.passed() {
+                return Err(LogError::VerifyFailed {
+                    msg: format!("the possession proof of op {index} rejected"),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
                 }
-            } else {
-                // Lipmaa target entry doesn't exist in log
-                self.seqno = self.entries.len();
-                self.error = Some(
-                    LogError::VerifyFailed {
-                        msg: format!(
-                            "Lipmaa target entry at seqno {} not found in log",
-                            expected_lipmaa_seqno
-                        ),
-                        seqno: Some(entry.seqno.as_u64()),
-                        entry_cid: Some(entry.cid()),
-                    }
-                    .into(),
-                );
-                return Some(Err(self
-                    .error
-                    .take()
-                    .expect("error should be Some as it was just set above")));
+                .into());
             }
         }
 
-        // an entry, the log's first lock at seqno 0, and the entry's own
-        // version must agree on the script kind: version 2 entries carry
-        // WASM components and version 1 entries carry core modules.
-        // Mismatches reject loudly; undetectable payloads pass and fail
-        // later at compile time.
-        let incoming = self.lock_scripts.iter().filter(|_| self.seqno == 0);
-        let mut scripts = std::iter::once(&entry.unlock)
-            .chain(entry.locks.iter())
-            .chain(incoming);
-        if let Some((expected, found)) =
-            scripts.find_map(|script| carried_script_violation(entry.version, script))
-        {
-            self.seqno = self.entries.len();
-            self.error = Some(
-                LogError::ScriptKindMismatch {
-                    seqno: entry.seqno.as_u64(),
-                    expected,
-                    found,
+        // the op and binding runs of the governing bindings, one run per
+        // target, in the schedule order the caller passes. A run that
+        // ends without a success rejects the entry, and every passing
+        // run carries its record in the report
+        let mut reported: Vec<(&str, usize, ReportedRun)> = Vec::with_capacity(schedule.len());
+        for run in schedule {
+            let lock = governing[run.binding].lock();
+            let provider = run_provider(*lock.purpose(), &ledger);
+            let mut stack = multi_proof::Stack::new();
+            let op = run.op.and_then(|index| entry.ops().get(index));
+            let outcome = crate::context::BindingContext::new(
+                &mut stack,
+                committed,
+                proposed,
+                entry,
+                lock,
+                run.name.clone(),
+                op,
+                &provider,
+                multi_transcript::TranscriptRole::Verifier,
+                None,
+            )
+            .map_err(run_failed(entry))?
+            .evaluate();
+            ledger = provider.consumed_snapshot();
+            let pass = run_pass_of(outcome, format!("the binding run {}", run.name), entry)?;
+            let Some(pass) = pass else {
+                return Err(LogError::VerifyFailed {
+                    msg: format!("the binding run {} ended without a success", run.name),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
                 }
-                .into(),
-            );
-            return Some(Err(self
-                .error
-                .take()
-                .expect("error should be Some as it was just set above")));
-        }
-
-        // 'unlock:
-        // Extract pstack values after unlock to use in lock scripts
-        log::warn!(
-            "VerifyIter seqno={} proof_count={} proof_keys={:?}",
-            self.seqno,
-            entry.proofs.len(),
-            entry.proofs.keys().collect::<Vec<_>>()
-        );
-        let (mut result, pstack_values) = {
-            // run the unlock script using the entry as the kvp to get the
-            // stack in the vm::Context set up.
-            let unlock_ctx = vm::Context {
-                current: Box::new(entry.clone()), // limit the available data to just the entry
-                proposed: Box::new(entry.clone()), // limit the available data to just the entry
-                pstack: Box::new(pstack),
-                rstack: Box::new(rstack),
-                check_count: 0.into(),
-                write_idx: 0,
-                context: ContextPath::new(entry.context().to_string()),
-                log: Vec::default(),
-                limiter: StoreLimitsBuilder::new()
-                    .memory_size(1 << 16)
-                    .instances(8)
-                    .memories(1)
-                    .build(),
+                .into());
             };
+            // the record carries the proof name of the run, and the
+            // target name and the binding position order the record in
+            // the canonical report order after the schedule loop ends
+            reported.push((
+                target_of(run.name.as_str()),
+                run.binding,
+                ReportedRun {
+                    name: run.name.clone(),
+                    pass,
+                },
+            ));
+        }
 
-            let mut instance =
-                match ScriptVm::build(entry.unlock.as_ref(), entry.version, unlock_ctx) {
-                    Ok(instance) => instance,
-                    Err(e) => {
-                        // set our index out of range
-                        self.seqno = self.entries.len();
-                        self.error = Some(LogError::Wacc(e).into());
-                        return Some(Err(self
-                            .error
-                            .take()
-                            .expect("error should be Some as it was just set above")));
-                    }
-                };
-            //print!("running unlock script from seqno: {}...", self.seqno);
+        // the canonical report order of the target runs, the order the
+        // schedule order cannot move: one target's runs from its own
+        // binding up to the binding above it, and the targets in
+        // proof-name order. The governing list ascends by path, so the
+        // greater binding position evaluates the deeper binding, and the
+        // descending position order walks the target toward the root
+        reported.sort_by(|one, other| one.0.cmp(other.0).then_with(|| other.1.cmp(&one.1)));
+        let targets = reported.into_iter().map(|(_, _, run)| run).collect();
 
-            // run the unlock script — check both the return value and any runtime error
-            let unlock_ok = match instance.run("for_great_justice") {
-                Ok(b) => b,
-                Err(e) => {
-                    // set our index out of range
-                    self.seqno = self.entries.len();
-                    self.error = Some(LogError::Wacc(e).into());
-                    return Some(Err(self
-                        .error
-                        .take()
-                        .expect("error should be Some as it was just set above")));
-                }
+        // the exact-proofs rule over the carried proof names
+        crate::proposal::check_exact_proofs(entry, governing)?;
+
+        let consumed = consume_delta(&ledger, record_seed);
+        Ok(EntryRun {
+            pass,
+            runs: targets,
+            record: ledger,
+            consumed,
+        })
+    }
+
+    /// run the pass over the entries before one position
+    ///
+    /// The method drives `validate` over the prefix, and leaves the
+    /// replay state and the record the prefix holds for the fork rules:
+    /// the seed of the fork candidates carries none of the leaves the
+    /// entries at and after the fork position consumed. A failed entry
+    /// ends the call with the error.
+    ///
+    /// # Errors
+    ///
+    /// Reports the first replay failure of the prefix.
+    fn replay_to(&mut self, position: usize) -> Result<(), crate::Error> {
+        while self.count < position {
+            let (alleged_link, entry) = match self.entries.get(self.count) {
+                Some((alleged_link, entry)) => (alleged_link.clone(), *entry),
+                // the position is a count over the entries list, and a
+                // list the call grew past is the rejection of the call
+                None => return Err(LogError::InvalidSeqno.into()),
             };
-
-            // Extract pstack values from the store after unlock script runs
-            let values = {
-                let mut ctx = instance.store_context_mut();
-                let context = ctx.data_mut();
-                let mut values = Vec::new();
-                for i in 0..context.pstack.len() {
-                    if let Some(val) = context.pstack.peek(context.pstack.len() - 1 - i) {
-                        values.push(val);
-                    }
-                }
-                values
-            };
-
-            (unlock_ok, values)
-        };
-
-        /*
-        println!("values:");
-        println!("{:?}", pstack.clone());
-        println!("return:");
-        println!("{:?}", rstack.clone());
-        */
-
-        if !result {
-            // set our index out of range
-            self.seqno = self.entries.len();
-            self.error = Some(
-                LogError::VerifyFailed {
-                    msg: "unlock script failed".to_string(),
-                    seqno: Some(entry.seqno.as_u64()),
-                    entry_cid: Some(entry.cid()),
-                }
-                .into(),
-            );
-            return Some(Err(self
-                .error
-                .take()
-                .expect("error should be Some as it was just set above")));
+            self.validate(&alleged_link, entry)?;
         }
+        Ok(())
+    }
+}
 
-        /*
-        // set the entry to look into for proof and message values
-        if let Some(e) = self.kvp.set_entry(entry).err() {
-            // set our index out of range
-            self.seqno = self.entries.len();
-            self.error = Some(LogError::KvpSetEntryFailed {
-                msg: e.to_string(),
-                entry_cid: Some(entry.cid()),
-            }.into());
-            return Some(Err(self.error.take().unwrap()));
+/// the run outcome of one entry
+struct EntryRun {
+    /// the pass of the entry-authorization run
+    pass: Pass,
+    /// the target runs of the pass, in the canonical report order
+    runs: Vec<ReportedRun>,
+    /// the record the pass holds after the entry
+    record: OneTimePairs,
+    /// the positions the entry's runs consumed over the seed
+    consumed: OneTimePairs,
+}
+
+/// the pass of one entry-authorization run, with the detail rule
+///
+/// A run that ends without a success rejects the entry, and a pass
+/// whose detail is none rejects the entry: the authorization of an
+/// entry must pass on a signature check or a threshold check, and the
+/// detail of the passed check names the key, the scheme class, and the
+/// one-time leaf the run spoke for.
+///
+/// # Errors
+///
+/// Reports [`LogError::VerifyFailed`] when the run ended without a
+/// success, and [`LogError::AuthorizationDetailMissing`] when the pass
+/// carried no check detail.
+fn authorization_pass(pass: Option<Pass>, entry: &Entry) -> Result<Pass, crate::Error> {
+    let pass = pass.ok_or_else(|| LogError::VerifyFailed {
+        msg: "the entry-authorization run ended without a success".to_string(),
+        seqno: Some(entry.seqno().as_u64()),
+        entry_link: Some(entry.address().clone()),
+    })?;
+    if pass.detail.is_none() {
+        return Err(LogError::AuthorizationDetailMissing {
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
         }
-        */
+        .into());
+    }
+    Ok(pass)
+}
 
-        // if this is the first entry, then we need to apply the
-        // mutation ops
-        if self.seqno == 0 {
-            //println!("applying kvp ops for seqno 0");
-            if let Some(e) = self.kvp.apply_entry_ops(entry).err() {
-                // set our index out of range
-                self.seqno = self.entries.len();
-                self.error = Some(
-                    LogError::UpdateKvpFailed {
-                        msg: e.to_string(),
-                        seqno: Some(entry.seqno.as_u64()),
-                        entry_cid: Some(entry.cid()),
-                    }
-                    .into(),
-                );
-                return Some(Err(self
-                    .error
-                    .take()
-                    .expect("error should be Some as it was just set above")));
+/// one provider for one lock run, seeded on the threaded ledger
+fn run_provider(purpose: Purpose, seed: &OneTimePairs) -> PlogProvider {
+    PlogProvider::new(purpose, Vec::new()).with_seed(seed)
+}
+
+/// the run-failure wrap of one context construction
+///
+/// A construction rejection maps into
+/// [`LogError::VerifyFailed`], because the construction carries only
+/// the run-independent rejections the caller stack and the hash codec
+/// name, and one pass run owns an empty stack.
+fn run_failed(entry: &Entry) -> impl Fn(crate::context::EvalError) -> crate::Error + '_ {
+    move |error| {
+        LogError::VerifyFailed {
+            msg: format!("the lock run could not start: {error}"),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into()
+    }
+}
+
+/// the pass of one verifier run
+///
+/// A verifier run yields the pass of its first passing plain check, or
+/// `None` when it ended without one, and one run that yields proof data
+/// or an evaluation error rejects the entry.
+///
+/// # Errors
+///
+/// Reports [`LogError::VerifyFailed`] when the run ended without a
+/// success, and for an evaluation error or a proof-data outcome of a
+/// verifier run.
+fn run_pass_of(
+    outcome: Result<crate::context::EvalOutcome, crate::context::EvalError>,
+    name: impl AsRef<str>,
+    entry: &Entry,
+) -> Result<Option<Pass>, crate::Error> {
+    let name = name.as_ref();
+    match outcome {
+        Ok(crate::context::EvalOutcome::Verified(pass)) => Ok(pass),
+        Ok(crate::context::EvalOutcome::Proof(_)) => Err(LogError::VerifyFailed {
+            msg: format!("{name} ended as a prover run"),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into()),
+        Err(error) => Err(LogError::VerifyFailed {
+            msg: format!("{name} stopped with {error}"),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into()),
+    }
+}
+
+/// the target name of one run name: the name before its `/lock` mark,
+/// so the name `op/2/lock/1` carries the target of op 2
+fn target_of(name: &str) -> &str {
+    match name.find("/lock/") {
+        Some(at) => &name[..at],
+        None => name,
+    }
+}
+
+/// the positions one entry's runs consumed over the seed of the entry
+fn consume_delta(after: &OneTimePairs, before: &OneTimePairs) -> OneTimePairs {
+    let mut delta = OneTimePairs::new();
+    for (key, positions) in after.pairs() {
+        let carried = before.positions(key);
+        for position in positions {
+            if !carried.is_some_and(|set| set.contains(position)) {
+                delta.insert(key, *position);
             }
         }
+    }
+    delta
+}
 
-        // 'lock:
-        result = false;
-        let mut lock_fail_reason: Option<String> = None;
-
-        // build the set of lock scripts to run in order from root to longest branch to leaf
-        let locks = match entry.sort_locks(&self.lock_scripts) {
-            Ok(l) => l,
-            Err(e) => {
-                // set our index out of range
-                self.seqno = self.entries.len();
-                self.error = Some(e);
-                return Some(Err(self
-                    .error
-                    .take()
-                    .expect("error should be Some as it was just set above")));
-            }
-        };
-
-        // run each of the lock scripts
-        for lock in locks {
-            let lock_result = {
-                // Create context with owned data
-                let lock_ctx = vm::Context {
-                    current: Box::new(self.kvp.without_entry()),
-                    proposed: Box::new(entry.clone()),
-                    pstack: Box::new(Stk::from_values(pstack_values.clone())),
-                    rstack: Box::new(Stk::default()),
-                    check_count: 0.into(),
-                    write_idx: 0,
-                    context: ContextPath::new(entry.context().to_string()), // set the branch path for branch()
-                    log: Vec::default(),
-                    limiter: StoreLimitsBuilder::new()
-                        .memory_size(1 << 16)
-                        .instances(8)
-                        .memories(1)
-                        .build(),
-                };
-
-                let mut instance = match ScriptVm::build(lock.as_ref(), entry.version, lock_ctx) {
-                    Ok(instance) => instance,
-                    Err(e) => {
-                        // set our index out of range
-                        self.seqno = self.entries.len();
-                        self.error = Some(LogError::Wacc(e).into());
-                        return Some(Err(self
-                            .error
-                            .take()
-                            .expect("error should be Some as it was just set above")));
+/// the lipmaa rules of one entry of a chain, shared by the pass and the
+/// fork candidates
+///
+/// At a lipmaa position, which the lipmaa hop computation of the crate
+/// alone names, the link names the exact address of its target, and at
+/// a position that is not a lipmaa position the link is the null form.
+///
+/// # Errors
+///
+/// Reports [`LogError::InvalidLipmaaLink`] for a link that names
+/// another target, [`LogError::VerifyFailed`] for a target the chain
+/// carries no entry of, and [`LogError::UnexpectedLipmaaLink`] for a
+/// link at a position that is not a lipmaa position.
+fn check_lipmaa(entry: &Entry, entries: &[(Cid, &Entry)]) -> Result<(), crate::Error> {
+    if entry.seqno().is_lipmaa() {
+        let expected = entry.seqno().lipmaa();
+        let target = entries
+            .iter()
+            .find(|(_, target)| target.seqno().as_u64() == expected.as_u64())
+            .map(|(_, target)| *target);
+        match target {
+            Some(target) => {
+                if entry.lipmaa() != target.address() {
+                    return Err(LogError::InvalidLipmaaLink {
+                        seqno: entry.seqno().as_u64(),
+                        expected_target: expected.as_u64(),
+                        actual_link: None,
                     }
-                };
-                //print!("running lock script from seqno: {}...", self.seqno);
-
-                // run the unlock script
-                if let Some(e) = instance.run("move_every_zig").err() {
-                    // set our index out of range
-                    self.seqno = self.entries.len();
-                    self.error = Some(LogError::Wacc(e).into());
-                    return Some(Err(self
-                        .error
-                        .take()
-                        .expect("error should be Some as it was just set above")));
-                }
-
-                //println!("SUCCEEDED!");
-
-                // Extract the result from the instance's store
-                let mut ctx = instance.store_context_mut();
-                let context = ctx.data_mut();
-                context.rstack.top()
-            };
-
-            // break out of this loop as soon as a lock script succeeds
-            if let Some(v) = lock_result {
-                match v {
-                    vm::Value::Success(c) => {
-                        count = c;
-                        result = true;
-                        break;
-                    }
-                    vm::Value::Failure(ref reason) => {
-                        lock_fail_reason = Some(reason.clone());
-                        result = false;
-                    }
-                    _ => result = false,
+                    .into());
                 }
             }
-        }
-
-        if result {
-            // if the entry verifies, apply it's mutataions to the kvp
-            // the 0th entry has already been applied at this point so no
-            // need to do it here
-            if self.seqno > 0 {
-                if let Some(e) = self.kvp.apply_entry_ops(entry).err() {
-                    // set our index out of range
-                    self.seqno = self.entries.len();
-                    self.error = Some(
-                        LogError::UpdateKvpFailed {
-                            msg: e.to_string(),
-                            seqno: Some(entry.seqno.as_u64()),
-                            entry_cid: Some(entry.cid()),
-                        }
-                        .into(),
-                    );
-                    return Some(Err(self
-                        .error
-                        .take()
-                        .expect("error should be Some as it was just set above")));
-                }
-            }
-            // the entry validated: commit any XMSS leaf indices it consumed so
-            // later entries must use strictly greater indices for the same key
-            self.xmss_enforcement.commit_entry();
-            // update the lock script to validate the next entry
-            self.lock_scripts.clone_from(&entry.locks);
-            // update the seqno and the expected prev link for the next entry
-            self.prev_seqno = self.seqno;
-            self.prev_cid = entry.cid();
-            self.seqno += 1;
-        } else {
-            // set our index out of range
-            self.seqno = self.entries.len();
-            self.error = Some(
-                LogError::VerifyFailed {
-                    msg: lock_fail_reason.map_or_else(
-                        || "lock script failed".to_string(),
-                        |r| format!("lock script failed: {r}"),
+            None => {
+                return Err(LogError::VerifyFailed {
+                    msg: format!(
+                        "the lipmaa target entry at seqno {} is not in the log",
+                        expected.as_u64()
                     ),
-                    seqno: Some(entry.seqno.as_u64()),
-                    entry_cid: Some(entry.cid()),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
                 }
-                .into(),
-            );
-            return Some(Err(self
-                .error
-                .take()
-                .expect("error should be Some as it was just set above")));
+                .into());
+            }
         }
+    } else if !entry.lipmaa().is_null() {
+        return Err(LogError::UnexpectedLipmaaLink {
+            seqno: entry.seqno().as_u64(),
+        }
+        .into());
+    }
+    Ok(())
+}
 
-        // return the check count, validated entry, and kvp state
-        Some(Ok((count, entry.clone(), self.kvp.clone())))
+/// the committed state one fork position fixes
+struct ForkState {
+    /// the entry position of the fork in the pass order, which carries
+    /// none for a fork before the first entry
+    position: usize,
+    /// the replay state the entries before the fork leave, which the
+    /// candidates verify against
+    committed: Kvp,
+    /// the one-time record the entries before the fork leave, which the
+    /// candidates' runs seed from and none of the leaves the entries at
+    /// and after the fork consumed carry
+    seed: OneTimePairs,
+    /// the sequence number of the last entry before the fork
+    previous: u64,
+    /// the address form the candidates carry in their previous link
+    previous_link: Cid,
+}
+
+/// the replay to the state one sequence number fixes
+///
+/// The pass runs the entries of the log before the sequence number and
+/// leaves the state, the record, and the chain fields the fork rules
+/// hold the candidates to: the seed is the record of the replay through
+/// the previous sequence number, and it carries none of the leaves the
+/// entries at and after the position consumed.
+///
+/// # Errors
+///
+/// Reports the first replay failure of the prefix.
+fn fork_state(log: &Log, seqno: u64) -> Result<ForkState, crate::Error> {
+    let mut pass = build_pass(log, None, None);
+    let position = pass
+        .entries
+        .partition_point(|(_, entry)| entry.seqno().as_u64() < seqno);
+    pass.replay_to(position)?;
+    let (previous, previous_link) = match position
+        .checked_sub(1)
+        .and_then(|last| pass.entries.get(last))
+    {
+        Some((link, entry)) => (entry.seqno().as_u64(), link.clone()),
+        None => (0, Cid::null()),
+    };
+    Ok(ForkState {
+        position,
+        committed: pass.state.clone(),
+        seed: pass.record.clone(),
+        previous,
+        previous_link,
+    })
+}
+
+/// one verified competing entry of a fork
+struct ForkRun {
+    /// the reported entry the candidate's verification produced
+    reported: ReportedEntry,
+    /// the one-time record the candidate's replay holds, the seed of the
+    /// fork with the leaves the candidate's runs consumed
+    record: OneTimePairs,
+}
+
+/// the fail-closed validation of one competing entry of a fork
+///
+/// The candidate runs the entry verification of the pass over the state
+/// and the seed the fork position fixes: the identity of the log, the
+/// continuity against the previous sequence number, the previous link,
+/// and the lipmaa rules come first, then the lock runs over a fresh
+/// provider of the candidate alone. Seed and record seed are the same
+/// record, for there is no committed site seed in a fork: the seed
+/// carries none of the leaves the entries at and after the fork
+/// position consumed, and no state passes from one candidate to the
+/// next.
+///
+/// # Errors
+///
+/// Reports the rejections of the chain checks and the runs of the
+/// candidate.
+fn validate_fork_candidate(
+    entry: &Entry,
+    vlad_bytes: &[u8],
+    fork: &ForkState,
+    entries: &[(Cid, &Entry)],
+) -> Result<ForkRun, crate::Error> {
+    // the log identity: the candidate identifies the log's own VLAD, in
+    // the canonical byte form of the VLAD
+    if entry.vlad_bytes() != vlad_bytes {
+        return Err(LogError::VerifyFailed {
+            msg: "the entry does not identify the VLAD of the log".to_string(),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into());
+    }
+
+    // the continuity: the candidate follows the last entry before the
+    // fork position, and before the first position the continuity rule
+    // is silent
+    if fork.position > 0 && entry.seqno().as_u64() != fork.previous + 1 {
+        return Err(LogError::InvalidSeqno.into());
+    }
+
+    // the previous link is the exact address of that entry, and the
+    // null link before the first position
+    if entry.prev() != &fork.previous_link {
+        return Err(LogError::VerifyFailed {
+            msg: format!(
+                "the previous link of the entry does not match the address of \
+                 the previous entry at seqno {}",
+                entry.seqno()
+            ),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into());
+    }
+
+    // the lipmaa rules of the chain, the rules the pass enforces
+    check_lipmaa(entry, entries)?;
+
+    // the proposed state, over the committed state the fork position
+    // leaves
+    let mut proposed = fork.committed.clone();
+    proposed
+        .apply_entry_ops(entry)
+        .map_err(|why| LogError::UpdateKvpFailed {
+            msg: why.to_string(),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        })?;
+
+    // the runs of the candidate over the seed of the fork position, and
+    // the governing list the fork position fixes: the locks list of the
+    // entry before the position, or an empty list before the first entry
+    let governing = fork
+        .position
+        .checked_sub(1)
+        .and_then(|before| entries.get(before))
+        .map_or_else(Vec::new, |(_, entry)| entry.locks().to_vec());
+    let run = VerifyIter::run_entry(
+        entry,
+        &fork.committed,
+        &proposed,
+        &governing,
+        &fork.seed,
+        &fork.seed,
+    )?;
+    let EntryRun {
+        pass,
+        runs,
+        record,
+        consumed,
+    } = run;
+    let count = pass.count;
+    Ok(ForkRun {
+        reported: ReportedEntry {
+            count,
+            pass,
+            entry: entry.clone(),
+            state: proposed,
+            consumed,
+            runs,
+        },
+        record,
+    })
+}
+
+/// the governing list of the entry at one sequence number
+///
+/// The list is the locks list of the entry before the sequence number,
+/// which the gate of an appended entry reads, and an empty list at the
+/// genesis, where the genesis lock of the VLAD plays the binding at the
+/// root.
+fn governing_of(log: &Log, seqno: u64) -> Vec<LockBinding> {
+    if seqno == 0 {
+        return Vec::new();
+    }
+    log.entries
+        .values()
+        .find(|entry| entry.seqno().as_u64() == seqno - 1)
+        .map_or_else(Vec::new, |entry| entry.locks().to_vec())
+}
+
+/// the entries of one log in pass order, with their alleged links
+///
+/// The map carries the entry links, whose order is content order, so
+/// the list sorts the entries by their sequence numbers.
+fn pass_entries(log: &Log) -> Vec<(Cid, &Entry)> {
+    let mut entries: Vec<(Cid, &Entry)> = log
+        .entries
+        .iter()
+        .map(|(link, entry)| (link.clone(), entry))
+        .collect();
+    entries.sort_by_key(|(_, entry)| entry.seqno().as_u64());
+    entries
+}
+
+/// build the verification pass over the entries of one log
+///
+/// The entries sort by sequence number under a stable sort, so equal
+/// sequence numbers keep the ascending link order of the map and every
+/// sequence-number competition rejects in the continuity checks before
+/// any run reads it.
+fn build_pass<'a>(
+    log: &'a Log,
+    committed_seed: Option<&OneTimePairs>,
+    appended: Option<&Entry>,
+) -> VerifyIter<'a> {
+    let entries = pass_entries(log);
+    let appended = appended.and_then(|appended| {
+        entries
+            .iter()
+            .position(|(link, _)| link == appended.address())
+    });
+    VerifyIter {
+        entries,
+        count: 0,
+        previous: 0,
+        previous_link: Cid::null(),
+        state: Kvp::new(),
+        governing: Vec::new(),
+        vlad_bytes: log.vlad.encode_into(),
+        committed_seed: committed_seed.cloned(),
+        appended,
+        record: OneTimePairs::new(),
     }
 }
 
 impl Log {
-    /// get an iterator over the entries in from head to foot
+    /// get an iterator over the entries in sequence number order
     pub fn iter(&self) -> impl Iterator<Item = &Entry> {
-        // get a list of Entry references, sort them by seqno
         let mut entries: Vec<&Entry> = self.entries.values().collect();
-        entries.sort();
+        entries.sort_by_key(|entry| entry.seqno().as_u64());
         EntryIter {
             entries,
             current: 0,
         }
     }
 
-    /// Verifies all entries in the log
-    pub fn verify(&self) -> impl Iterator<Item = Result<(usize, Entry, Kvp<'_>), Error>> {
-        // get a list of the entries with their alleged Cids, sort by seqno
-        let mut entries: Vec<(Cid, &Entry)> = self
-            .entries
-            .iter()
-            .map(|(cid, entry)| (cid.clone(), entry))
-            .collect();
-        entries.sort_by(|a, b| a.1.cmp(b.1));
-        VerifyIter {
-            entries,
-            seqno: 0,
-            prev_seqno: 0,
-            prev_cid: Cid::null(),
-            kvp: Kvp::default(),
-            lock_scripts: vec![self.first_lock.clone()],
-            error: None,
-            xmss_enforcement: vm::XmssEnforcement::install(),
-        }
+    /// verify every entry of the log, in sequence number order
+    ///
+    /// The pass replays from an empty state and an empty ledger, and the
+    /// site's committed record plays no role: every entry re-owns the
+    /// leaves its own runs consumed. Each item carries the pass of the
+    /// entry-authorization run, the entry, the state the entry's
+    /// ops leave, and the one-time positions the entry's runs consumed.
+    /// The first failure ends the pass.
+    pub fn verify(&self) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + '_ {
+        build_pass(self, None, None)
     }
 
-    /// Try to add an entry to the p.log
-    pub fn try_append(&mut self, entry: &Entry) -> Result<(), Error> {
-        let cid = entry.cid();
-        let mut plog = self.clone();
-        plog.entries.insert(cid.clone(), entry.clone());
-        let vi = plog.verify();
-        for ret in vi {
-            if let Some(e) = ret.err() {
-                return Err(LogError::VerifyFailed {
-                    msg: e.to_string(),
-                    seqno: None,
-                    entry_cid: Some(cid.clone()),
+    /// try to add one entry to the log
+    ///
+    /// The append re-verifies the whole log over a copy with the entry
+    /// inserted: the replay seeds the appended entry's runs from the
+    /// threaded ledger and the site's committed record, so every leaf
+    /// position the site already holds rejects the entry. The structural
+    /// acceptance gate runs once more over the committed state the entry
+    /// lands on. The entry, the head link, and the grown one-time record
+    /// commit only after every step passes, so a rejected append leaves
+    /// the log unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`EntryError::InvalidVersion`] for an entry whose version
+    /// differs from the current entry version, the import failure
+    /// [`ProposalError::ConsumedState`] for a malformed committed
+    /// record, the replay failure of the log, and the gate rejections of
+    /// [`crate::proposal::gate`].
+    pub fn try_append(&mut self, entry: &Entry) -> Result<(), crate::Error> {
+        // the log plays only its own current entry version
+        if entry.version() != Version::CURRENT {
+            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+        }
+        // the site's committed record, which seeds the appended entry
+        let committed_seed = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
+            ProposalError::ConsumedState {
+                msg: why.to_string(),
+            }
+        })?;
+        // the fail-closed replay of the proposed log
+        let link = entry.address().clone();
+        let mut pending = self.clone();
+        pending.entries.insert(link.clone(), entry.clone());
+        let (mut record, committed_state) = replay(&pending, Some(&committed_seed), entry)?;
+
+        // the gate re-checks the structural duties over the state the
+        // entry lands on: the well-formed log plays by them
+        crate::proposal::gate(
+            entry,
+            &committed_state,
+            &governing_of(self, entry.seqno().as_u64()),
+        )?;
+
+        // the commit: the entry joins the map, the links advance, and
+        // the record grows in the pass record over the committed seed
+        if self.entries.is_empty() {
+            self.foot = link.clone();
+        }
+        self.entries.insert(link.clone(), entry.clone());
+        self.head = link;
+        record.merge(&committed_seed);
+        self.consumed_one_time = record.export();
+        Ok(())
+    }
+
+    /// resolve the winner of one fork competition
+    ///
+    /// The call requires that every candidate carries one sequence
+    /// number and one previous link, verifies every candidate against
+    /// the committed state before that sequence number, and reports the
+    /// call-order position of the winner the ladder picks. The
+    /// one-time rules of the fork hold: every candidate runs over its
+    /// own provider, the seed of every run is the record of the replay
+    /// through the previous sequence number, and the seed carries none
+    /// of the leaves the entries at and after the fork position
+    /// consumed. A candidate that fails one step of the entry
+    /// verification leaves the candidate list and the call continues:
+    /// the provider of the candidate alone rejects every leaf position
+    /// the seed already holds, so the leaf rule of `select_winner` ranks
+    /// the verified candidates under no reuse, and the comparison stays
+    /// a pure function of the candidates. A second call with the same
+    /// candidates reports the same winner.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`LadderError::NoCompetitor`] for an empty candidate
+    /// list, [`LogError::ForkCandidatesDisagree`] for candidates that
+    /// carry different sequence numbers or previous links, the first
+    /// replay failure of the log's own prefix, and
+    /// [`LogError::ForkUnresolvable`] when no candidate verified
+    /// against the committed state.
+    pub fn resolve_fork(&self, candidates: &[Entry]) -> Result<usize, crate::Error> {
+        // an empty competition is the rejection the ladder reports
+        if candidates.is_empty() {
+            return Err(LadderError::NoCompetitor.into());
+        }
+        // the fork rule: the candidates carry one sequence number and
+        // one previous link
+        let first = &candidates[0];
+        for candidate in candidates.iter().skip(1) {
+            if candidate.seqno() != first.seqno() {
+                return Err(LogError::ForkCandidatesDisagree {
+                    msg: "the candidates carry different sequence numbers".to_string(),
+                }
+                .into());
+            }
+            if candidate.prev() != first.prev() {
+                return Err(LogError::ForkCandidatesDisagree {
+                    msg: "the candidates carry different previous links".to_string(),
                 }
                 .into());
             }
         }
-        self.entries.insert(cid.clone(), entry.clone());
-        self.head = cid;
-        // the log version derives from the entry versions: the maximum of the
-        // carried entries; appending never lowers the version
-        self.version = self
+
+        // the state, the record, and the chain fields the fork position
+        // fixes
+        let fork = fork_state(self, first.seqno().as_u64())?;
+        let vlad_bytes = self.vlad.encode_into();
+        let entries = pass_entries(self);
+
+        // the verified candidates, in call order, each over its own
+        // provider, and each with the seed of the fork position
+        let mut verified: Vec<(usize, ForkRun)> = Vec::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            if let Ok(run) = validate_fork_candidate(candidate, &vlad_bytes, &fork, &entries) {
+                verified.push((index, run));
+            }
+        }
+        if verified.is_empty() {
+            return Err(LogError::ForkUnresolvable {
+                msg: format!(
+                    "no candidate at seqno {} verified against the committed state",
+                    first.seqno()
+                ),
+            }
+            .into());
+        }
+
+        // the ladder over the verified candidates, with the record of
+        // the replay before the fork position
+        let ladder_candidates: Vec<Candidate> = verified
+            .iter()
+            .map(|(_, run)| Candidate::from(&run.reported))
+            .collect();
+        let winner = select_winner(&ladder_candidates, &fork.seed)?;
+        Ok(verified[winner].0)
+    }
+
+    /// try to replace the entry at the sequence number of one competing
+    /// entry
+    ///
+    /// The call verifies the log's own entry at the sequence number and
+    /// the competing entry against the one committed state before the
+    /// sequence number, with the one-time rules of the fork, and the
+    /// ladder compares the two: the log's own entry enters the ladder
+    /// first, and the reported flag is `false` when the log's own entry
+    /// wins the comparison over the competing entry, which a full tie
+    /// of the rungs keeps. When the competing entry wins, the call
+    /// replaces the entry at the sequence number, discards every later
+    /// entry of the log, advances the head link to the new entry, and
+    /// keeps the one-time leaves of every discarded entry in the site's
+    /// committed record, so a discarded entry cannot be appended again.
+    ///
+    /// A competing entry that fails one step of the entry verification
+    /// loses the comparison, and the call keeps the log unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`EntryError::InvalidVersion`] for an entry whose
+    /// version differs from the current entry version,
+    /// [`LogError::GenesisReplacement`] for a competing entry at the
+    /// genesis sequence number, [`LogError::InvalidSeqno`] for a
+    /// sequence number no entry of the log carries, and the replay
+    /// failure of the log or the committed record of the site.
+    pub fn try_replace(&mut self, entry: &Entry) -> Result<bool, crate::Error> {
+        // the log plays only its own current entry version
+        if entry.version() != Version::CURRENT {
+            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+        }
+        // the replace works at each sequence number after the genesis
+        // entry, which no competitor trades away
+        if entry.seqno().as_u64() == 0 {
+            return Err(LogError::GenesisReplacement.into());
+        }
+        // the site's committed record, in the canonical export form
+        let committed_seed = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
+            ProposalError::ConsumedState {
+                msg: why.to_string(),
+            }
+        })?;
+        // the one-time leaves every entry of the log consumed, which
+        // the site's record keeps when the replacement discards their
+        // entries
+        let mut old_record = OneTimePairs::new();
+        for item in self.verify() {
+            old_record.merge(&item?.consumed);
+        }
+
+        // the replay to the position, and the two verified competitors
+        let seqno = entry.seqno().as_u64();
+        let replacement = {
+            let fork = fork_state(self, seqno)?;
+            let vlad_bytes = self.vlad.encode_into();
+            let entries = pass_entries(self);
+            // the position names an entry of the log, or nothing takes
+            // its place
+            let own_entry = match entries.get(fork.position) {
+                Some((_, entry)) if entry.seqno().as_u64() == seqno => *entry,
+                _ => return Err(LogError::InvalidSeqno.into()),
+            };
+            // the log's own entry carries the same rules, and its
+            // replay failure is the replay failure of the log itself
+            let own = validate_fork_candidate(own_entry, &vlad_bytes, &fork, &entries)?;
+            let competitor = match validate_fork_candidate(entry, &vlad_bytes, &fork, &entries) {
+                Ok(run) => run,
+                // a candidate that does not verify leaves the list,
+                // and with no candidate to compare the log remains the
+                // same
+                Err(_) => return Ok(false),
+            };
+            // the ladder over the two verified competitors, with the
+            // record of the replay before the position
+            let ladder_candidates = [
+                Candidate::from(&own.reported),
+                Candidate::from(&competitor.reported),
+            ];
+            if select_winner(&ladder_candidates, &fork.seed)? == 0 {
+                None
+            } else {
+                Some(competitor)
+            }
+        };
+        let Some(replacement) = replacement else {
+            // the log's own entry wins the rule, and the log remains
+            return Ok(false);
+        };
+
+        // the commit: the entry takes its position, every later entry
+        // of the log leaves the map, the head link advances, and the
+        // site's committed record keeps the leaves of the discarded
+        // entries
+        let mut record = committed_seed;
+        record.merge(&old_record);
+        record.merge(&replacement.record);
+        self.consumed_one_time = record.export();
+        let later: Vec<Cid> = self
             .entries
-            .values()
-            .map(|entry| entry.version.as_u64())
-            .max()
-            .map_or(self.version, Version::new);
-        Ok(())
+            .iter()
+            .filter(|(_, later)| later.seqno().as_u64() >= seqno)
+            .map(|(link, _)| link.clone())
+            .collect();
+        for link in later {
+            self.entries.remove(&link);
+        }
+        let link = entry.address().clone();
+        self.entries.insert(link.clone(), entry.clone());
+        self.head = link;
+        Ok(true)
     }
 }
 
+/// replay one log to its end, and report the threaded record and the
+/// committed state that precedes the appended entry
+///
+/// # Errors
+///
+/// Reports the first replay failure of the log.
+fn replay(
+    log: &Log,
+    committed_seed: Option<&OneTimePairs>,
+    appended: &Entry,
+) -> Result<(OneTimePairs, Kvp), crate::Error> {
+    let mut pass = build_pass(log, committed_seed, Some(appended));
+    let appended_index = pass.appended;
+    let mut state_before: Option<Kvp> = None;
+    let mut previous_state: Option<Kvp> = None;
+    for (consumed, item) in (&mut pass).enumerate() {
+        let item = item?;
+        if Some(consumed) == appended_index {
+            state_before.clone_from(&previous_state);
+        }
+        previous_state = Some(item.state.clone());
+    }
+    let record = pass.record.clone();
+    Ok((record, state_before.unwrap_or_default()))
+}
+
 /// Builder for Log objects
-#[derive(Clone, Default)]
+///
+/// The builder carries the fields of the log. The build fills the foot
+/// and the head from the entries the builder carries when the caller
+/// leaves them unset, and the build rejects a log whose VLAD is missing
+/// or null.
+#[derive(Clone, Debug, Default)]
 pub struct Builder {
     version: Version,
     vlad: Option<Vlad>,
-    first_lock: Option<Script>,
     foot: Option<Cid>,
     head: Option<Cid>,
     entries: Entries,
@@ -914,873 +1455,372 @@ pub struct Builder {
 
 impl Builder {
     /// build new with version
+    #[must_use]
     pub fn new() -> Self {
-        Self {
-            version: Version::CURRENT,
-            ..Default::default()
-        }
+        Self::default()
     }
 
-    /// Set the Vlad
+    /// set the vlad identifier
+    #[must_use]
     pub fn with_vlad(mut self, vlad: &Vlad) -> Self {
         self.vlad = Some(vlad.clone());
         self
     }
 
-    /// Set the lock script for the first Entry
-    pub fn with_first_lock(mut self, script: &Script) -> Self {
-        self.first_lock = Some(script.clone());
+    /// set the foot link
+    #[must_use]
+    pub fn with_foot(mut self, foot: &Cid) -> Self {
+        self.foot = Some(foot.clone());
         self
     }
 
-    /// Set the foot Cid
-    pub fn with_foot(mut self, cid: &Cid) -> Self {
-        self.foot = Some(cid.clone());
+    /// set the head link
+    #[must_use]
+    pub fn with_head(mut self, head: &Cid) -> Self {
+        self.head = Some(head.clone());
         self
     }
 
-    /// Set the head Cid
-    pub fn with_head(mut self, cid: &Cid) -> Self {
-        self.head = Some(cid.clone());
-        self
-    }
-
-    /// Set the passed in entries to the existin entries
+    /// set the entries
+    #[must_use]
     pub fn with_entries(mut self, entries: &Entries) -> Self {
-        self.entries.append(&mut entries.clone());
+        self.entries = entries.clone();
         self
     }
 
-    /// Add an entry at the head of the log and adjust the head and possibly
-    /// the foot if this is the only entry
+    /// add one entry to the map, and advance the links over it
+    #[must_use]
     pub fn append_entry(mut self, entry: &Entry) -> Self {
-        let cid = entry.cid();
-        self.head = Some(cid.clone());
-        // update the foot if this is the first entry
-        if self.entries.is_empty() {
-            self.foot = Some(cid.clone());
+        let link = entry.address().clone();
+        if self.entries.is_empty() && self.foot.is_none() {
+            self.foot = Some(link.clone());
         }
-        self.entries.insert(cid.clone(), entry.clone());
+        if self.head.is_none() {
+            self.head = Some(link.clone());
+        }
+        self.entries.insert(link, entry.clone());
         self
     }
 
-    /// Try to build the Log
-    pub fn try_build(&self) -> Result<Log, Error> {
-        let vlad = self.vlad.clone().ok_or(LogError::MissingVlad)?;
-        let first_lock = self
-            .first_lock
-            .clone()
-            .ok_or(LogError::MissingFirstEntryLockScript)?;
-        let foot = self.foot.clone().ok_or(LogError::MissingFoot)?;
-        let head = self.head.clone().ok_or(LogError::MissingHead)?;
-        let entries = self.entries.clone();
-        if entries.is_empty() {
-            return Err(LogError::MissingEntries.into());
-        } else {
-            // start at the head and walk the prev links to the foot to ensure
-            // they are all connected
-            let mut c = head.clone();
-            let f = foot.clone();
-            while c != f {
-                if let Some(entry) = entries.get(&c) {
-                    if c != entry.cid() {
-                        return Err(LogError::EntryCidMismatch.into());
-                    }
-                    c = entry.prev();
-                    if c.is_null() {
-                        return Err(LogError::BrokenEntryLinks.into());
-                    }
-                } else {
-                    return Err(LogError::BrokenPrevLink.into());
-                }
-            }
+    /// build a complete log
+    ///
+    /// The build rejects a log whose VLAD is missing or null, and fills
+    /// the foot and the head from the entries in sequence-number order
+    /// when the caller leaves them unset.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`LogError::MissingVlad`] for a missing or a null VLAD.
+    pub fn try_build(self) -> Result<Log, crate::Error> {
+        let vlad = self.vlad.ok_or(LogError::MissingVlad)?;
+        if vlad.is_null() {
+            return Err(LogError::MissingVlad.into());
         }
-        // the log version derives from the entry versions: the maximum of the
-        // carried entries, falling back to the builder's version when there
-        // are no entries
-        let version = entries
-            .values()
-            .map(|entry| entry.version.as_u64())
-            .max()
-            .map_or(self.version, Version::new);
+        // the entry links fill from the entries in entry order
+        let entries = self.entries;
+        let (foot, head) = if entries.is_empty() {
+            (
+                self.foot.unwrap_or_else(Cid::null),
+                self.head.unwrap_or_else(Cid::null),
+            )
+        } else {
+            let mut list: Vec<&Entry> = entries.values().collect();
+            list.sort_by_key(|entry| entry.seqno().as_u64());
+            (
+                self.foot.unwrap_or_else(|| list[0].address().clone()),
+                self.head
+                    .unwrap_or_else(|| list[list.len() - 1].address().clone()),
+            )
+        };
         Ok(Log {
-            version,
+            version: self.version,
             vlad,
-            first_lock,
             foot,
             head,
             entries,
+            consumed_one_time: Vec::new(),
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{Key, Op, SeqNo, Value};
-    use multi_hash::mh;
-    use multi_key::{EncodedMultikey, Multikey, ViewBuilder};
-    use multi_vlad::vlad;
-    use std::path::PathBuf;
+    use super::{Builder, Log};
+    use crate::types::Version;
+    use multi_trait::TryDecodeFrom;
 
-    fn load_script(path: &Key, file_name: &str) -> Script {
-        // CARGO_MANIFEST_DIR points to crates/provenance-log
-        // Need to go up to workspace root, then into examples/provenance-log/wast
-        let mut pb = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        pb.push("examples/provenance-log/wast");
-        pb.push(file_name);
-        crate::script::Builder::from_code_file(&pb)
-            .with_path(path)
-            .try_build()
-            .unwrap()
-    }
-
-    fn get_key_update_op(k: &str, key: &Multikey) -> Op {
-        let kcv = ViewBuilder::new(key).conv().build().unwrap();
-        let pk = kcv.to_public_key().unwrap();
-        Op::Update(k.try_into().unwrap(), Value::Data(pk.into()))
-    }
-
-    fn get_hash_update_op(k: &str, preimage: &str) -> Op {
-        let mut hash_builder = mh::Builder::new(Codec::Sha3512)
-            .expect("SHA3-512 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(preimage.as_bytes());
-        let mh = hash_builder.try_build().unwrap();
-        Op::Update(k.try_into().unwrap(), Value::Data(mh.into()))
-    }
-
+    /// the builder rejects a log whose VLAD is missing
     #[test]
-    fn test_default() {
-        let log = Log::default();
-        assert_eq!(Vlad::default(), log.vlad);
-        assert_eq!(log.iter().next(), None);
+    fn test_build_rejects_a_missing_vlad() {
+        let built = Builder::new().try_build();
+        assert!(built.is_err());
     }
 
+    /// an empty default log reports no items, and its wire decodes to a
+    /// rejection because the wire carries no vlad
     #[test]
-    fn test_builder() {
-        // the ephemeral key is a merkle-tree Lamport key (the recommended
-        // default) at depth 1: leaf 0 signs the vlad, leaf 1 signs the first
-        // entry, exhausting the tree
-        let ephemeral = multi_key::Builder::new_from_random_bytes_with_depth(
-            Codec::LamportMerkleBlake3256Priv,
-            1,
-            &mut rand_010::rng(),
-        )
-        .unwrap()
-        .try_build()
-        .unwrap();
-        let key = EncodedMultikey::try_from(
-            "fba2480260874657374206b6579010120d784f92e18bdba433b8b0f6cbf140bc9629ff607a59997357b40d22c3883a3b8"
-        )
-        .unwrap();
-
-        // build a vlad with the stateful ephemeral key, capturing the advanced
-        // key state (leaf 0 consumed)
-        let (vlad, advanced) = vlad::Builder::default()
-            .with_signing_key(&ephemeral)
-            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
-            .try_build_advance()
-            .unwrap();
-
-        // the vlad signature is a merkle-Lamport signature at depth 1
-        assert_eq!(vlad.multisig().depth(), Some(1));
-
-        // load the entry scripts
-        let lock = load_script(&Key::default(), "lock.wast");
-        let unlock = load_script(&Key::default(), "unlock.wast");
-        // the verifier needs the ephemeral tree-root public key at /vlad/key;
-        // the advanced key has the same public half as the original
-        let vlad_key_op = get_key_update_op("/vlad/key", &advanced);
-        let pubkey_op = get_key_update_op("/keys/primary", &key);
-
-        let entry = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .add_op(&vlad_key_op)
-            .add_op(&pubkey_op)
-            .try_build(|e| {
-                // get the serialized version of the entry (with empty proof)
-                let ev: Vec<u8> = e.clone().into();
-                // sign with the advanced stateful key: leaf 1 is consumed
-                let sv = ViewBuilder::new(&advanced).sign().build().unwrap();
-                let (ms, advanced2) = sv.sign_advance(&ev, false, None).unwrap();
-                // leaf 1 was the last leaf; the tree is now exhausted
-                let mv = ViewBuilder::new(&advanced2).merkle_state().build().unwrap();
-                assert_eq!(mv.next_index().unwrap(), 2);
-                assert_eq!(mv.remaining_signatures().unwrap(), 0);
-                // store the signature as proof
-                let sig: Vec<u8> = ms.into();
-                Ok(BTreeMap::from([("primary".to_string(), sig)]))
-            })
-            .unwrap();
-
-        // load the first lock script
-        let first = load_script(&Key::default(), "first.wast");
-
-        let log = Builder::new()
-            .with_vlad(&vlad)
-            .with_first_lock(&first)
-            .append_entry(&entry)
-            .try_build()
-            .unwrap();
-
-        assert_eq!(vlad, log.vlad);
-        assert!(!log.foot.is_null());
-        assert!(!log.head.is_null());
-        assert_eq!(log.foot, log.head);
-        assert_eq!(Some(entry), log.iter().next().cloned());
-        let verify_iter = log.verify();
-        for ret in verify_iter {
-            if let Some(e) = ret.err() {
-                panic!("verify failed: {e}");
-            }
-        }
-    }
-
-    #[test]
-    #[cfg(feature = "slow-tests")]
-    fn test_xmss_index_reuse_rejected_in_plog() {
-        use multi_key::mk;
-
-        let mut rng = rand_010::rng();
-        // ephemeral ed25519 key signs the vlad and the foot entry
-        let ephemeral = mk::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
-            .unwrap()
-            .try_build()
-            .unwrap();
-        // a single XMSS-SHA2_10_256 key signs the following entries; because the
-        // stateless sign view does not advance the stored key, every signature it
-        // produces consumes leaf index 0 — i.e. the second one is a reuse.
-        let xmss = mk::Builder::new_from_random_bytes(Codec::XmssSha210256Priv, &mut rng)
-            .unwrap()
-            .try_build()
-            .unwrap();
-
-        let vlad = vlad::Builder::default()
-            .with_signing_key(&ephemeral)
-            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
-            .try_build()
-            .unwrap();
-
-        let lock = load_script(&Key::default(), "lock.wast");
-        let unlock = load_script(&Key::default(), "unlock.wast");
-        let first = load_script(&Key::default(), "first.wast");
-
-        let vlad_key_op = get_key_update_op("/vlad/key", &ephemeral);
-        let xmss_primary_op = get_key_update_op("/keys/primary", &xmss);
-
-        // foot: registers the XMSS public key as /keys/primary, self-signed by
-        // the ephemeral key (validated by first.wast)
-        let e1 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::FIRST)
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .add_op(&vlad_key_op)
-            .add_op(&xmss_primary_op)
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let ms = ViewBuilder::new(&ephemeral)
-                    .sign()
-                    .build()
-                    .unwrap()
-                    .sign(&ev, false, None)
-                    .unwrap();
-                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
-            })
-            .unwrap();
-
-        // seqno 1: signed by the XMSS key at leaf index 0 (valid), keeps
-        // /keys/primary = XMSS pub so the same key validates the next entry
-        let e2 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::new(1))
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .with_prev(&e1.cid())
-            .add_op(&xmss_primary_op)
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let ms = ViewBuilder::new(&xmss)
-                    .sign()
-                    .build()
-                    .unwrap()
-                    .sign(&ev, false, None)
-                    .unwrap();
-                assert_eq!(ms.sig_index(), Some(0));
-                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
-            })
-            .unwrap();
-
-        // a log of the foot + one valid XMSS entry must verify cleanly
-        let good_log = Builder::new()
-            .with_vlad(&vlad)
-            .with_first_lock(&first)
-            .append_entry(&e1)
-            .append_entry(&e2)
-            .try_build()
-            .unwrap();
-        for ret in good_log.verify() {
-            assert!(ret.is_ok(), "valid XMSS log should verify: {:?}", ret.err());
-        }
-
-        // seqno 2: signed by the SAME XMSS key, which again consumes leaf index 0
-        // — a reuse that simulates restoring the key from an old snapshot
-        let e3 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::new(2))
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .with_prev(&e2.cid())
-            .add_op(&xmss_primary_op)
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let ms = ViewBuilder::new(&xmss)
-                    .sign()
-                    .build()
-                    .unwrap()
-                    .sign(&ev, false, None)
-                    .unwrap();
-                assert_eq!(ms.sig_index(), Some(0)); // reused index
-                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
-            })
-            .unwrap();
-
-        let reuse_log = Builder::new()
-            .with_vlad(&vlad)
-            .with_first_lock(&first)
-            .append_entry(&e1)
-            .append_entry(&e2)
-            .append_entry(&e3)
-            .try_build()
-            .unwrap();
-
-        // verification must fail on the reusing entry
-        let results: Vec<_> = reuse_log.verify().collect();
-        let err = results
-            .iter()
-            .find_map(|r| r.as_ref().err())
-            .expect("XMSS index reuse must be rejected by plog verification");
-        let msg = err.to_string();
+    fn test_an_empty_log_reports_no_items() {
+        let empty = Log::default();
+        assert_eq!(empty.verify().count(), 0, "an empty log reports no items");
+        let wire = Vec::from(empty.clone());
         assert!(
-            msg.contains("reused") || msg.contains("rolled back"),
-            "expected an XMSS index-reuse error, got: {msg}"
+            Log::try_decode_from(wire.as_slice()).is_err(),
+            "a log whose wire carries no vlad rejects at decode"
         );
     }
 
+    /// the current version is the version the builder carries
     #[test]
-    fn test_lamport_one_time_reuse_rejected_in_plog() {
-        use multi_key::mk;
-
-        let mut rng = rand_010::rng();
-        let ephemeral = mk::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
-            .unwrap()
-            .try_build()
-            .unwrap();
-        // a single Lamport key signs two entries; the second use must be rejected
-        let lamport = mk::Builder::new_from_random_bytes(Codec::LamportSha3256Priv, &mut rng)
-            .unwrap()
-            .try_build()
-            .unwrap();
-
-        let vlad = vlad::Builder::default()
-            .with_signing_key(&ephemeral)
-            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
-            .try_build()
-            .unwrap();
-
-        let lock = load_script(&Key::default(), "lock.wast");
-        let unlock = load_script(&Key::default(), "unlock.wast");
-        let first = load_script(&Key::default(), "first.wast");
-
-        let vlad_key_op = get_key_update_op("/vlad/key", &ephemeral);
-        let lamport_primary_op = get_key_update_op("/keys/primary", &lamport);
-
-        // foot: registers the Lamport public key as /keys/primary
-        let e1 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::FIRST)
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .add_op(&vlad_key_op)
-            .add_op(&lamport_primary_op)
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let ms = ViewBuilder::new(&ephemeral)
-                    .sign()
-                    .build()
-                    .unwrap()
-                    .sign(&ev, false, None)
-                    .unwrap();
-                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
-            })
-            .unwrap();
-
-        // seqno 1: first (valid) use of the Lamport key, keeps /keys/primary
-        let e2 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::new(1))
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .with_prev(&e1.cid())
-            .add_op(&lamport_primary_op)
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let ms = ViewBuilder::new(&lamport)
-                    .sign()
-                    .build()
-                    .unwrap()
-                    .sign(&ev, false, None)
-                    .unwrap();
-                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
-            })
-            .unwrap();
-
-        // foot + one valid Lamport entry must verify cleanly
-        let good_log = Builder::new()
-            .with_vlad(&vlad)
-            .with_first_lock(&first)
-            .append_entry(&e1)
-            .append_entry(&e2)
-            .try_build()
-            .unwrap();
-        for ret in good_log.verify() {
-            assert!(
-                ret.is_ok(),
-                "valid Lamport log should verify: {:?}",
-                ret.err()
-            );
-        }
-
-        // seqno 2: SECOND use of the same Lamport key — a one-time-key reuse
-        let e3 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::new(2))
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .with_prev(&e2.cid())
-            .add_op(&lamport_primary_op)
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let ms = ViewBuilder::new(&lamport)
-                    .sign()
-                    .build()
-                    .unwrap()
-                    .sign(&ev, false, None)
-                    .unwrap();
-                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
-            })
-            .unwrap();
-
-        let reuse_log = Builder::new()
-            .with_vlad(&vlad)
-            .with_first_lock(&first)
-            .append_entry(&e1)
-            .append_entry(&e2)
-            .append_entry(&e3)
-            .try_build()
-            .unwrap();
-
-        let results: Vec<_> = reuse_log.verify().collect();
-        let err = results
-            .iter()
-            .find_map(|r| r.as_ref().err())
-            .expect("Lamport one-time-key reuse must be rejected by plog verification");
-        assert!(
-            err.to_string().contains("reused"),
-            "expected a Lamport reuse error, got: {err}"
-        );
+    fn test_the_builder_carries_the_current_version() {
+        assert_eq!(Builder::new().version, Version::CURRENT);
     }
 
+    /// the target runs of one pass decide and report identically in
+    /// every schedule order
+    ///
+    /// The schedule of the op and binding runs is the part of the
+    /// evaluation whose order varies, so the test builds one real entry
+    /// over a governing list that carries the root binding and one
+    /// delegate binding above two op targets. The decision rule runs the
+    /// two op targets' runs and one binding-change run of the delegate
+    /// binding, whose proofs the build carries like any other entry, and
+    /// the drive runs the schedule in the canonical order and in the
+    /// reverse order. The decision and the report ride both orders
+    /// identically, in the canonical report order. The delegate lock's
+    /// check binds the run's own proof over the challenge the entry body
+    /// squeezes, whose bytes the build and the verify squeeze alike.
     #[test]
-    fn test_merkle_leaf_reuse_rejected_in_plog() {
-        use multi_key::mk;
+    fn test_the_pass_rides_any_schedule_order() {
+        use std::collections::BTreeMap;
 
-        let mut rng = rand_010::rng();
-        // a stateless ephemeral key signs the vlad and the foot entry
-        let ephemeral = mk::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
-            .unwrap()
-            .try_build()
-            .unwrap();
-        // a depth-1 merkle key holds exactly two one-time leaves; the primary
-        // key published at /keys/primary signs entries with it
-        let merkle = mk::Builder::new_from_random_bytes_with_depth(
-            Codec::LamportMerkleBlake3256Priv,
-            1,
-            &mut rng,
-        )
-        .unwrap()
-        .try_build()
-        .unwrap();
+        use crate::engine::LockInstruction;
+        use crate::entry::BuildInputs;
+        use crate::lock::LockBinding;
+        use crate::op::Op;
+        use crate::pairs::Kvp;
+        use crate::proof::{Family, Purpose};
+        use crate::proposal;
+        use crate::provider::PlogProvider;
+        use crate::types::SeqNo;
+        use crate::value::Value;
+        use multi_codec::Codec;
+        use multi_key::ViewBuilder;
+        use multi_proof::{Builder as ContainerBuilder, PublicValue, Reference};
+        use multi_transcript::ValueIndex;
+        use multi_vlad::Builder as VladBuilder;
 
-        let vlad = vlad::Builder::default()
-            .with_signing_key(&ephemeral)
-            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
-            .try_build()
-            .unwrap();
-
-        let lock = load_script(&Key::default(), "lock.wast");
-        let unlock = load_script(&Key::default(), "unlock.wast");
-        let first = load_script(&Key::default(), "first.wast");
-
-        let vlad_key_op = get_key_update_op("/vlad/key", &ephemeral);
-        let merkle_primary_op = get_key_update_op("/keys/primary", &merkle);
-
-        // foot: registers the merkle public key as /keys/primary
-        let e1 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::FIRST)
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .add_op(&vlad_key_op)
-            .add_op(&merkle_primary_op)
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let ms = ViewBuilder::new(&ephemeral)
-                    .sign()
-                    .build()
-                    .unwrap()
-                    .sign(&ev, false, None)
-                    .unwrap();
-                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
-            })
-            .unwrap();
-
-        // seqno 1: leaf 0 signs the entry
-        let e2 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::new(1))
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .with_prev(&e1.cid())
-            .add_op(&merkle_primary_op)
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let (ms, advanced) = ViewBuilder::new(&merkle)
-                    .sign()
-                    .build()
-                    .unwrap()
-                    .sign_advance(&ev, false, None)
-                    .unwrap();
-                // leaf 0 consumed; the advanced state would be persisted here.
-                // A real signer would advance; this test intentionally keeps
-                // using the stale original state below to attempt reuse.
-                let mv = ViewBuilder::new(&advanced).merkle_state().build().unwrap();
-                assert_eq!(mv.next_index().unwrap(), 1);
-                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
-            })
-            .unwrap();
-
-        // foot + one valid merkle entry must verify cleanly
-        let good_log = Builder::new()
-            .with_vlad(&vlad)
-            .with_first_lock(&first)
-            .append_entry(&e1)
-            .append_entry(&e2)
-            .try_build()
-            .unwrap();
-        for ret in good_log.verify() {
-            assert!(
-                ret.is_ok(),
-                "valid merkle log should verify: {:?}",
-                ret.err()
-            );
-        }
-
-        // seqno 2: leaf 0 AGAIN — the tree only holds leaves 0 and 1, and leaf
-        // 0 was already consumed by the previous entry. Signing with stale
-        // state (the original key) produces a leaf-0 signature, which wacc
-        // must reject as reused/rolled back.
-        let e3 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::new(2))
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .with_prev(&e2.cid())
-            .add_op(&merkle_primary_op)
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let ms = ViewBuilder::new(&merkle)
-                    .sign()
-                    .build()
-                    .unwrap()
-                    .sign_advance(&ev, false, None)
-                    .unwrap()
-                    .0;
-                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
-            })
-            .unwrap();
-
-        let reuse_log = Builder::new()
-            .with_vlad(&vlad)
-            .with_first_lock(&first)
-            .append_entry(&e1)
-            .append_entry(&e2)
-            .append_entry(&e3)
-            .try_build()
-            .unwrap();
-
-        let results: Vec<_> = reuse_log.verify().collect();
-        let err = results
-            .iter()
-            .find_map(|r| r.as_ref().err())
-            .expect("merkle-Lamport leaf reuse must be rejected by plog verification");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("reused") || msg.contains("rolled back"),
-            "expected a merkle leaf-reuse error, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn test_entry_iterator() {
-        let ephemeral = EncodedMultikey::try_from(
-            "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-        )
-        .unwrap();
-        let key1 = EncodedMultikey::try_from(
-            "fba2480260874657374206b6579010120d784f92e18bdba433b8b0f6cbf140bc9629ff607a59997357b40d22c3883a3b8"
-        )
-        .unwrap();
-        let key2 = EncodedMultikey::try_from(
-            "fba2480260874657374206b65790101203f4c94407de791e53b4df12ef1d5534d1b19ff2ccfccba4ccc4722b6e5e8ea07"
-        )
-        .unwrap();
-        let key3 = EncodedMultikey::try_from(
-            "fba2480260874657374206b6579010120518e3ea918b1168d29ca7e75b0ca84be1ad6edf593a47828894a5f1b94a83bd4"
-        )
-        .unwrap();
-
-        // create a vlad
-        let vlad = vlad::Builder::default()
-            .with_signing_key(&ephemeral)
-            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
-            .try_build()
-            .unwrap();
-
-        let vlad_key_op = get_key_update_op("/vlad/key", &ephemeral);
-        let pubkey1_op = get_key_update_op("/keys/primary", &key1);
-        let pubkey2_op = get_key_update_op("/keys/primary", &key2);
-        let pubkey3_op = get_key_update_op("/keys/primary", &key3);
-        let preimage1_op = get_hash_update_op("/hash", "for great justice");
-        let preimage2_op = get_hash_update_op("/hash", "move every zig");
-
-        // load the entry scripts
-        let lock = load_script(&Key::default(), "lock.wast");
-        let unlock = load_script(&Key::default(), "unlock.wast");
-
-        // create the first, self-signed Entry object
-        let e1 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::FIRST)
-            .add_lock(&lock) // "/" -> lock.wast
-            .with_unlock(&unlock)
-            .add_op(&vlad_key_op) // "/vlad/key"
-            .add_op(&pubkey1_op) // "/keys/primary"
-            .add_op(&preimage1_op) // "/preimage"
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let sv = ViewBuilder::new(&ephemeral).sign().build().unwrap();
-                let ms = sv.sign(&ev, false, None).unwrap();
-                let sig: Vec<u8> = ms.into();
-                Ok(BTreeMap::from([("primary".to_string(), sig)]))
-            })
-            .unwrap();
-
-        //println!("{:?}", e1);
-        let e2 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::new(1))
-            .add_lock(&lock) // "/" -> lock.wast
-            .with_unlock(&unlock)
-            .with_prev(&e1.cid())
-            .add_op(&Op::Delete("/vlad/key".try_into().unwrap())) // "/vlad/key"
-            .add_op(&pubkey2_op) // "/keys/primary"
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let sv = ViewBuilder::new(&key1).sign().build().unwrap();
-                let ms = sv.sign(&ev, false, None).unwrap();
-                let sig: Vec<u8> = ms.into();
-                Ok(BTreeMap::from([("primary".to_string(), sig)]))
-            })
-            .unwrap();
-
-        //println!("{:?}", e2);
-        let e3 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::new(2))
-            .add_lock(&lock) // "/" -> lock.wast
-            .with_unlock(&unlock)
-            .with_prev(&e2.cid())
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let sv = ViewBuilder::new(&key2).sign().build().unwrap();
-                let ms = sv.sign(&ev, false, None).unwrap();
-                let sig: Vec<u8> = ms.into();
-                Ok(BTreeMap::from([("primary".to_string(), sig)]))
-            })
-            .unwrap();
-
-        //println!("{:?}", e3);
-        let e4 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::new(3))
-            .add_lock(&lock) // "/" -> lock.wast
-            .with_unlock(&unlock)
-            .with_prev(&e3.cid())
-            .add_op(&pubkey3_op) // "/keys/primary"
-            .add_op(&preimage2_op) // "/preimage"
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let sv = ViewBuilder::new(&key2).sign().build().unwrap();
-                let ms = sv.sign(&ev, false, None).unwrap();
-                let sig: Vec<u8> = ms.into();
-                Ok(BTreeMap::from([("primary".to_string(), sig)]))
-            })
-            .unwrap();
-        //println!("{:?}", e4);
-
-        // load the first lock script
-        let first = load_script(&Key::default(), "first.wast");
-
-        let log = Builder::new()
-            .with_vlad(&vlad)
-            .with_first_lock(&first)
-            .append_entry(&e1) // foot
-            .append_entry(&e2)
-            .append_entry(&e3)
-            .append_entry(&e4) // head
-            .try_build()
-            .unwrap();
-
-        assert_eq!(vlad, log.vlad);
-        assert_eq!(4, log.entries.len());
-        let mut iter = log.iter();
-        assert_eq!(Some(&e1), iter.next());
-        assert_eq!(Some(&e2), iter.next());
-        assert_eq!(Some(&e3), iter.next());
-        assert_eq!(Some(&e4), iter.next());
-        assert_eq!(None, iter.next());
-        let verify_iter = log.verify();
-        for ret in verify_iter {
-            match ret {
-                Ok((c, _, _)) => {
-                    println!("check count: {c}");
-                }
-                Err(e) => {
-                    println!("verify failed: {e}");
-                    panic!();
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_mid_log_null_prev_link_rejected() {
-        let mut rng = rand_010::rng();
-        // stateless keys keep the merkle guard out of the picture; the probe
-        // targets the prev-link check alone
-        let ephemeral = multi_key::mk::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
-            .unwrap()
-            .try_build()
-            .unwrap();
-        let primary = multi_key::mk::Builder::new_from_random_bytes(Codec::Ed25519Priv, &mut rng)
-            .unwrap()
-            .try_build()
-            .unwrap();
-
-        let vlad = vlad::Builder::default()
-            .with_signing_key(&ephemeral)
-            .with_message(&[0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
-            .try_build()
-            .unwrap();
-
-        let lock = load_script(&Key::default(), "lock.wast");
-        let unlock = load_script(&Key::default(), "unlock.wast");
-        let first = load_script(&Key::default(), "first.wast");
-
-        let e1 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::FIRST)
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .add_op(&get_key_update_op("/vlad/key", &ephemeral))
-            .add_op(&get_key_update_op("/keys/primary", &primary))
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let ms = ViewBuilder::new(&ephemeral)
-                    .sign()
-                    .build()
-                    .unwrap()
-                    .sign(&ev, false, None)
-                    .unwrap();
-                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
-            })
-            .unwrap();
-
-        // e2 omits with_prev(): its prev link stays null while seqno is 1 —
-        // a spliced chain that VerifyIter must reject
-        let e2 = entry::Builder::default()
-            .with_version(Version::LEGACY)
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::new(1))
-            .add_lock(&lock)
-            .with_unlock(&unlock)
-            .try_build(|e| {
-                let ev: Vec<u8> = e.clone().into();
-                let ms = ViewBuilder::new(&primary)
-                    .sign()
-                    .build()
-                    .unwrap()
-                    .sign(&ev, false, None)
-                    .unwrap();
-                Ok(BTreeMap::from([("primary".to_string(), ms.into())]))
-            })
-            .unwrap();
-
-        // build the Log directly (fields are public) so Log::try_build's
-        // prev-chain walk does not reject it first; this models an
-        // attacker-supplied serialized log
-        let log = Log {
-            version: Version::CURRENT,
-            vlad: vlad.clone(),
-            first_lock: first,
-            foot: e1.cid(),
-            head: e2.cid(),
-            entries: BTreeMap::from([(e1.cid(), e1.clone()), (e2.cid(), e2.clone())]),
+        let reference = |name: &str| {
+            PublicValue::Reference(
+                Reference::new(String::from(name)).expect("the reference name fits the cap"),
+            )
         };
+        let push =
+            |index: u32| -> LockInstruction { LockInstruction::Push(ValueIndex::new(index)) };
 
-        let results: Vec<_> = log.verify().collect();
-        let err = results
-            .iter()
-            .find_map(|r| r.as_ref().err())
-            .expect("a mid-log entry with a null prev link must fail verification");
+        // one ML-DSA key, whose public form the two locks bind and the
+        // prover handles name
+        let primary =
+            multi_key::Builder::new_from_random_bytes(Codec::MlDsa65Priv, &mut rand_010::rng())
+                .expect("the key builder stages")
+                .try_build()
+                .expect("the key mints");
+        let public = Vec::from(
+            &ViewBuilder::new(&primary)
+                .conv()
+                .build()
+                .expect("the public view builds")
+                .to_public_key()
+                .expect("the public key derives"),
+        );
+
+        // the root lock: the verifier checks the entry proof over the
+        // challenge the entry fields squeeze, and the prover signs the
+        // challenge with the `signer` handle
+        let root_lock = ContainerBuilder::engine(Purpose::EventAuthorization, Family::Signature)
+            .public_values(vec![
+                reference("/proofs/entry"),
+                PublicValue::Bytes(b"entry".to_vec()),
+                reference("/entry"),
+                PublicValue::Bytes(b"sign-message".to_vec()),
+                PublicValue::Bytes(public.clone()),
+                reference("signer"),
+            ])
+            .verifier(vec![
+                push(1),
+                push(2),
+                push(3),
+                LockInstruction::Absorb,
+                push(4),
+                LockInstruction::Squeeze,
+                push(5),
+                LockInstruction::CheckDetachedSignature,
+            ])
+            .prover(vec![
+                push(2),
+                push(3),
+                LockInstruction::Absorb,
+                push(4),
+                LockInstruction::Squeeze,
+                push(6),
+                LockInstruction::Sign,
+            ])
+            .try_build()
+            .expect("the root lock builds");
+
+        // the delegate lock of the binding at /keys-sub/: like the root
+        // lock, whose signature operand is the run's own proof and whose
+        // absorbed data is the entry body, whose bytes the squeeze folds
+        // the same in the build and in the verify
+        let sub_lock = ContainerBuilder::engine(Purpose::EventAuthorization, Family::Signature)
+            .public_values(vec![
+                reference("/ctx/entry/body"),
+                PublicValue::Bytes(b"sub-run".to_vec()),
+                PublicValue::Bytes(b"sub-challenge".to_vec()),
+                PublicValue::Bytes(public.clone()),
+                reference("proof"),
+                reference("signer"),
+            ])
+            .verifier(vec![
+                push(5),
+                push(2),
+                push(1),
+                LockInstruction::Absorb,
+                push(3),
+                LockInstruction::Squeeze,
+                push(4),
+                LockInstruction::CheckDetachedSignature,
+            ])
+            .prover(vec![
+                push(2),
+                push(1),
+                LockInstruction::Absorb,
+                push(3),
+                LockInstruction::Squeeze,
+                push(6),
+                LockInstruction::Sign,
+            ])
+            .try_build()
+            .expect("the delegate lock builds");
+
+        // the governing binding list: the root at index 0, the delegate
+        // at /keys-sub/ at index 1
+        let governing = LockBinding::canonical(vec![
+            LockBinding::new(crate::key::Key::default(), root_lock).expect("the root binds"),
+            LockBinding::new(
+                crate::key::Key::try_from("/keys-sub/").expect("the path parses"),
+                sub_lock,
+            )
+            .expect("the delegate binds"),
+        ])
+        .expect("the list is canonical");
+
+        // the vlad of the drive, whose message is the root lock
+        let vlad = VladBuilder::default()
+            .with_signing_key(&primary)
+            .with_message(&crate::wire::vlad_message_bytes(governing[0].lock()))
+            .try_build()
+            .expect("the VLAD builds");
+
+        // the entry: two Str ops under the delegate binding, whose runs
+        // the build proves with the delegate signer handle at index 1
+        let ops = vec![
+            Op::Update(
+                crate::key::Key::try_from("/keys-sub/primary").expect("the path parses"),
+                Value::Str(String::from("alpha")),
+            ),
+            Op::Update(
+                crate::key::Key::try_from("/keys-sub/recovery").expect("the path parses"),
+                Value::Str(String::from("beta")),
+            ),
+        ];
+        let committed = Kvp::new();
+        let mut proposed = committed.clone();
+        for op in &ops {
+            proposed.apply_op(op).expect("the op applies");
+        }
+        let inputs = BuildInputs {
+            bindings: governing.clone(),
+            governing: governing.clone(),
+            op_signers: Vec::new(),
+            change_signers: BTreeMap::from([(1, public.clone())]),
+            authorization_lock: governing[0].lock().clone(),
+            authorization_signer: public.clone(),
+            genesis: false,
+        };
+        let provider = PlogProvider::new(Purpose::EventAuthorization, vec![primary]);
+        let entry = crate::entry::Builder::new()
+            .with_vlad(&vlad)
+            .with_seqno(&SeqNo::new(1))
+            .with_ops(&ops)
+            .try_build(&committed, &proposed, &provider, &inputs)
+            .expect("the entry builds");
+        drop(provider);
+
+        // the schedule the resolver fixes, and the two orders the drive
+        // runs
+        let runs = proposal::resolve_runs(&entry, &governing).expect("the schedule resolves");
         assert!(
-            err.to_string().contains("prev link does not match"),
-            "expected a prev-link error, got: {err}"
+            matches!(
+                runs.authorization,
+                proposal::RunAuthority::Authorization(..)
+            ),
+            "the entry runs the root binding at /",
+        );
+        assert_eq!(
+            runs.bindings
+                .iter()
+                .map(|run| run.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bind/1/lock/1", "op/0/lock/1", "op/1/lock/1"],
+            "one run per op target and per binding-change target",
+        );
+        let mut reversed = runs.bindings.clone();
+        reversed.reverse();
+        let seeds = crate::pairs::OneTimePairs::new();
+        let canonical = super::VerifyIter::run_scheduled(
+            &entry,
+            &committed,
+            &proposed,
+            &governing,
+            &seeds,
+            &seeds,
+            &runs.authorization,
+            &runs.possessions,
+            &runs.bindings,
+        )
+        .expect("the canonical order passes");
+        let reverse = super::VerifyIter::run_scheduled(
+            &entry,
+            &committed,
+            &proposed,
+            &governing,
+            &seeds,
+            &seeds,
+            &runs.authorization,
+            &runs.possessions,
+            &reversed,
+        )
+        .expect("the reverse order passes");
+
+        // the decision and the report ride both orders identically, and
+        // the report carries the canonical order: the targets in
+        // proof-name order, each target's runs from its deeper binding
+        assert_eq!(
+            canonical.pass, reverse.pass,
+            "the pass is free of the schedule order",
+        );
+        assert_eq!(
+            canonical.runs, reverse.runs,
+            "the report is free of the schedule order",
+        );
+        assert_eq!(
+            canonical
+                .runs
+                .iter()
+                .map(|run| run.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bind/1/lock/1", "op/0/lock/1", "op/1/lock/1"],
+            "the targets carry the proof-name order",
         );
     }
 }
-
-/*
-the gifts of wilderness are given
-—in no small measure or part—
-to those who call it livin'
-having outside inside their heart
-*/

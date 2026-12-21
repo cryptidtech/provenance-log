@@ -1,7 +1,7 @@
 [package]
 name = "provenance-log"
-version = "2.4.0"
-edition = "2021"
+version = "7.0.0"
+edition = "2024"
 rust-version = "1.99"
 authors = ["Dave Grantham <dwg@linuxprogrammer.org>"]
 description = "Programmable cryptographic provenance logs"
@@ -9,53 +9,250 @@ repository = "https://github.com/cryptidtech/provenance-log.git"
 readme = "README.md"
 keywords = ["provenance", "provenance-logs", "multiformats"]
 categories = ["cryptography", "data-structures"]
-license = "FSL-1.1-Apache-2.0"
+license = "Apache-2.0"
 
 [features]
-default = ["serde", "dag_cbor"]
-dag_cbor = ["dep:multi-cbor", "multi-cbor/tags", "multi-cid/dag_cbor", "multi-vlad/dag_cbor"]
+# The default build carries the standard library, the serde traits, and
+# the multiformats wire form, the only wire form of this crate: the
+# serde traits always compile the multiformats bytes.
+default = ["std", "serde", "multiformats"]
+# The FIPS-mode build. multi-sponge carries no fips feature and its sha3
+# and blake2 transcript features are additive, so a fips build cannot
+# switch them off: the interpreter of the log rejects every transcript
+# hash outside SHA2-512 instead, and multi-hash keeps its fips codec
+# allowlist for the lock-address digest. Challenge values still differ
+# between modes, so proofs verify only in the mode they were built in.
+fips = ["multi-hash/fips"]
+# Six classic signature codecs additionally authorized for both protocol
+# purposes. Post-quantum remains the default set in every build.
+compat = []
+# The MPC-in-the-head check through the multi-mpcith engine. The
+# MPC-in-the-head family stays optional, so the default build carries no
+# circuit engine.
+mpcith = ["dep:multi-mpcith"]
 # Slow tests (run with `cargo test --features slow-tests`). These take more
 # than 30 seconds and are excluded from the default `cargo test` run.
 slow-tests = []
+# The multiformats wire form: the canonical sigil frame of every type, the
+# `multi-trait` byte conversions, and the multibase string form. The code
+# lives in `serde::multiformats`. The `serde` dependency carries the
+# `MultiformatsValue` bounds of the purpose and the family, which the
+# multiformats impls of their container values use.
+multiformats = [
+    "std",
+    "dep:serde",
+    "multi-cid/multiformats",
+    "multi-codec/multiformats",
+    "multi-hash/multiformats",
+    "multi-key/multiformats",
+    "multi-mpcith?/multiformats",
+    "multi-proof/multiformats",
+    "multi-sig/multiformats",
+    "multi-transcript/multiformats",
+    "multi-util/multiformats",
+    "multi-vlad/multiformats",
+]
+# The serde traits of [`Entry`], [`Op`], [`Value`], [`Log`], and
+# [`LockBinding`]. The binary forms carry the canonical multiformats
+# bytes of the types, which the `multiformats` feature compiles, and the
+# readable forms carry the named structs.
+serde = [
+    "dep:serde",
+    "multiformats",
+    "multi-cid/serde",
+    "multi-codec/serde",
+    "multi-hash/serde",
+    "multi-key/serde",
+    "multi-mpcith?/serde",
+    "multi-proof/serde",
+    "multi-sig/serde",
+    "multi-transcript/serde",
+    "multi-util/serde",
+    "multi-vlad/serde",
+]
+# The standard library features of the graph, for the shared family
+# workflow test step.
+std = [
+    "multi-base/std",
+    "multi-cid/std",
+    "multi-codec/std",
+    "multi-hash/std",
+    "multi-key/std",
+    "multi-mpcith?/std",
+    "multi-proof/std",
+    "multi-sig/std",
+    "multi-transcript/std",
+    "multi-trait/std",
+    "multi-util/std",
+    "multi-vlad/std",
+    "serde?/std",
+    "thiserror/std",
+]
 
 [dependencies]
-log = "0.4"
 multi-base = { version = "1.1", default-features = false }
-multi-cbor = { version = "0.2", optional = true }
-multi-cid = "0.3"
-multi-codec = "1.6"
-multi-hash = "2.0"
-multi-key = "2.2"
-multi-sig = "1.6"
-multi-trait = { version = "1.1", default-features = false }
-multi-util = "1.2"
-multi-vlad = "0.3"
-once_cell = "1.21"
-thiserror = "2.0"
-serde = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
-wacc = "2.3"
-wasmtime = { version = "49.0", default-features = false, features = [
-    "cranelift",
-    "parallel-compilation",
-    "runtime",
-    "std",
-    "wat",
+multi-cid = { version = "0.6", default-features = false }
+multi-codec = { version = "4.1", default-features = false }
+multi-hash = { version = "5.0", default-features = false, features = [
+    "blake2",
+    "blake3",
+    "md5",
+    "ripemd",
+    "sha1",
+    "sha2",
+    "sha3",
+    "shake",
 ] }
+multi-key = { version = "4.0", default-features = false, features = [
+    "bcrypt",
+    "bls12-381",
+    "chacha20",
+    "curve25519",
+    "fn-dsa",
+    "frodokem",
+    "lamport",
+    "mayo",
+    "ml-dsa",
+    "ml-kem",
+    "p256",
+    "p384",
+    "p521",
+    "rsa",
+    "secp256k1",
+    "slh-dsa",
+    "sntrup",
+    "threshold",
+    "xmss",
+] }
+multi-proof = { version = "0.9", default-features = false }
+multi-sig = { version = "4.0", default-features = false, features = [
+    "bls12-381",
+    "chacha20",
+    "lamport",
+    "xmss",
+] }
+multi-sponge = { version = "0.6", default-features = false, features = [
+    "sha3",
+    "blake2",
+] }
+multi-transcript = { version = "0.6", default-features = false }
+multi-trait = { version = "1.1", default-features = false }
+multi-util = { version = "3.0", default-features = false }
+multi-vlad = { version = "0.9", default-features = false }
+multi-mpcith = { version = "0.5", optional = true, default-features = false }
+serde = { version = "1.0", default-features = false, features = [
+    "alloc",
+    "derive",
+], optional = true }
+curve25519-dalek = "5.0"
+zeroize = "1"
+rand_core = "0.10"
+thiserror = { version = "2.0", default-features = false }
 
 [dev-dependencies]
 criterion = "0.8"
 hex = "0.4"
-multi-cbor = "0.2"
+multi-transcript = { version = "0.6", default-features = false, features = ["conformance"] }
+serde_json = "1.0"
+toml = "1.0"
+yaml_serde = "0.10"
+postcard = { version = "1.0", features = ["alloc"] }
+serde_bare = "0.5"
+serde_cbor_2 = "0.13"
 proptest = "1.11"
 rand_010 = { package = "rand", version = "0.10" }
-serde_json = "1.0"
-serde_test = "1.0"
 test-log = { version = "0.2", features = ["trace", "color"] }
+
+[[test]]
+name = "signature"
+path = "tests/kat/signature.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "xeddsa_kat"
+path = "tests/kat/xeddsa_kat.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "scheme_suite"
+path = "tests/kat/scheme_suite.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "transcript"
+path = "tests/kat/transcript.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "kat_regen"
+path = "tests/kat/kat_regen.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "concurrency"
+path = "tests/concurrency.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "conformance"
+path = "tests/conformance.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "delegation"
+path = "tests/delegation.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "fork_resolution"
+path = "tests/fork_resolution.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "kvp_operations"
+path = "tests/kvp_operations.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "log_creation"
+path = "tests/log_creation.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "serialization"
+path = "tests/serialization.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "verification"
+path = "tests/verification.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "version_rules"
+path = "tests/version_rules.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "properties"
+path = "tests/properties/main.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "serde_multiformats_binary"
+path = "tests/serde_multiformats_binary.rs"
+required-features = ["multiformats", "serde"]
+
+[[test]]
+name = "serde_multiformats_readable"
+path = "tests/serde_multiformats_readable.rs"
+required-features = ["multiformats", "serde"]
 
 [[bench]]
 name = "provenance-log_bench"
 harness = false
 path = "benches/provenance-log_bench.rs"
+required-features = ["multiformats"]
 
 [[bin]]
 name = "lipmaa"

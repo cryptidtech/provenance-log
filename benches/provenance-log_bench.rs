@@ -1,152 +1,287 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Performance benchmarks for bs-provenance-log
 
-use criterion::{criterion_group, criterion_main, Criterion};
-use multi_key::EncodedMultikey;
-use multi_trait::EncodeIntoBuffer;
-use multi_vlad::vlad;
-use provenance_log::{entry, log, Entry, Key, Log, Op, Script, SeqNo, Value, Version};
+//! Benchmarks over the canonical authorization round trip.
+//!
+//! The two heavy benchmarks measure the ceremony and the authorized
+//! append cycle over the standing locks, whose per-iteration setup mints
+//! a fresh genesis set because the depth-1 leaf budget of a standing key
+//! serves exactly one signature. The remaining benchmarks measure the
+//! component paths: the entry wire round trip, the log replay walk, the
+//! state apply and read, and the one-time record round trip.
+
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use multi_key::{Multikey, ViewBuilder};
+use multi_trait::TryDecodeFrom as _;
+use provenance_log::entry::BuildInputs;
+use provenance_log::genesis::Genesis;
+use provenance_log::key::Key;
+use provenance_log::lock::LockBinding;
+use provenance_log::proof::Purpose;
+use provenance_log::provider::PlogProvider;
+use provenance_log::value::Value;
+use provenance_log::{Kvp, Log, OneTimePairs, Op, SeqNo, entry, genesis};
+use std::collections::BTreeMap;
 use std::hint::black_box;
-use std::path::PathBuf;
 
-/// Minimal valid WASM module: magic (4 B) + version 1 (4 B). Used as the
-/// VLAD first-lock script payload for benchmark fixtures.
-const TEST_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+/// the recovery tier the setup splits: two of three shares
+const THRESHOLD: usize = 2;
+const SHARE_COUNT: usize = 3;
 
-fn load_script(path: &Key, file_name: &str) -> Script {
-    let mut pb = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    pb.push("../..");
-    pb.push("examples");
-    pb.push("provenance-log");
-    pb.push("wast");
-    pb.push(file_name);
-    provenance_log::script::Builder::from_code_file(&pb)
-        .with_path(path)
-        .try_build()
-        .unwrap()
-}
+/// the counter value the staged update writes
+const COUNTER_ONE: u8 = 0x2A;
 
-fn create_test_entry() -> Entry {
-    let ephemeral = EncodedMultikey::try_from(
-        "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
+/// the count of the paths the state benchmark fills
+const NODE_COUNT: usize = 64;
+
+/// the update op the cycle benches: one data write at a top-level path
+fn staged_op() -> Op {
+    Op::Update(
+        Key::try_from("/counter").expect("the path builds"),
+        Value::Data(vec![COUNTER_ONE]),
     )
-    .unwrap();
-
-    let vlad = vlad::Builder::default()
-        .with_signing_key(&ephemeral)
-        .with_message(TEST_WASM)
-        .try_build()
-        .unwrap();
-
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Update(
-            "/test".try_into().unwrap(),
-            Value::Str("value".into()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap()
 }
 
-fn create_test_log() -> Log {
-    let entry = create_test_entry();
-    let vlad = entry.vlad();
-    let first_lock = entry.locks().next().unwrap().clone();
-    log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&entry)
-        .try_build()
-        .unwrap()
+/// everything the append cycle needs to build, append, and replay one
+/// authorized entry
+struct CycleSetup {
+    set: Genesis,
+    committed: Kvp,
+    proposed: Kvp,
+    consumed: OneTimePairs,
+    governing: Vec<LockBinding>,
+    handle: Vec<u8>,
+    op: Op,
 }
 
-fn bench_entry_creation(c: &mut Criterion) {
-    c.bench_function("entry creation", |b| {
-        let ephemeral = EncodedMultikey::try_from(
-            "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-        )
-        .unwrap();
+/// the genesis set with its replay report and the staged update
+///
+/// The setup takes the committed state and the committed one-time record
+/// from the genesis replay, and the proposed state stages the op over
+/// the committed state.
+fn cycle_setup() -> CycleSetup {
+    let set =
+        genesis::run(THRESHOLD, SHARE_COUNT, &mut rand_010::rng()).expect("the ceremony runs");
+    let report = set
+        .log
+        .verify()
+        .next()
+        .expect("the walk yields the genesis report")
+        .expect("the genesis verifies");
+    let committed = report.state.clone();
+    let consumed = report.consumed;
+    let handle = primary_wire(&set.primary_key);
+    let governing = set.genesis_entry.locks().to_vec();
+    let op = staged_op();
+    let mut proposed = committed.clone();
+    proposed.apply_op(&op).expect("the op stages cleanly");
+    CycleSetup {
+        set,
+        committed,
+        proposed,
+        consumed,
+        governing,
+        handle,
+        op,
+    }
+}
 
-        let vlad = vlad::Builder::default()
-            .with_signing_key(&ephemeral)
-            .with_message(TEST_WASM)
-            .try_build()
-            .unwrap();
+/// the public-key wire form the committed state publishes
+///
+/// The `/keys/primary` value carries the public Multikey wire form the
+/// ceremony published, so the derived public key pins it.
+fn primary_wire(primary: &Multikey) -> Vec<u8> {
+    let public = ViewBuilder::new(primary)
+        .conv()
+        .build()
+        .and_then(|view| view.to_public_key())
+        .expect("the public key derives");
+    Vec::from(&public)
+}
 
+/// build one authorized update entry over the staged setup, and return
+/// the entry with the ceremony's log
+///
+/// The update re-declares the governing bindings of the genesis entry,
+/// and the entry-authorization run rides the root lock the genesis
+/// entry landed.
+fn build_entry(setup: CycleSetup) -> (entry::Entry, Log) {
+    let CycleSetup {
+        set,
+        committed,
+        proposed,
+        consumed,
+        governing,
+        handle,
+        op,
+    } = setup;
+    let root = governing
+        .iter()
+        .find(|binding| *binding.path() == Key::default())
+        .expect("the governing list binds the root")
+        .lock()
+        .clone();
+    let provider = PlogProvider::new(Purpose::EventAuthorization, Vec::from([set.primary_key]))
+        .with_seed(&consumed)
+        .persist_with(|_successor: &Multikey| {});
+    let inputs = BuildInputs {
+        bindings: governing.clone(),
+        governing,
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
+        authorization_lock: root,
+        authorization_signer: handle,
+        genesis: false,
+    };
+    let built = entry::Builder::new()
+        .with_vlad(&set.vlad)
+        .with_seqno(&SeqNo::new(1))
+        .with_prev(&set.log.head)
+        .with_op(&op)
+        .try_build(&committed, &proposed, &provider, &inputs)
+        .expect("the update entry builds and signs");
+    (built, set.log)
+}
+
+/// the two-entry log the replay benchmark walks: the genesis entry and
+/// one appended authorized update
+fn two_entry_log() -> Log {
+    let (entry, mut log) = build_entry(cycle_setup());
+    log.try_append(&entry).expect("the update entry appends");
+    log
+}
+
+fn bench_genesis(c: &mut Criterion) {
+    c.bench_function("genesis ceremony", |b| {
         b.iter(|| {
-            entry::Builder::default()
-                .with_vlad(black_box(&vlad))
-                .with_seqno(black_box(SeqNo::FIRST))
-                .try_build(|_| Ok(std::collections::BTreeMap::new()))
-                .unwrap()
+            let set = genesis::run(THRESHOLD, SHARE_COUNT, &mut rand_010::rng())
+                .expect("the ceremony runs");
+            black_box(set);
         });
     });
 }
 
-fn bench_entry_cid_computation(c: &mut Criterion) {
-    let entry = create_test_entry();
-
-    c.bench_function("cid computation (cached)", |b| {
-        b.iter(|| black_box(entry.cid()));
-    });
-}
-
-fn bench_entry_cid_first_computation(c: &mut Criterion) {
-    c.bench_function("cid computation (first time)", |b| {
+fn bench_authorized_append(c: &mut Criterion) {
+    c.bench_function("authorized append cycle", |b| {
         b.iter_batched(
-            create_test_entry,
-            |entry| black_box(entry.cid()),
-            criterion::BatchSize::SmallInput,
+            cycle_setup,
+            |setup| {
+                let (entry, mut log) = build_entry(setup);
+                log.try_append(&entry).expect("the update entry appends");
+                for item in log.verify() {
+                    black_box(item.expect("the two-entry log verifies"));
+                }
+            },
+            BatchSize::PerIteration,
         );
     });
 }
 
-fn bench_entry_serialization(c: &mut Criterion) {
-    let entry = create_test_entry();
+fn bench_entry_wire(c: &mut Criterion) {
+    let (entry, _) = build_entry(cycle_setup());
+    let wire = entry.encode_canonical();
 
-    c.bench_function("entry serialization", |b| {
+    c.bench_function("entry encode", |b| {
+        b.iter(|| black_box(entry.encode_canonical()));
+    });
+
+    c.bench_function("entry decode", |b| {
         b.iter(|| {
-            let mut v = Vec::new();
-            black_box(&entry).encode_into_buffer(&mut v);
+            let (decoded, rest) = entry::Entry::try_decode_from(&wire).expect("the entry decodes");
+            black_box(rest);
+            black_box(decoded);
         });
     });
 }
 
-fn bench_log_serialization(c: &mut Criterion) {
-    let log = create_test_log();
+fn bench_log_verify(c: &mut Criterion) {
+    let log = two_entry_log();
 
-    c.bench_function("log serialization", |b| {
+    c.bench_function("log replay walk", |b| {
         b.iter(|| {
-            let mut v = Vec::new();
-            black_box(&log).encode_into_buffer(&mut v);
+            for item in log.verify() {
+                black_box(item.expect("the walk verifies"));
+            }
         });
     });
 }
 
-fn bench_lock_script_sorting(c: &mut Criterion) {
-    let entry = create_test_entry();
-    let lock = load_script(&Key::default(), "lock.wast");
-    let locks = vec![lock.clone(), lock.clone(), lock.clone(), lock];
+fn bench_kvp(c: &mut Criterion) {
+    let mut state = Kvp::new();
+    for index in 0..NODE_COUNT {
+        let path = format!("/nodes/{index}");
+        let op = Op::Update(
+            Key::try_from(path.as_str()).expect("the path builds"),
+            Value::Data(Vec::from([
+                u8::try_from(index).expect("the count is one byte")
+            ])),
+        );
+        state.apply_op(&op).expect("the op applies");
+    }
+    let read = Key::try_from("/nodes/17").expect("the path builds");
+    let tail = Op::Update(
+        Key::try_from("/nodes/tail").expect("the path builds"),
+        Value::Str("one".to_string()),
+    );
+    let material = vec![0x51_u8; 44];
 
-    c.bench_function("lock script sorting", |b| {
-        b.iter(|| entry.sort_locks(black_box(&locks)).unwrap());
+    c.bench_function("kvp read", |b| {
+        b.iter(|| black_box(state.get_value(&read)));
+    });
+
+    c.bench_function("kvp apply op", |b| {
+        b.iter(|| {
+            let mut staged = state.clone();
+            staged.apply_op(&tail).expect("the op applies");
+            black_box(staged);
+        });
+    });
+
+    c.bench_function("kvp undo op", |b| {
+        b.iter(|| {
+            let mut staged = state.clone();
+            staged.apply_op(&tail).expect("the op applies");
+            staged
+                .undo_entry()
+                .expect("the undo returns the prior state");
+            black_box(staged);
+        });
+    });
+
+    c.bench_function("one-time record insert", |b| {
+        b.iter(|| {
+            let mut record = OneTimePairs::new();
+            for position in 0..8u64 {
+                record.insert(&material, position);
+            }
+            black_box(record);
+        });
+    });
+}
+
+fn bench_one_time_record(c: &mut Criterion) {
+    let mut record = OneTimePairs::new();
+    let material = vec![0x51_u8; 44];
+    for position in 0..8u64 {
+        record.insert(&material, position);
+    }
+
+    c.bench_function("one-time record export", |b| {
+        b.iter(|| black_box(record.export()));
+    });
+
+    c.bench_function("one-time record parse", |b| {
+        let wire = record.export();
+        b.iter(|| black_box(OneTimePairs::parse(&wire).expect("the record parses")));
     });
 }
 
 criterion_group!(
     benches,
-    bench_entry_creation,
-    bench_entry_cid_computation,
-    bench_entry_cid_first_computation,
-    bench_entry_serialization,
-    bench_log_serialization,
-    bench_lock_script_sorting
+    bench_genesis,
+    bench_authorized_append,
+    bench_entry_wire,
+    bench_log_verify,
+    bench_kvp,
+    bench_one_time_record,
 );
 criterion_main!(benches);

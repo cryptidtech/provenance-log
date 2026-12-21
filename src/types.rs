@@ -1,10 +1,11 @@
-// SPDX-License-Identifier: FSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 //! Type-safe wrappers for provenance log primitives
 //!
 //! This module provides newtype wrappers around primitive types to ensure type safety
 //! and prevent accidental misuse of raw integers as sequence numbers or versions.
 
 use crate::Lipmaa;
+use crate::provider::PassDetail;
 use std::fmt;
 
 /// Sequence number newtype for type safety
@@ -90,10 +91,10 @@ impl fmt::Display for SeqNo {
 
 /// Entry/Log version newtype for type safety
 ///
-/// A `Version` tracks the format version of entries and logs to enable future upgrades
-/// and backward compatibility checks. The current version is 2; version 2 entries
-/// carry WASM component scripts while the legacy version 1 carries core-module
-/// scripts.
+/// A `Version` tracks the format version of entries and logs to enable future
+/// upgrades. The current (and only supported) version is 6; entries carry
+/// the name-value store, the full binding list, the proof-name keys, and the
+/// CID-form links, and version 5 and earlier reject at decode.
 ///
 /// # Thread Safety
 ///
@@ -105,14 +106,13 @@ impl fmt::Display for SeqNo {
 /// use provenance_log::Version;
 ///
 /// let current = Version::CURRENT;
-/// assert_eq!(current.as_u64(), 2);
+/// assert_eq!(current.as_u64(), 6);
 /// assert!(current.is_supported());
 ///
-/// // the legacy version pins the core-module script format
-/// assert_eq!(Version::LEGACY.as_u64(), 1);
-/// assert!(Version::LEGACY.is_supported());
-///
 /// // Check if a version is supported
+/// let version_5 = Version::new(5);
+/// assert!(!version_5.is_supported());
+///
 /// let future_version = Version::new(99);
 /// assert!(!future_version.is_supported());
 /// ```
@@ -121,12 +121,13 @@ pub struct Version(u64);
 
 impl Version {
     /// The current supported version
-    pub const CURRENT: Self = Self(2);
-
-    /// The legacy version, which carries core-module (non-component) scripts
     ///
-    /// Builders of pre-component entries pin their version with this constant.
-    pub const LEGACY: Self = Self(1);
+    /// The current wire carries the name-value store with the full
+    /// binding list of the log: the locks section of an entry names every
+    /// binding of the log after the entry, the proofs section keys on
+    /// the proof-name set, the links carry CIDs, and version 5 and
+    /// earlier entries reject at decode.
+    pub const CURRENT: Self = Self(6);
 
     /// Create a new version
     pub const fn new(value: u64) -> Self {
@@ -139,8 +140,11 @@ impl Version {
     }
 
     /// Check if this version is supported
+    ///
+    /// Only the current version is supported, and any other version
+    /// rejects at entry decode and entry and log build time.
     pub const fn is_supported(&self) -> bool {
-        self.0 <= Self::CURRENT.0
+        self.0 == Self::CURRENT.0
     }
 }
 
@@ -166,4 +170,96 @@ impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
+}
+
+/// Check count newtype for the plain-check semantics of a verifier run
+///
+/// A `CheckCount` counts the plain checks that a verifier run executed
+/// before it passed. The winner ladder of competing entries ranks them by
+/// it: the entry whose entry-authorization run gives the lowest check
+/// count wins.
+///
+/// # Thread Safety
+///
+/// `CheckCount` is `Send + Sync` as it contains only a `u32`.
+///
+/// # Examples
+///
+/// ```
+/// use provenance_log::CheckCount;
+///
+/// let count = CheckCount::new(2);
+/// assert_eq!(count.as_u32(), 2);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct CheckCount(u32);
+
+impl CheckCount {
+    /// The highest count a run may reach before it becomes an error
+    pub const MAX: Self = Self(256);
+
+    /// Create a new check count
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// Get the raw u32 value
+    pub const fn as_u32(&self) -> u32 {
+        self.0
+    }
+
+    /// The count after one more plain check, or `None` above the cap
+    pub const fn increment(&self) -> Option<Self> {
+        if self.0 >= Self::MAX.0 {
+            None
+        } else {
+            Some(Self(self.0 + 1))
+        }
+    }
+}
+
+/// The pass of one verifier run
+///
+/// A pass carries the check count the run reached at its first passing
+/// plain check, and the detail of that check. The detail of a check
+/// names the public key the check spoke for, the scheme class of its
+/// proof codec, and the one-time leaf the check consumed. A check with
+/// no key material carries no detail, and the verification of an entry
+/// rejects an authorization pass with no detail.
+///
+/// # Examples
+///
+/// ```
+/// use provenance_log::{CheckCount, Pass};
+///
+/// let pass = Pass {
+///     count: CheckCount::new(0),
+///     detail: None,
+/// };
+/// assert_eq!(pass.count.as_u32(), 0);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pass {
+    /// the check count of the run at the passing check
+    pub count: CheckCount,
+    /// the detail of the passing check
+    pub detail: Option<PassDetail>,
+}
+
+/// One value of the interpreter stack of a run
+///
+/// A stack value is a byte string, the challenge output of one squeeze
+/// with its tag, the result of a failed plain check, or the result of a
+/// passed plain check with the count it reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StackValue {
+    /// a byte string
+    Bytes(Vec<u8>),
+    /// the challenge bytes of one squeeze of the same run
+    Challenge(Vec<u8>),
+    /// the result of a failed plain check
+    Failed,
+    /// the result of a passed plain check, with its check count
+    Success(CheckCount),
 }

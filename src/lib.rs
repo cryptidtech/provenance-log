@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 #![allow(
     clippy::missing_errors_doc,
     clippy::missing_panics_doc,
@@ -25,75 +25,72 @@
     clippy::needless_for_each,
     clippy::redundant_else,
     clippy::struct_field_names,
-    clippy::collection_is_never_read
+    clippy::collection_is_never_read,
+    clippy::too_many_arguments
 )]
-//! # provenance-log - Programmable Cryptographic Provenance Logs
+//! # provenance-log - Authorized Provenance Logs over Two-Transcript Containers
 //!
-//! This crate provides a tamper-evident, cryptographically verifiable log system for tracking
-//! state changes over time. Each entry in the log represents a state transition that must be
-//! cryptographically authorized by the previous entry's lock scripts.
+//! This crate provides a tamper-evident, cryptographically verifiable log
+//! system for tracking state change over time. The authorization of one
+//! entry is the run of two-transcript stack containers: the
+//! entry-authorization lock of the committed `/entry` node, or the genesis
+//! lock the VLAD carries, plus one key-publication leaf lock per
+//! key-publishing op. Every run is a `Multiproof` the crate's
+//! own contexts evaluate over the committed and proposed node states.
 //!
 //! ## Features
 //!
-//! - **Cryptographic Verification**: Each entry is linked via content-addressed hashes (CIDs)
-//! - **Programmable Authorization**: Lock and unlock scripts written in WebAssembly control state transitions
-//! - **Efficient Traversal**: Lipmaa links provide O(log n) random access to historical entries
-//! - **Virtual Key-Value Store**: Entries contain operations that modify a virtual namespace
-//! - **Delegation Support**: Fine-grained authority delegation via hierarchical key paths
+//! - **Cryptographic Verification**: Each entry is linked via content-addressed multihashes
+//! - **Lock Authorization**: Verifier transcripts authorize state transitions
+//! - **Canonical Merged Locks**: The build order of an entry runs the prover
+//!   transcripts of the locks the entry evaluates
+//! - **Efficient Traversal**: Lipmaa links provide O(log n) random access to
+//!   historical entries
+//! - **Name-Path Namespace**: Entries carry ops that modify a node tree
+//! - **One-Time Ledger**: The stateful-key leaf positions each entry's runs
+//!   consumed thread through the verification, and the site persists the
+//!   positions the admission grew
 //! - **Forking Support**: Multiple logs can share history via VLAD identifiers
 //!
-//! ## Basic Usage
+//! ## The Verification of an Entry
 //!
-//! ```rust,no_run
-//! use provenance_log::{Entry, Log, Script, Op, Key, Value, SeqNo};
-//! use multi_vlad::Vlad;
+//! A log replays its entries in sequence-number order, from an empty
+//! replay state and an empty ledger. Every entry runs in this order, and
+//! the first failure rejects it:
 //!
-//! // Create a VLAD (Verifiable Log Address) for your log
-//! let vlad = Vlad::default();
+//! 1. the entry-authorization run: the committed `/entry` lock, or the
+//!    genesis lock of the VLAD for a genesis entry
+//! 2. one leaf run per key-publishing op, over the lock the proposed
+//!    state binds at the path of the op
+//! 3. the locks rule: `Entry.locks` carries exactly the evaluated locks
+//! 4. the ops of the entry, which the replay state applies
 //!
-//! // Create a lock script that authorizes the first entry
-//! let first_lock = Script::default();
+//! [`Log::verify`] reports one item per entry: the check count of the
+//! entry-authorization run, the entry, the state the ops leave, and the
+//! one-time positions the runs consumed. [`Log::try_append`](crate::log::Log) re-verifies the
+//! whole log over a copy with the entry inserted, seeds the appended
+//! entry's runs from the threaded ledger and the site's committed record,
+//! and commits the entry only after every step passes.
 //!
-//! // Build the first entry
-//! let entry = provenance_log::entry::Builder::default()
-//!     .with_vlad(&vlad)
-//!     .with_seqno(SeqNo::FIRST)
-//!     .with_unlock(&Script::default())
-//!     .add_op(&Op::Update(
-//!         Key::try_from("/data").unwrap(),
-//!         Value::Str("hello".into())
-//!     ))
-//!     .try_build(|_| Ok(std::collections::BTreeMap::new()))
-//!     .unwrap();
+//! ## The Genesis Ceremony
 //!
-//! // Build a log containing the entry
-//! let log = provenance_log::log::Builder::new()
-//!     .with_vlad(&vlad)
-//!     .with_first_lock(&first_lock)
-//!     .append_entry(&entry)
-//!     .try_build()
-//!     .unwrap();
-//!
-//! // Verify all entries in the log
-//! for result in log.verify() {
-//!     match result {
-//!         Ok((check_count, entry, kvp)) => {
-//!             println!("Entry #{} verified with {} checks", entry.seqno(), check_count);
-//!         }
-//!         Err(e) => {
-//!             eprintln!("Verification failed: {}", e);
-//!             break;
-//!         }
-//!     }
-//! }
-//! ```
+//! The canonical genesis ceremony mints the log's genesis set as one
+//! construction: the two-leaf standing keys of the [`genesis::SUITE`]
+//! suite, the ephemeral two-leaf pair of the genesis binding, the VLAD
+//! identity commit over the genesis lock, the `t`-of-`n` recovery share
+//! set, and the genesis entry, which the log replay validates before
+//! anything returns. An aborted ceremony publishes nothing. The
+//! [`genesis`] module carries the entry point [`genesis::run`] and the
+//! returned [`Genesis`] set, and [`genesis::record_recovery_share`]
+//! records a consumed recovery-share leaf.
 //!
 //! ## Security
 //!
 //! This crate implements several security measures:
 //!
 //! - **Resource Limits**: Configurable limits on entry count, operations per entry, and proof sizes
-//! - **Script Execution Limits**: WebAssembly scripts run with fuel limits and memory constraints
+//! - **Codec Allowlists**: The provider gates every signature codec by the protocol purpose
+//! - **One-Time Leaf Rules**: Distinct leaves in one run, no reuse, and record-before-release
 //! - **Input Validation**: All key paths, operation counts, and data sizes are validated
 //!
 //! See the [`limits`] module for specific resource constraints.
@@ -115,7 +112,7 @@ pub mod limits {
     /// Maximum number of operations permitted per entry
     pub const MAX_OPS_PER_ENTRY: usize = 1000;
 
-    /// Maximum number of lock scripts permitted per entry
+    /// Maximum number of lock containers permitted per entry
     pub const MAX_LOCKS_PER_ENTRY: usize = 100;
 
     /// Maximum number of entries permitted per log
@@ -127,9 +124,6 @@ pub mod limits {
     /// Maximum number of named proofs per entry
     pub const MAX_PROOFS_PER_ENTRY: usize = 16;
 
-    /// Maximum script size in bytes when loading from file (5 MB)
-    pub const MAX_SCRIPT_FILE_SIZE: usize = 5 * 1024 * 1024;
-
     /// Maximum key path length in characters
     pub const MAX_KEY_PATH_LENGTH: usize = 1024;
 
@@ -137,13 +131,43 @@ pub mod limits {
     pub const MAX_KEY_PATH_DEPTH: usize = 32;
 }
 
+/// The shared interpreter of the three validation kinds
+pub mod context;
+
+/// The canonical wire bytes the log runtime hashes and reads
+pub mod wire;
+
+/// The serde forms of the crate's wire types
+pub mod serde;
+
+/// The instruction set and the engine of the locks of the log
+pub mod engine;
+pub use engine::{LockInstruction, PlogEngine};
+
 /// Provenance log entry related functions
 pub mod entry;
-pub use entry::{EncodedEntry, Entry};
+pub use entry::{BuildInputs, EncodedEntry, Entry};
+
+/// The binding list of an entry and the canonical locks of the log
+pub mod lock;
+pub use lock::{LockBinding, ProofName};
+
+/// The winner ladder of competing entries
+pub mod ladder;
+
+/// The name-path nodes of the log namespace
+pub mod node;
 
 /// Errors produced by this library
 pub mod error;
-pub use error::Error;
+pub use error::{Error, GenesisError};
+
+/// The canonical genesis ceremony of the log
+///
+/// The module's entry point mints the whole genesis set as one
+/// construction and validates it before anything returns.
+pub mod genesis;
+pub use genesis::{Genesis, SUITE as GENESIS_SUITE, record_recovery_share};
 
 /// Key-path used in the Kvp
 pub mod key;
@@ -163,32 +187,34 @@ pub use op::{Op, OpId};
 
 /// The virtual key-value pair store
 pub mod pairs;
-pub use pairs::Kvp;
+pub use pairs::{Kvp, OneTimePairs};
 
-/// Script related functions
-pub mod script;
-pub use script::{EncodedScript, Script, ScriptId};
-
-/// Serde serialization
-#[cfg(feature = "serde")]
-pub mod serde;
-
-/// The parameter and return value stack type
-pub mod stack;
-pub use stack::Stk;
+/// The structural acceptance gate of a proposed entry
+pub mod proposal;
+pub use proposal::gate;
 
 /// Entry Value related functions
 pub mod value;
 pub use value::{Value, ValueId};
 
+/// The proof data of one entry and its verification
+pub mod proof;
+
+/// The runtime crypto provider of the log and the container user
+pub mod provider;
+pub use provider::{PassDetail, PassDetailled};
+
 /// Type-safe wrappers
 pub mod types;
-pub use types::{SeqNo, Version};
+pub use types::{CheckCount, Pass, SeqNo, StackValue, Version};
+
+/// The canonical locks of the log
+pub mod transcripts;
 
 /// Prelude module for convenient imports
 ///
 /// This module re-exports all commonly used types and traits from this crate,
-/// along with essential dependencies from the `bs-*` ecosystem.
+/// along with essential dependencies from the `multi-*` ecosystem.
 ///
 /// # Usage
 ///
@@ -196,7 +222,7 @@ pub use types::{SeqNo, Version};
 /// use provenance_log::prelude::*;
 ///
 /// // Now you have access to all major types:
-/// // Entry, Log, Key, Value, Op, Script, SeqNo, Version
+/// // Entry, Log, Key, Value, Op, SeqNo, Version
 /// // Plus encoding utilities: Base, Codec, BaseEncoded
 /// ```
 pub mod prelude {

@@ -1,537 +1,292 @@
-#![allow(
-    clippy::needless_collect,
-    clippy::unnecessary_wraps,
-    clippy::too_many_lines,
-    clippy::match_same_arms
-)]
 // SPDX-License-Identifier: Apache-2.0
-//! Integration tests for key-value store operations
+
+//! Integration tests for the key-value store rules
 //!
-//! This test suite covers:
-//! - Update operations
-//! - Delete operations
-//! - Noop operations
-//! - Nested branch operations
-//! - Key-value state after applying entries
+//! The suite covers the put and delete rules of the name-value pairs,
+//! the reserved names with their subtrees, the standing root, the
+//! context prefix, the ctx-sharing prefix that sits outside the rule,
+//! the value kinds, the delete-then-put replacement, the batch undo of
+//! one applied and one failed entry, and the store reads.
 
-use multi_vlad::Vlad;
-use provenance_log::{entry, Key, Kvp, Op, Script, SeqNo, Value};
-use wacc::Pairs;
+#[path = "common/mod.rs"]
+mod common;
 
-#[test]
-fn test_update_operations() {
-    let vlad = Vlad::default();
-    let script = Script::default();
+use common::{delete_op, kv_entry, raw_entry, value_op};
+use provenance_log::error::KvpError;
+use provenance_log::pairs::Kvp;
+use provenance_log::value::Value;
 
-    // Create entry with update operations
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/foo".try_into().unwrap(),
-            Value::Str("bar".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/baz".try_into().unwrap(),
-            Value::Str("qux".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/count".try_into().unwrap(),
-            Value::Data(vec![0, 1, 2, 3]),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Apply operations to KVP
-    let mut kvp = Kvp::default();
-    kvp.set_entry(&entry).unwrap();
-    kvp.apply_entry_ops(&entry).unwrap();
-
-    // Verify state
-    assert_eq!(kvp.len(), 3);
-    let items: Vec<(&Key, &Value)> = kvp.iter().collect();
-    assert_eq!(items.len(), 3);
-
-    // Verify specific values using the wacc::Pairs trait
-    if let Some(wacc::Value::Str { hint: _, data }) = kvp.get("/foo") {
-        assert_eq!(data.to_string(), "bar");
-    } else {
-        panic!("Expected Str value for /foo");
-    }
-
-    if let Some(wacc::Value::Str { hint: _, data }) = kvp.get("/baz") {
-        assert_eq!(data.to_string(), "qux");
-    } else {
-        panic!("Expected Str value for /baz");
-    }
-
-    if let Some(wacc::Value::Bin { hint: _, data }) = kvp.get("/count") {
-        assert_eq!(data.as_ref(), &[0, 1, 2, 3]);
-    } else {
-        panic!("Expected Bin value for /count");
-    }
+/// the data value of one stored name
+fn data_value(hint: u8) -> Value {
+    Value::Data(vec![hint; 8])
 }
 
 #[test]
-fn test_delete_operations() {
-    let vlad = Vlad::default();
-    let script = Script::default();
-
-    // Create first entry with updates
-    let e1 = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/foo".try_into().unwrap(),
-            Value::Str("bar".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/baz".try_into().unwrap(),
-            Value::Str("qux".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/keep".try_into().unwrap(),
-            Value::Str("me".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Apply first entry
-    let mut kvp = Kvp::default();
-    kvp.set_entry(&e1).unwrap();
-    kvp.apply_entry_ops(&e1).unwrap();
-    assert_eq!(kvp.len(), 3);
-
-    // Create second entry with deletes
-    let e2 = entry::Builder::from(&e1)
-        .with_unlock(&script)
-        .add_op(&Op::Delete("/foo".try_into().unwrap()))
-        .add_op(&Op::Delete("/baz".try_into().unwrap()))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Apply second entry
-    kvp.set_entry(&e2).unwrap();
-    kvp.apply_entry_ops(&e2).unwrap();
-
-    // Verify deletions
-    assert_eq!(kvp.len(), 1);
-    assert!(kvp.get("/foo").is_none());
-    assert!(kvp.get("/baz").is_none());
-
-    if let Some(wacc::Value::Str { hint: _, data }) = kvp.get("/keep") {
-        assert_eq!(data.to_string(), "me");
-    } else {
-        panic!("Expected /keep to still exist");
-    }
+fn a_put_writes_and_replaces_the_value_at_one_leaf() {
+    let mut store = Kvp::new();
+    store
+        .apply_op(&value_op("/store", data_value(1)))
+        .expect("the put applies");
+    assert_eq!(
+        store.get_value(&"/store".try_into().expect("the path parses")),
+        Some(&data_value(1)),
+        "the put stored the value",
+    );
+    // the replace takes the prior value into the undo of the op
+    store
+        .apply_op(&value_op("/store", data_value(9)))
+        .expect("the replace applies");
+    assert_eq!(
+        store.get_value(&"/store".try_into().expect("the path parses")),
+        Some(&data_value(9)),
+        "the replace stored the new value",
+    );
+    assert_eq!(store.undo_len(), 2, "the two ops pushed two batches");
 }
 
 #[test]
-fn test_noop_operations() {
-    let vlad = Vlad::default();
-    let script = Script::default();
-
-    // Create entry with noop operations
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/foo".try_into().unwrap(),
-            Value::Str("bar".to_string()),
-        ))
-        .add_op(&Op::Noop("/bar".try_into().unwrap()))
-        .add_op(&Op::Update(
-            "/baz".try_into().unwrap(),
-            Value::Str("qux".to_string()),
-        ))
-        .add_op(&Op::Noop("/qux".try_into().unwrap()))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Apply operations
-    let mut kvp = Kvp::default();
-    kvp.set_entry(&entry).unwrap();
-    kvp.apply_entry_ops(&entry).unwrap();
-
-    // Verify noop doesn't affect state
-    assert_eq!(kvp.len(), 2); // Only the two updates
-    assert!(kvp.get("/foo").is_some());
-    assert!(kvp.get("/baz").is_some());
-    assert!(kvp.get("/bar").is_none()); // Noop doesn't create entries
-    assert!(kvp.get("/qux").is_none());
+fn a_folder_path_takes_no_op() {
+    let mut store = Kvp::new();
+    store
+        .apply_op(&value_op("/store", data_value(1)))
+        .expect("the leaf put applies");
+    // a path with the trailing separator names a folder, which takes no
+    // put and no delete (the standing root is a reserved name, and its
+    // rejection rides the reserved list)
+    for op in [value_op("/store/", data_value(1)), delete_op("/store/")] {
+        let rejected = store.apply_op(&op);
+        assert!(
+            matches!(&rejected, Err(KvpError::FolderOp { path }) if path == op.path().as_str()),
+            "the folder op rejects: {rejected:?}",
+        );
+    }
+    // the name at the leaf stayed stored
+    assert!(store.undo_len() == 1, "the rejected ops pushed no batches");
 }
 
 #[test]
-fn test_nested_branch_operations() {
-    let vlad = Vlad::default();
-    let script = Script::default();
-
-    // Create entry with nested operations
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/app/config/host".try_into().unwrap(),
-            Value::Str("localhost".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/app/config/port".try_into().unwrap(),
-            Value::Str("8080".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/app/data/users/alice".try_into().unwrap(),
-            Value::Str("alice@example.com".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/app/data/users/bob".try_into().unwrap(),
-            Value::Str("bob@example.com".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/system/version".try_into().unwrap(),
-            Value::Str("1.0.0".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Apply operations
-    let mut kvp = Kvp::default();
-    kvp.set_entry(&entry).unwrap();
-    kvp.apply_entry_ops(&entry).unwrap();
-
-    // Verify nested structure
-    assert_eq!(kvp.len(), 5);
-
-    // Verify /app/config branch
-    if let Some(wacc::Value::Str { hint: _, data }) = kvp.get("/app/config/host") {
-        assert_eq!(data.to_string(), "localhost");
-    } else {
-        panic!("Expected host value");
+fn the_reserved_nodes_reject_every_op() {
+    for reserved in [
+        "/version",
+        "/vlad",
+        "/prev",
+        "/lipmaa",
+        "/seqno",
+        "/ops",
+        "/ops/zero",
+        "/locks",
+        "/locks/00",
+        "/proofs",
+        "/proofs/entry",
+    ] {
+        let mut store = Kvp::new();
+        let update = value_op(reserved, data_value(1));
+        let rejected = store.apply_op(&update);
+        assert!(
+            matches!(&rejected, Err(KvpError::ReservedNodeOp { path }) if path == reserved),
+            "the reserved update on {reserved} rejects: {rejected:?}",
+        );
+        let remove = delete_op(reserved);
+        let rejected = store.apply_op(&remove);
+        assert!(
+            matches!(&rejected, Err(KvpError::ReservedNodeOp { path }) if path == reserved),
+            "the reserved delete of {reserved} rejects: {rejected:?}",
+        );
     }
-
-    // Verify /app/data/users branch
-    if let Some(wacc::Value::Str { hint: _, data }) = kvp.get("/app/data/users/alice") {
-        assert_eq!(data.to_string(), "alice@example.com");
-    } else {
-        panic!("Expected alice value");
-    }
-
-    // Verify /system branch
-    if let Some(wacc::Value::Str { hint: _, data }) = kvp.get("/system/version") {
-        assert_eq!(data.to_string(), "1.0.0");
-    } else {
-        panic!("Expected version value");
-    }
+    // the standing root carries the reserved rule on the delete, and
+    // the folder rule on the put: the trailing separator of the root
+    // names the folder the store reads first
+    let mut store = Kvp::new();
+    let update = value_op("/", data_value(1));
+    let rejected = store.apply_op(&update);
+    assert!(
+        matches!(&rejected, Err(KvpError::FolderOp { path }) if path == "/"),
+        "the root put rejects: {rejected:?}",
+    );
+    let remove = delete_op("/");
+    let rejected = store.apply_op(&remove);
+    assert!(
+        matches!(&rejected, Err(KvpError::ReservedNodeOp { path }) if path == "/"),
+        "the root delete rejects: {rejected:?}",
+    );
 }
 
 #[test]
-fn test_update_overwrites_existing_value() {
-    let vlad = Vlad::default();
-    let script = Script::default();
-
-    // Create first entry
-    let e1 = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/counter".try_into().unwrap(),
-            Value::Str("1".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    let mut kvp = Kvp::default();
-    kvp.set_entry(&e1).unwrap();
-    kvp.apply_entry_ops(&e1).unwrap();
-
-    // Verify initial value
-    if let Some(wacc::Value::Str { hint: _, data }) = kvp.get("/counter") {
-        assert_eq!(data.to_string(), "1");
-    } else {
-        panic!("Expected initial counter value");
+fn the_ctx_prefix_rejects_puts_and_deletes_find_nothing() {
+    for reserved in ["/ctx", "/ctx/entry/body", "/ctx/proposed/keys/primary"] {
+        let mut store = Kvp::new();
+        let update = value_op(reserved, data_value(1));
+        let rejected = store.apply_op(&update);
+        assert!(
+            matches!(&rejected, Err(KvpError::UnderCtx { path }) if path == reserved),
+            "the context put on {reserved} rejects: {rejected:?}",
+        );
     }
-
-    // Create second entry that updates the value
-    let e2 = entry::Builder::from(&e1)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/counter".try_into().unwrap(),
-            Value::Str("2".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    kvp.set_entry(&e2).unwrap();
-    kvp.apply_entry_ops(&e2).unwrap();
-
-    // Verify updated value
-    assert_eq!(kvp.len(), 1); // Still only one entry
-    if let Some(wacc::Value::Str { hint: _, data }) = kvp.get("/counter") {
-        assert_eq!(data.to_string(), "2");
-    } else {
-        panic!("Expected updated counter value");
-    }
+    // a delete under the context prefix follows the ordinary delete
+    // rules, and it finds no value
+    let mut store = Kvp::new();
+    let remove = delete_op("/ctx/entry/body");
+    let rejected = store.apply_op(&remove);
+    assert!(
+        matches!(&rejected, Err(KvpError::MissingPath { path }) if path == "/ctx/entry/body"),
+        "the missing delete under the context rejects: {rejected:?}",
+    );
+    // a plain path that only shares a prefix with the context name sits
+    // outside the rule
+    let mut store = Kvp::new();
+    let sibling = value_op("/ctxother", data_value(2));
+    store
+        .apply_op(&sibling)
+        .expect("the prefix-sharing path outside the context applies");
 }
 
 #[test]
-fn test_kvp_undo_functionality() {
-    let vlad = Vlad::default();
-    let script = Script::default();
-
-    // Create first entry
-    let e1 = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/foo".try_into().unwrap(),
-            Value::Str("bar".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    let mut kvp = Kvp::default();
-    assert_eq!(kvp.undo_len(), 0);
-
-    // Apply first entry
-    kvp.set_entry(&e1).unwrap();
-    kvp.apply_entry_ops(&e1).unwrap();
-    assert_eq!(kvp.len(), 1);
-    assert_eq!(kvp.undo_len(), 1);
-
-    // Create second entry
-    let e2 = entry::Builder::from(&e1)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/baz".try_into().unwrap(),
-            Value::Str("qux".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Apply second entry
-    kvp.set_entry(&e2).unwrap();
-    kvp.apply_entry_ops(&e2).unwrap();
-    assert_eq!(kvp.len(), 2);
-    assert_eq!(kvp.undo_len(), 2);
-
-    // Undo second entry
-    let seqno = kvp.undo_entry().unwrap();
-    assert_eq!(seqno, Some(SeqNo::FIRST));
-    assert_eq!(kvp.len(), 1);
-    assert_eq!(kvp.undo_len(), 1);
-    assert!(kvp.get("/foo").is_some());
-    assert!(kvp.get("/baz").is_none());
-
-    // Undo first entry
-    let seqno = kvp.undo_entry().unwrap();
-    assert_eq!(seqno, None);
-    assert_eq!(kvp.len(), 0);
-    assert_eq!(kvp.undo_len(), 0);
+fn a_delete_takes_the_value_and_a_missing_path_rejects() {
+    let mut store = Kvp::new();
+    store
+        .apply_op(&value_op("/store", data_value(1)))
+        .expect("the put applies");
+    let remove = delete_op("/store");
+    store.apply_op(&remove).expect("the delete applies");
+    assert!(
+        store
+            .get_value(&"/store".try_into().expect("the path parses"))
+            .is_none(),
+        "the value left the store",
+    );
+    // the same remove again rejects as a missing path
+    let rejected = store.apply_op(&remove);
+    assert!(
+        matches!(&rejected, Err(KvpError::MissingPath { path }) if path == "/store"),
+        "the missing delete rejects: {rejected:?}",
+    );
 }
 
 #[test]
-fn test_multiple_operations_on_same_key() {
-    let vlad = Vlad::default();
-    let script = Script::default();
-
-    // Create entry with multiple operations on same key
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/counter".try_into().unwrap(),
-            Value::Str("1".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/counter".try_into().unwrap(),
-            Value::Str("2".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/counter".try_into().unwrap(),
-            Value::Str("3".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Apply operations
-    let mut kvp = Kvp::default();
-    kvp.set_entry(&entry).unwrap();
-    kvp.apply_entry_ops(&entry).unwrap();
-
-    // Last write wins
-    assert_eq!(kvp.len(), 1);
-    if let Some(wacc::Value::Str { hint: _, data }) = kvp.get("/counter") {
-        assert_eq!(data.to_string(), "3");
-    } else {
-        panic!("Expected final counter value");
-    }
+fn a_delete_then_put_changes_the_value() {
+    let mut store = Kvp::new();
+    store
+        .apply_op(&value_op("/store", data_value(1)))
+        .expect("the put applies");
+    // the value leaves the store, and the put at the same path makes a
+    // new value, so one entry changes the value through two ops
+    let remove = delete_op("/store");
+    let create = value_op("/store", Value::Str(String::from("str")));
+    store.apply_op(&remove).expect("the delete applies");
+    store.apply_op(&create).expect("the put applies");
+    assert_eq!(
+        store.get_value(&"/store".try_into().expect("the path parses")),
+        Some(&Value::Str(String::from("str"))),
+        "the re-created value holds",
+    );
 }
 
 #[test]
-fn test_nil_value_handling() {
-    let vlad = Vlad::default();
-    let script = Script::default();
-
-    // Create entry with Nil value
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/foo".try_into().unwrap(),
-            Value::Str("bar".to_string()),
-        ))
-        .add_op(&Op::Update("/nil_key".try_into().unwrap(), Value::Nil))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Apply operations
-    let mut kvp = Kvp::default();
-    kvp.set_entry(&entry).unwrap();
-    kvp.apply_entry_ops(&entry).unwrap();
-
-    // Verify Nil value is stored
-    assert_eq!(kvp.len(), 2);
-    assert!(kvp.get("/foo").is_some());
-
-    // Nil values are converted to empty Bin when retrieved via wacc::Pairs
-    if let Some(wacc::Value::Bin { hint: _, data }) = kvp.get("/nil_key") {
-        assert_eq!(data.len(), 0);
-    } else {
-        panic!("Expected Nil value to be converted to empty Bin");
+fn the_value_kinds_round_trip_the_store() {
+    let mut store = Kvp::new();
+    let ops = [
+        value_op("/nil", Value::Nil),
+        value_op("/str", Value::Str(String::from("text"))),
+        value_op("/data", data_value(3)),
+    ];
+    for op in &ops {
+        store.apply_op(op).expect("the kinded put applies");
     }
+    assert_eq!(
+        store.get_value(&"/nil".try_into().expect("the path parses")),
+        Some(&Value::Nil),
+    );
+    assert_eq!(
+        store.get_value(&"/str".try_into().expect("the path parses")),
+        Some(&Value::Str(String::from("text"))),
+    );
+    assert_eq!(
+        store.get_value(&"/data".try_into().expect("the path parses")),
+        Some(&data_value(3)),
+    );
 }
 
 #[test]
-fn test_data_value_types() {
-    let vlad = Vlad::default();
-    let script = Script::default();
-
-    // Create entry with different data types
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/string".try_into().unwrap(),
-            Value::Str("text data".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/binary".try_into().unwrap(),
-            Value::Data(vec![0xDE, 0xAD, 0xBE, 0xEF]),
-        ))
-        .add_op(&Op::Update(
-            "/empty_data".try_into().unwrap(),
-            Value::Data(vec![]),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Apply operations
-    let mut kvp = Kvp::default();
-    kvp.set_entry(&entry).unwrap();
-    kvp.apply_entry_ops(&entry).unwrap();
-
-    // Verify different value types
-    assert_eq!(kvp.len(), 3);
-
-    if let Some(wacc::Value::Str { hint: _, data }) = kvp.get("/string") {
-        assert_eq!(data.to_string(), "text data");
-    } else {
-        panic!("Expected string value");
-    }
-
-    if let Some(wacc::Value::Bin { hint: _, data }) = kvp.get("/binary") {
-        assert_eq!(data.as_ref(), &[0xDE, 0xAD, 0xBE, 0xEF]);
-    } else {
-        panic!("Expected binary value");
-    }
-
-    if let Some(wacc::Value::Bin { hint: _, data }) = kvp.get("/empty_data") {
-        assert_eq!(data.len(), 0);
-    } else {
-        panic!("Expected empty data value");
-    }
+fn the_batch_undo_rewinds_one_entry() {
+    let first = kv_entry(&[value_op("/store", data_value(1))]);
+    let mut store = Kvp::new();
+    store.apply_entry_ops(&first).expect("the entry applies");
+    // the batch of one entry covers every op, and the rewind restores
+    // the exact prior state
+    let before = store.clone();
+    let second = kv_entry(&[
+        value_op("/store", data_value(7)),
+        value_op("/branch", data_value(2)),
+        delete_op("/store"),
+    ]);
+    let batches = store.undo_len();
+    store.apply_entry_ops(&second).expect("the second applies");
+    assert_eq!(store.undo_len(), batches + 1, "the entry pushed one batch");
+    let rewound = store.undo_entry().expect("the rewind runs");
+    assert!(rewound.is_some(), "the rewind took one batch");
+    assert_eq!(store, before, "the rewind restored the prior state");
 }
 
 #[test]
-fn test_kvp_state_progression() {
-    let vlad = Vlad::default();
-    let script = Script::default();
+fn a_failed_entry_keeps_its_applied_prefix_for_one_rewind() {
+    let mut store = Kvp::new();
+    // the entry puts one value and deletes a missing path: the puts
+    // before the failed delete stay applied, and the partial batch is
+    // one rewind away from the prior state
+    let failed = raw_entry(&[value_op("/one", data_value(1)), delete_op("/nothing")]);
+    let before = store.clone();
+    let rejected = store.apply_entry_ops(&failed);
+    assert!(
+        matches!(&rejected, Err(KvpError::MissingPath { path }) if path == "/nothing"),
+        "the failed delete rejects: {rejected:?}",
+    );
+    assert_eq!(
+        store.get_value(&"/one".try_into().expect("the path parses")),
+        Some(&data_value(1)),
+        "the applied prefix stayed",
+    );
+    assert_eq!(store.undo_len(), 1, "the failed entry pushed one batch");
+    store.undo_entry().expect("the rewind runs");
+    assert_eq!(store, before, "the rewind restored the prior state");
+}
 
-    let mut kvp = Kvp::default();
+#[test]
+fn an_empty_undo_stack_rewinds_to_nothing() {
+    let mut store = Kvp::new();
+    assert_eq!(store.undo_len(), 0, "a fresh store holds no batches");
+    let rewound = store.undo_entry();
+    assert!(
+        matches!(rewound, Ok(None)),
+        "the empty stack rewinds to none",
+    );
+    assert!(store.is_empty(), "the store holds no pairs");
+}
 
-    // Entry 1: Initialize some values
-    let e1 = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/a".try_into().unwrap(),
-            Value::Str("1".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/b".try_into().unwrap(),
-            Value::Str("2".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    kvp.set_entry(&e1).unwrap();
-    kvp.apply_entry_ops(&e1).unwrap();
-    assert_eq!(kvp.len(), 2);
-
-    // Entry 2: Update one, delete one, add one
-    let e2 = entry::Builder::from(&e1)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/a".try_into().unwrap(),
-            Value::Str("updated".to_string()),
-        ))
-        .add_op(&Op::Delete("/b".try_into().unwrap()))
-        .add_op(&Op::Update(
-            "/c".try_into().unwrap(),
-            Value::Str("3".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    kvp.set_entry(&e2).unwrap();
-    kvp.apply_entry_ops(&e2).unwrap();
-    assert_eq!(kvp.len(), 2); // a and c, b deleted
-
-    // Entry 3: Add more values
-    let e3 = entry::Builder::from(&e2)
-        .with_unlock(&script)
-        .add_op(&Op::Update(
-            "/d".try_into().unwrap(),
-            Value::Str("4".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/e".try_into().unwrap(),
-            Value::Str("5".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    kvp.set_entry(&e3).unwrap();
-    kvp.apply_entry_ops(&e3).unwrap();
-    assert_eq!(kvp.len(), 4); // a, c, d, e
-
-    // Verify final state
-    if let Some(wacc::Value::Str { hint: _, data }) = kvp.get("/a") {
-        assert_eq!(data.to_string(), "updated");
-    } else {
-        panic!("Expected /a to be updated");
-    }
-    assert!(kvp.get("/b").is_none());
-    assert!(kvp.get("/c").is_some());
-    assert!(kvp.get("/d").is_some());
-    assert!(kvp.get("/e").is_some());
+#[test]
+fn the_store_reads_its_pairs_in_ascending_order() {
+    let mut store = Kvp::new();
+    store
+        .apply_op(&value_op("/b", data_value(2)))
+        .expect("the b put applies");
+    store
+        .apply_op(&value_op("/a", data_value(1)))
+        .expect("the a put applies");
+    store
+        .apply_op(&value_op("/a/c", data_value(3)))
+        .expect("the c put applies");
+    let names: Vec<String> = store
+        .iter()
+        .map(|(path, _)| path.as_str().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec![String::from("/a"), String::from("/a/c"), String::from("/b")],
+        "the pairs read in ascending path order",
+    );
+    let value = store
+        .get_value(&"/a/c".try_into().expect("the path parses"))
+        .expect("the pair value reads");
+    assert_eq!(value, &data_value(3), "the pair value reads back");
+    assert!(!store.is_empty(), "the store holds pairs");
+    assert_eq!(store.iter().count(), 3, "the store iterates its pairs");
 }

@@ -1,11 +1,9 @@
-// SPDX-License-Identifier: FSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 //! Error types for provenance log operations
 //!
 //! This module defines all error types that can occur during provenance log operations.
-//! Errors are organized by the component that generates them and include contextual
+//! Errors are organized by the module that generates them and include contextual
 //! information to aid in debugging and recovery.
-
-use wacc::ScriptKind;
 
 /// Top-level error type for all provenance log operations
 ///
@@ -18,7 +16,8 @@ use wacc::ScriptKind;
 /// Many errors indicate problems that can be fixed:
 ///
 /// - [`EntryError::MissingVlad`]: Ensure you call `with_vlad()` on the builder
-/// - [`LogError::VerifyFailed`]: Check that scripts and proofs are correct
+/// - [`ProposalError::MissingRootBinding`]: stage the binding at the root, whose
+///   lock the entry proof runs
 /// - [`KeyError::PathTooLong`]: Use shorter key paths or increase limits
 ///
 /// See individual error variant documentation for specific recovery suggestions.
@@ -28,6 +27,9 @@ pub enum Error {
     /// Entry error
     #[error(transparent)]
     Entry(#[from] EntryError),
+    /// Evaluation error of one transcript run
+    #[error(transparent)]
+    Eval(#[from] crate::context::EvalError),
     /// Key error
     #[error(transparent)]
     Key(#[from] KeyError),
@@ -37,22 +39,31 @@ pub enum Error {
     /// ProvenanceLog error
     #[error(transparent)]
     Log(#[from] LogError),
+    /// Ladder error
+    #[error(transparent)]
+    Ladder(#[from] crate::ladder::LadderError),
     /// Operation error
     #[error(transparent)]
     Op(#[from] OpError),
-    /// Script error
+    /// Proposal gate error
     #[error(transparent)]
-    Script(#[from] ScriptError),
+    Proposal(#[from] ProposalError),
+    /// Genesis ceremony error
+    #[error(transparent)]
+    Genesis(#[from] GenesisError),
     /// Operation error
     #[error(transparent)]
     Value(#[from] ValueError),
 
-    /// Multi-cid error
+    /// Multi-proof statement error
     #[error(transparent)]
-    Multicid(#[from] multi_cid::Error),
+    Multiproof(#[from] multi_proof::Error),
     /// Multi-vlad error
     #[error(transparent)]
     Multivlad(#[from] multi_vlad::Error),
+    /// Multi-cid error
+    #[error(transparent)]
+    MultiCid(#[from] multi_cid::Error),
     /// Multicodec Error
     #[error(transparent)]
     Multicodec(#[from] multi_codec::Error),
@@ -85,6 +96,11 @@ pub enum EntryError {
 
     /// Entry version is not supported
     ///
+    /// The entry decode rejects every legacy wire form through its own
+    /// version and parse rules: an entry whose version field carries an
+    /// earlier wire model, or whose link and container fields parse under
+    /// no current wire model, rejects closed.
+    ///
     /// **Recovery**: Check that the entry was created with a compatible version of this library.
     #[error("Invalid provenance entry version {0}")]
     InvalidVersion(usize),
@@ -94,68 +110,72 @@ pub enum EntryError {
     /// **Recovery**: Call `builder.with_vlad(&vlad)` before building.
     #[error("missing vlad")]
     MissingVlad,
-    /// Missing libpmaa
-    #[error("missing lipmaa link")]
-    MissingLipmaaLink,
-    /// Missing lock script
-    #[error("missing lock script")]
-    MissingLockScript,
-    /// Missing unlock script
-    #[error("missing unlock script")]
-    MissingUnlockScript,
-    /// Proof generator error
-    #[error("proof generation failed: {source}")]
-    ProofGenerationFailed {
-        /// The underlying formatting error
-        #[source]
-        source: std::fmt::Error,
+    /// The version codec of an entry link is not the CID version one
+    ///
+    /// The links of an entry carry CID version one, or the null CID of a
+    /// genesis entry: every other version codec rejects at decode.
+    #[error("entry link carries the CID version codec {0:?}, not the version one")]
+    InvalidLinkVersion(multi_codec::Codec),
+    /// The target codec of an entry link is not the provenance-log-entry codec
+    ///
+    /// The links of an entry name provenance-log-entry content: a link
+    /// whose target codec names another codec rejects at decode.
+    #[error("entry link targets the codec {0:?}, not the provenance-log-entry codec")]
+    InvalidLinkTargetCodec(multi_codec::Codec),
+    /// The digest of an entry link is not the 64-octet address digest
+    #[error("entry link digest carries {0} octets, not the 64-octet address digest")]
+    InvalidLinkDigest(usize),
+    /// The proofs map of the wire is not in ascending name order
+    #[error("the proofs map of the wire is not in ascending name order")]
+    UnorderedProofs,
+    /// The binding list of the wire is not in ascending path order
+    ///
+    /// The canonical binding list of an entry encodes in ascending path
+    /// order with one binding per path, so a descent, a repeat, and a
+    /// duplicate path all reject at decode.
+    #[error("the binding list of the wire is not in ascending path order")]
+    UnsortedBindings,
+    /// Two bindings of one list carry one path
+    #[error("the binding list carries two bindings on path {path:?}")]
+    DuplicateBindingPath {
+        /// the doubled binding path
+        path: String,
     },
-    /// Entries are read-only
-    #[error("Entry objects are read-only")]
-    ReadOnly,
-    /// Signing the entry failed
-    #[error("signing the entry failed: {msg}")]
-    SignFailed {
-        /// Error message describing the signing failure
-        msg: String,
-        /// The sequence number of the entry that failed to sign, if known
-        seqno: Option<u64>,
+    /// A binding names a reserved node of the entry mapping
+    ///
+    /// The binding paths reject on the reserved names of the entry
+    /// mapping and their subtrees, and on the `/ctx` prefix of the run
+    /// state.
+    #[error("the binding path {path:?} names a reserved node or the ctx prefix")]
+    ReservedBindingPath {
+        /// the reserved binding path
+        path: String,
+    },
+    /// A proof name names an index outside the entry
+    ///
+    /// The op index of an `op/<i>` name and the binding index of a
+    /// `bind/<k>` name point into the entry, and a name outside the
+    /// ranges of the decoded entry rejects at decode.
+    #[error("the proof name {name:?} names an index outside the entry")]
+    ProofIndexOutOfRange {
+        /// the proof name with the out-of-range index
+        name: String,
     },
     /// Too many operations in entry
     #[error("entry has {0} operations, maximum allowed is {1}")]
     TooManyOps(usize, usize),
-    /// Too many lock scripts in entry
-    #[error("entry has {0} lock scripts, maximum allowed is {1}")]
+    /// Too many lock bindings in entry
+    #[error("entry has {0} lock bindings, maximum allowed is {1}")]
     TooManyLocks(usize, usize),
     /// Proof size exceeds limit
     #[error("proof size {0} bytes exceeds maximum {1} bytes")]
     ProofTooLarge(usize, usize),
-    /// Invalid proof name (empty)
-    #[error("invalid proof name: proof names must not be empty")]
+    /// Invalid proof name (no form of the proof-name set)
+    #[error("invalid proof name: the name must take one of the proof-name forms")]
     InvalidProofName,
     /// Too many proofs in entry
     #[error("entry has {0} proofs, maximum allowed is {1}")]
     TooManyProofs(usize, usize),
-    /// An entry's carried script kind does not match the kind that its version
-    /// demands: version 1 demands core-module scripts and version 2 demands
-    /// WASM components.
-    ///
-    /// **Recovery**: pin the entry's version with
-    /// [`crate::entry::Builder::with_version`] so the carried scripts match
-    /// their demanded kind, or replace the scripts with the demanded kind.
-    #[error("entry script kind mismatch: expected {expected}, found {actual:?}")]
-    WrongScriptKind {
-        /// The script kind that the entry's version demands
-        expected: ScriptKind,
-        /// The detected kind of the mismatching carried script, when detectable
-        actual: Option<ScriptKind>,
-    },
-}
-
-impl From<std::fmt::Error> for EntryError {
-    fn from(source: std::fmt::Error) -> Self {
-        Self::ProofGenerationFailed { source }
-    }
 }
 
 /// Key errors created by this library
@@ -179,67 +199,79 @@ pub enum KeyError {
     PathTooDeep(usize, usize),
 }
 
-/// Errors created by this library
+/// Errors the name-value state of the log reports
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum KvpError {
-    /// Sequence number must be zero
-    #[error("seqno must be zero")]
-    NonZeroSeqNo,
-    /// Invalid sequence number
-    #[error("invalid seqno")]
-    InvalidSeqNo,
-    /// Empty undo stack
-    #[error("empty undo stack")]
-    EmptyUndoStack,
-    /// No Entry Attributes on the undo stack
-    #[error("no entry attributes on undo stack")]
-    NoEntryAttributes,
-    /// Failed to insert kvp
-    #[error("kvp insert failed")]
-    FailedInsert,
+    /// An op targets a reserved node of the entry mapping
+    ///
+    /// The reserved names are `/version`, `/vlad`, `/prev`, `/lipmaa`,
+    /// `/seqno`, `/ops`, `/locks`, and `/proofs` with their subtrees, and
+    /// the standing root `/` itself: no op puts, changes, or removes a
+    /// reserved name.
+    #[error("reserved node op on path {path:?}")]
+    ReservedNodeOp {
+        /// the reserved path the op touched
+        path: String,
+    },
+    /// An op puts a value under the `/ctx` prefix
+    ///
+    /// The run state of one entry lives under the `/ctx` prefix, and no
+    /// op of a well-formed entry writes there. The deletes under the
+    /// prefix follow the ordinary delete rules, and they find no value.
+    #[error("op under the ctx prefix on path {path:?}")]
+    UnderCtx {
+        /// the path under `/ctx`
+        path: String,
+    },
+    /// An op names a folder path, which carries no stored value
+    ///
+    /// The store holds names and values alone, and a folder of the
+    /// namespace is a prefix of the stored names. A path with a trailing
+    /// separator names a folder, and a folder takes no op of the store.
+    #[error("folder op on path {path:?}")]
+    FolderOp {
+        /// the folder path the op touched
+        path: String,
+    },
+    /// An op names a path that does not exist
+    #[error("no value at path {path:?}")]
+    MissingPath {
+        /// the missing path
+        path: String,
+    },
 }
 
 /// ProvenanceLog Errors created by this library
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LogError {
-    /// Wacc Error
-    #[error(transparent)]
-    Wacc(#[from] wacc::Error),
     /// Missing sigil
     #[error("missing provenance log sigil")]
     MissingSigil,
     /// Missing vlad
+    ///
+    /// The log carries no VLAD identifier, or the identifier it carries is
+    /// the null VLAD the log rules reject.
     #[error("missing vlad")]
     MissingVlad,
-    /// Missing foot
-    #[error("missing foot")]
-    MissingFoot,
-    /// Missing head
-    #[error("missing head")]
-    MissingHead,
-    /// Missing entries
-    #[error("missing entries")]
-    MissingEntries,
-    /// Broken entry links
-    #[error("broken entry links")]
-    BrokenEntryLinks,
-    /// Broken prev link
-    #[error("broken prev link")]
-    BrokenPrevLink,
-    /// Entry cid mismatch
-    #[error("entry cid mismatch")]
-    EntryCidMismatch,
+    /// Entry link mismatch
+    ///
+    /// The content address of an entry does not match the link the entry
+    /// map or its predecessor names, which the log runtime recomputes from
+    /// the entry's canonical bytes at admission.
+    #[error("entry link mismatch")]
+    EntryLinkMismatch,
     /// Invalid seqno
+    ///
+    /// The sequence number of an entry is not the sequence number of the
+    /// previous entry plus one, which a gap, a duplicate entry, and a
+    /// competing entry all break.
     #[error("invalid seqno")]
     InvalidSeqno,
     /// Duplicate log entry
     #[error("duplicate log entry")]
     DuplicateEntry(multi_cid::Cid),
-    /// Missing lock script for the first entry
-    #[error("Missing lock script for the first entry")]
-    MissingFirstEntryLockScript,
     /// Verify failed
     #[error("log verify failed: {msg}")]
     VerifyFailed {
@@ -247,8 +279,8 @@ pub enum LogError {
         msg: String,
         /// The sequence number of the entry that failed verification, if known
         seqno: Option<u64>,
-        /// The CID of the entry that failed verification, if known
-        entry_cid: Option<multi_cid::Cid>,
+        /// The content address of the entry that failed verification, if known
+        entry_link: Option<multi_cid::Cid>,
     },
     /// Updating kvp failed
     #[error("updating kvp failed: {msg}")]
@@ -257,16 +289,8 @@ pub enum LogError {
         msg: String,
         /// The sequence number of the entry being processed when update failed, if known
         seqno: Option<u64>,
-        /// The CID of the entry being processed when update failed, if known
-        entry_cid: Option<multi_cid::Cid>,
-    },
-    /// Kvp set entry failed
-    #[error("kvp set entry failed: {msg}")]
-    KvpSetEntryFailed {
-        /// Error message describing the KVP set entry failure
-        msg: String,
-        /// The CID of the entry that failed to be set in the KVP, if known
-        entry_cid: Option<multi_cid::Cid>,
+        /// The content address of the entry being processed when update failed, if known
+        entry_link: Option<multi_cid::Cid>,
     },
     /// Too many entries in log
     #[error("log has {0} entries, maximum allowed is {1}")]
@@ -286,26 +310,100 @@ pub enum LogError {
     /// # Recovery
     ///
     /// Ensure entry Lipmaa links are calculated correctly using the Lipmaa algorithm.
-    #[error("invalid lipmaa link at seqno {seqno}: expected link to seqno {expected_target}, but found CID mismatch")]
+    #[error(
+        "invalid lipmaa link at seqno {seqno}: expected link to seqno {expected_target}, but found link mismatch"
+    )]
     InvalidLipmaaLink {
         /// The sequence number of the entry with invalid Lipmaa link
         seqno: u64,
         /// The expected Lipmaa target sequence number
         expected_target: u64,
-        /// The actual CID the entry's Lipmaa field points to
+        /// The underlying link error, if any
         #[source]
-        actual_cid: Option<Box<dyn std::error::Error + Send + Sync>>,
+        actual_link: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
-    /// A carried script's detected kind does not match the kind that the entry's
-    /// version demands (see [`EntryError::WrongScriptKind`]).
-    #[error("entry {seqno} script kind mismatch: expected {expected}, found {found:?}")]
-    ScriptKindMismatch {
-        /// The sequence number of the entry whose carried script mismatched
+    /// Log version is not supported
+    ///
+    /// The log decode rejects a version outside the versions this library
+    /// supports, exactly as the entry decode rejects an unsupported entry
+    /// version.
+    ///
+    /// **Recovery**: check that the log was created with a compatible
+    /// version of this library.
+    #[error("Invalid provenance log version {0}")]
+    InvalidVersion(usize),
+
+    /// The entry-authorization run passed with no check detail
+    ///
+    /// The authorization run of an entry must pass on a signature check
+    /// or a threshold check, and the pass of a plain check carries the
+    /// detail of the check that passed. A pass with no detail is the
+    /// pass of the other check forms, and the entry rejects.
+    ///
+    /// **Recovery**: build the entry-authorization lock over a check
+    /// that speaks for a public key.
+    #[error("the entry-authorization run passed with no check detail")]
+    AuthorizationDetailMissing {
+        /// The sequence number of the entry that failed verification, if known
+        seqno: Option<u64>,
+        /// The content address of the entry that failed verification, if known
+        entry_link: Option<multi_cid::Cid>,
+    },
+
+    /// The candidates of a fork resolution disagree on the fields the
+    /// fork rule holds them to
+    ///
+    /// The candidates of one competition carry one sequence number and
+    /// one previous link, and a candidate that carries its own rejects
+    /// the resolution.
+    #[error("the fork candidates disagree: {msg}")]
+    ForkCandidatesDisagree {
+        /// the field the candidates disagree on
+        msg: String,
+    },
+
+    /// No candidate of a fork resolution verified
+    ///
+    /// Every candidate failed one step of the entry verification
+    /// against the committed state before the fork position, so the
+    /// ladder holds no competitor.
+    ///
+    /// **Recovery**: check that one candidate carries the proof data
+    /// the lock runs read, and that its sequence number follows the
+    /// chain.
+    #[error("no fork candidate verified: {msg}")]
+    ForkUnresolvable {
+        /// the rejection of the competition
+        msg: String,
+    },
+
+    /// A try-replace named the genesis sequence number of the log
+    ///
+    /// The genesis entry fixes the standing keys and the identity of
+    /// the log, and no replacement trades it away.
+    #[error("try-replace rejects the genesis sequence number")]
+    GenesisReplacement,
+
+    /// An entry carries a lipmaa link at a position that is not a
+    /// lipmaa position
+    ///
+    /// The lipmaa hop computation of the crate names the positions
+    /// that carry a lipmaa link, and the null link is the only link
+    /// form at the other positions.
+    ///
+    /// **Recovery**: build the entry with the null lipmaa link at the
+    /// positions the hop computation does not name.
+    ///
+    /// # Security
+    ///
+    /// A forged lipmaa link at a position that carries none could
+    /// break traversal and let an entry name a foreign chain position.
+    #[error(
+        "entry at seqno {seqno} carries a lipmaa link at a position that is not a lipmaa position"
+    )]
+    UnexpectedLipmaaLink {
+        /// The sequence number of the entry with the link
         seqno: u64,
-        /// The script kind that the entry's version demands
-        expected: ScriptKind,
-        /// The detected kind of the mismatching carried script, when detectable
-        found: Option<ScriptKind>,
     },
 }
 
@@ -319,44 +417,230 @@ pub enum OpError {
     /// Invalid operation name
     #[error("invalid operation name {0}")]
     InvalidOperationName(String),
+    /// An op does not decode from the wire
+    #[error("invalid op encoding: {reason}")]
+    InvalidEncoding {
+        /// what failed to decode
+        reason: String,
+    },
 }
 
-/// Errors created by this library
+/// Errors the acceptance gate and the pass report for a proposed entry
+///
+/// The structural duties of the provenance-log specification name every
+/// rejection: the lock rules reject a prover container that arrives as a
+/// lock, a thin entry-authorization lock, and a leaf lock with a foreign
+/// purpose, and the locks rule rejects a carried container the entry does
+/// not evaluate and an evaluated lock the entry carries no container for.
+/// Each variant names the rule the proposal failed.
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum ScriptError {
-    /// Missing sigil
-    #[error("missing provenance entry sigil")]
-    MissingSigil,
-    /// Invalid script type id
-    #[error("invalid script type id {0}")]
-    InvalidScriptId(u8),
-    /// Invalid script type name
-    #[error("invalid script type name {0}")]
-    InvalidScriptName(String),
-    /// Missing script code
-    #[error("missing script code")]
-    MissingCode,
-    /// Missing path
-    #[error("missing path")]
-    MissingPath,
-    /// Failed to load script
-    #[error("failed to load script: {msg}")]
-    LoadingFailed {
-        /// Error message describing the loading failure
+pub enum ProposalError {
+    /// The site's committed one-time-state record does not import
+    ///
+    /// A record bytes blob the stateful-key guard rejects is malformed.
+    ///
+    /// **Recovery**: rebuild the record from the guard export the last
+    /// admitted entry reported.
+    #[error("the committed one-time-state record does not import: {msg}")]
+    ConsumedState {
+        /// The import failure
         msg: String,
-        /// The file path that failed to load, if known
-        path: Option<String>,
     },
-    /// Build failed
-    #[error("building script failed")]
-    BuildFailed,
-    /// invalid wasm script magic value
-    #[error("invalid wasm script")]
-    InvalidScriptMagic,
-    /// Script file too large
-    #[error("script file size {0} bytes exceeds maximum {1} bytes")]
-    ScriptFileTooLarge(usize, usize),
+
+    /// The binding list of the entry carries no binding at the root
+    ///
+    /// The root binding is the standing entry-authorization binding: the
+    /// decision rule holds every binding list to carry one, because the
+    /// binding at `/` sits in every collection and its run is the proof
+    /// of authorization of the entry.
+    ///
+    /// **Recovery**: stage the binding at `/`, whose lock is the standing
+    /// entry-authorization lock.
+    #[error("the binding list of the entry carries no binding at the root")]
+    MissingRootBinding,
+
+    /// The binding at the root carries a purpose other than
+    /// `EventAuthorization`
+    ///
+    /// The decision rule holds the binding at `/` to the
+    /// `EventAuthorization` purpose, because its run is the proof of
+    /// authorization of the entry.
+    ///
+    /// **Recovery**: build the root binding over a lock of the
+    /// `EventAuthorization` purpose.
+    #[error("the binding at the root carries a purpose other than event-authorization")]
+    RootBindingNotEventAuthorization,
+
+    /// The binding at the root carries no grant in its verifier
+    /// transcript
+    ///
+    /// A grant is a lock whose verifier transcript holds at least one
+    /// combined-signature, detached-signature, threshold, or possession
+    /// check. The decision rule holds the binding at `/` to a grant, so
+    /// every collection of the gate holds one.
+    ///
+    /// **Recovery**: build the root binding over a transcript that
+    /// carries a signature, threshold, or possession check.
+    #[error("the binding at the root carries no grant in its verifier transcript")]
+    RootBindingNotGrant,
+
+    /// The genesis entry carries a root binding other than the genesis
+    /// lock of the VLAD
+    ///
+    /// The genesis lock plays the binding role at `/` of a genesis
+    /// entry: an entry whose root binding carries a foreign lock would
+    /// approve its own installation, because the decision rule of the
+    /// genesis entry reads the genesis lock of the VLAD alone.
+    ///
+    /// **Recovery**: stage the genesis lock that `vlad.message()`
+    /// carries.
+    #[error("the genesis entry carries a root binding other than the genesis lock of the VLAD")]
+    RootNotGenesisLock,
+
+    /// The entry carries no proof the exact-proofs rule requires
+    ///
+    /// The decision rule holds `Entry.proofs` to exactly the proof
+    /// names the runs of the entry require: the `entry` run, the op and
+    /// binding runs of the governing bindings, and the possession proof
+    /// of every key-writing op.
+    ///
+    /// **Recovery**: build the entry with the full set of runs the
+    /// decision rule computes.
+    #[error("the entry carries no proof {name} the decision rule requires")]
+    MissingProof {
+        /// the proof name the entry carries not
+        name: String,
+    },
+
+    /// The entry carries a proof the exact-proofs rule does not require
+    ///
+    /// The decision rule holds `Entry.proofs` to exactly the proof
+    /// names the runs of the entry require, so a proof outside the set
+    /// rejects, and a stale proof rejects on the same rule.
+    ///
+    /// **Recovery**: build the entry with the full set of runs the
+    /// decision rule computes, and carry no proof of an earlier build.
+    #[error("the entry carries the proof {name} the decision rule does not require")]
+    ExtraProof {
+        /// the proof name the rule does not require
+        name: String,
+    },
+
+    /// A `Multikey` value sits outside the `/keys/` prefix
+    ///
+    /// The keys rule holds every published key to the `/keys/` prefix: an
+    /// update whose value decodes as a `Multikey` must put the key under
+    /// `/keys/`, and a key value anywhere else rejects.
+    ///
+    /// **Recovery**: put the key at a path under `/keys/`.
+    #[error("the multikey value at {path:?} sits outside the /keys/ prefix")]
+    MultikeyOutsideKeysPath {
+        /// the path of the key outside `/keys/`
+        path: String,
+    },
+
+    /// An update under `/keys/` carries a value that is no public
+    /// `Multikey`
+    ///
+    /// The keys rule holds every update under `/keys/` to a public
+    /// `Multikey` value: a string, a binary value that decodes to no
+    /// `Multikey`, and a nil value all reject on the rule.
+    ///
+    /// **Recovery**: encode the published key as one public `Multikey`.
+    #[error("the update on {path:?} under /keys/ carries a value that is no public multikey")]
+    KeysPathNotMultikey {
+        /// the path of the non-key update
+        path: String,
+    },
+
+    /// A `Multikey` under `/keys/` carries private key material
+    ///
+    /// The keys rule holds the store to public keys alone: a `Multikey`
+    /// whose codec names a private key codec, or whose attributes carry
+    /// private key material, rejects on the rule.
+    ///
+    /// **Recovery**: publish the public key of the pair, and keep the
+    /// private key in the provider.
+    #[error("the multikey at {path:?} carries private key material")]
+    KeysPathPrivateKey {
+        /// the path of the private key
+        path: String,
+    },
+}
+
+/// Errors of the genesis ceremony
+///
+/// The ceremony aborts before it publishes anything: the entry point
+/// builds the whole genesis set in memory, so a rejected step leaves the
+/// caller with the error alone. **Recovery**: rerun the ceremony, which
+/// mints fresh keys, because a ceremony's key material never survives an
+/// abort.
+#[derive(Clone, Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum GenesisError {
+    /// The threshold share count is below the two-share floor
+    ///
+    /// The recovery tier backs the log's root program with a threshold
+    /// set of at least two shares: a t-of-n set with `t < 2` carries no
+    /// threshold property, and a single-share set is the single-signer
+    /// tier the `/keys/primary` anchor already serves.
+    ///
+    /// **Recovery**: run the ceremony with a threshold of two or more.
+    #[error("the recovery threshold {threshold} is below the two-share floor")]
+    ThresholdTooLow {
+        /// The requested threshold
+        threshold: usize,
+    },
+
+    /// The offered share count is below the requested threshold
+    ///
+    /// A t-of-n set with `n < t` verifies nothing: the threshold check of
+    /// the root program needs `t` shares to back any recovery entry.
+    ///
+    /// **Recovery**: run the ceremony with at least `threshold` shares.
+    #[error("the recovery share count {count} is below the threshold {threshold}")]
+    ShareCountBelowThreshold {
+        /// The requested threshold
+        threshold: usize,
+        /// The requested share count
+        count: usize,
+    },
+
+    /// The ceremony failed at one of its steps
+    ///
+    /// The step names the part of the construction that failed, and the
+    /// message carries the underlying error. An aborted ceremony
+    /// publishes nothing and keeps no key material: the minted secrets
+    /// drop out of scope with the call.
+    ///
+    /// **Recovery**: rerun the ceremony with fresh material, and check
+    /// the message for the step's own cause.
+    #[error("the genesis ceremony failed at the {step} step: {msg}")]
+    CeremonyFailed {
+        /// The ceremony step that failed
+        step: &'static str,
+        /// The underlying error of the step
+        msg: String,
+    },
+
+    /// A recovery share replays a one-time leaf the holder already holds
+    ///
+    /// The holder's record carries the leaf the share's signature consumed,
+    /// and the replayed share names the pair again: the signature share
+    /// under the recorded position is a replay, and the holder's threshold
+    /// entry that carries it rejects before any combine runs.
+    ///
+    /// **Recovery**: reject the replayed share, and hold the threshold set
+    /// short: a log whose holders replay share leaves loses its recovery
+    /// tier's remaining signatures.
+    #[error("share {identifier} reused the one-time leaf {leaf}")]
+    ShareLeafReuse {
+        /// The share identifier whose material reused the leaf
+        identifier: u8,
+        /// The reused one-time leaf
+        leaf: u64,
+    },
 }
 
 /// Errors created by this library

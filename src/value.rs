@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: FSL-1.1
-use crate::{error::ValueError, Error};
+// SPDX-License-Identifier: Apache-2.0
+use crate::{Error, error::ValueError};
 use core::fmt;
 use multi_base::Base;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
@@ -172,29 +172,75 @@ impl AsRef<[u8]> for Value {
 
 impl From<Value> for Vec<u8> {
     fn from(val: Value) -> Self {
-        let mut v = Vec::default();
-        val.encode_into_buffer(&mut v);
-        v
+        val.frame()
+    }
+}
+
+/// the canonical frame bytes of one value: the id byte, then the
+/// payload envelope of the payload-carrying ids
+///
+/// The frame rides one update op, and the standalone value frame is the
+/// frame alone.
+pub(crate) fn value_frame(value: &Value) -> Vec<u8> {
+    let mut frame = Vec::new();
+    // add in the operation
+    u8::from(ValueId::from(value)).encode_into_buffer(&mut frame);
+    match value {
+        Value::Nil => {}
+        Value::Str(s) => {
+            // add in the string
+            s.len().encode_into_buffer(&mut frame);
+            frame.extend_from_slice(s.as_bytes());
+        }
+        Value::Data(b) => {
+            // add in the data
+            b.len().encode_into_buffer(&mut frame);
+            frame.extend_from_slice(b);
+        }
+    }
+    frame
+}
+
+/// the value of one canonical frame, and the bytes after it
+///
+/// The frame is the shared one-frame body of the value: it rides the
+/// update op.
+///
+/// # Errors
+///
+/// Returns the rejections of the value id and the payload envelope.
+pub(crate) fn frame_decode(bytes: &[u8]) -> Result<(Value, &[u8]), Error> {
+    // decode the value id
+    let (id, ptr) = ValueId::try_decode_from(bytes)?;
+    let (v, ptr) = match id {
+        ValueId::Nil => (Value::Nil, ptr),
+        ValueId::Str => {
+            let (s, ptr) = Varbytes::try_decode_from(ptr)?;
+            let s = String::from_utf8(s.to_inner())?;
+            (Value::Str(s), ptr)
+        }
+        ValueId::Data => {
+            let (b, ptr) = Varbytes::try_decode_from(ptr)?;
+            (Value::Data(b.to_inner()), ptr)
+        }
+    };
+    Ok((v, ptr))
+}
+
+impl Value {
+    /// the canonical frame bytes of the value
+    ///
+    /// The frame is the id byte, then for the payload-carrying ids the
+    /// payload length and the payload.
+    pub(crate) fn frame(&self) -> Vec<u8> {
+        value_frame(self)
     }
 }
 
 impl EncodeIntoBuffer for Value {
     fn encode_into_buffer(&self, output: &mut Vec<u8>) {
-        // add in the operation
-        u8::from(ValueId::from(self)).encode_into_buffer(output);
-        match self {
-            Value::Nil => {}
-            Value::Str(s) => {
-                // add in the string
-                s.len().encode_into_buffer(output);
-                output.extend_from_slice(s.as_bytes());
-            }
-            Value::Data(b) => {
-                // add in the data
-                b.len().encode_into_buffer(output);
-                output.extend_from_slice(b);
-            }
-        }
+        let frame = value_frame(self);
+        output.extend_from_slice(&frame);
     }
 }
 
@@ -210,22 +256,10 @@ impl<'a> TryFrom<&'a [u8]> for Value {
 impl<'a> TryDecodeFrom<'a> for Value {
     type Error = Error;
 
+    /// The decoder reads the canonical frame of the value, whose decode
+    /// rejects the frames no value writes.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        // decode the value id
-        let (id, ptr) = ValueId::try_decode_from(bytes)?;
-        let (v, ptr) = match id {
-            ValueId::Nil => (Self::Nil, ptr),
-            ValueId::Str => {
-                let (s, ptr) = Varbytes::try_decode_from(ptr)?;
-                let s = String::from_utf8(s.to_inner())?;
-                (Self::Str(s), ptr)
-            }
-            ValueId::Data => {
-                let (b, ptr) = Varbytes::try_decode_from(ptr)?;
-                (Self::Data(b.to_inner()), ptr)
-            }
-        };
-        Ok((v, ptr))
+        frame_decode(bytes)
     }
 }
 

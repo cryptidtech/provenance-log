@@ -1,625 +1,856 @@
-// SPDX-License-Identifier: FSL-1.1
-use crate::{error::KvpError, Entry, Error, Key, Op, SeqNo, Value};
-use std::{collections::BTreeMap, fmt};
+// SPDX-License-Identifier: Apache-2.0
 
-/// Kvp is the virtual key-value pair storage system that builds up the state
-/// encoded in provenance logs as time series of verifiable state changes.
-#[derive(Clone, Debug, Default)]
-pub struct Kvp<'a> {
-    /// the key-value pair store itself
-    kvp: BTreeMap<Key, Value>,
-    /// the entry so we can expose it as part of the key-vale store
-    entry: Option<&'a Entry>,
-    /// this stores state snapshots from just before applying an entry.
-    undo: Vec<(Option<&'a Entry>, BTreeMap<Key, Value>)>,
+//! The name-value store of the log namespace
+//!
+//! The [`Kvp`] carries the names and values of one log: one
+//! name-value map ([`BTreeMap`](std::collections::BTreeMap)) of the [`Key`] paths onto
+//! their [`Value`] payloads. The ops of one entry ([`Op::Update`],
+//! [`Op::Delete`]) apply in order, and each applied op records one undo
+//! record on the undo stack of the store, so an entry rewinds to its
+//! exact prior state.
+//!
+//! The apply rules of one entry op are:
+//!
+//! 1. An op on a reserved name of the entry mapping rejects. The
+//!    reserved names are `/version`, `/vlad`, `/prev`, `/lipmaa`,
+//!    `/seqno`, `/ops`, `/locks`, and `/proofs` with their subtrees, and
+//!    the standing root `/` itself.
+//! 2. An op that puts a value under the `/ctx` prefix rejects. The
+//!    deletes under `/ctx` follow the ordinary delete rules, and they
+//!    find no value there.
+//! 3. A folder of the namespace is a prefix of the stored names, so an
+//!    op on a folder path (with the trailing separator) rejects: a
+//!    folder carries no value and no op.
+//! 4. An update puts the value it carries at the name path, on a missing
+//!    path and on an existing path alike.
+//! 5. A delete removes the value at the name path, and a delete on a
+//!    missing path rejects.
+//!
+//! The one op paths are canonical: the store holds leaf paths alone, and
+//! a path with a trailing separator names a folder. The
+//! [`OneTimePairs`] record carries the one-time state positions the log
+//! verification consumed, which the site persists across admissions.
+
+use crate::Value;
+use crate::entry::Entry;
+use crate::error::{KvpError, ProposalError};
+use crate::key::Key;
+use crate::op::Op;
+use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _, TryDecodeFrom as _};
+use multi_util::{Varbytes, Varuint};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The one-time state positions one verification run consumed, keyed by
+/// the key material of the declared key that consumed them
+///
+/// The pair surface of the reported `(count, entry, kvp)` items: the
+/// winning pairing run of an entry reports the one-time state positions
+/// its verified family step consumed, one ascending position set per
+/// declared key material. The winner rules of multi-proof order competing
+/// entries with this data — the entry whose declared key consumed the
+/// later one-time state position wins — and the per-key record also serves
+/// the site's reuse rejection: a position a declared key already carries
+/// is a reuse.
+///
+/// The record parses the canonical byte form the stateful-key guard
+/// serializes: the varuint count of the keys, then per key in ascending
+/// key-byte order the varbytes key, the varuint count of the consumed
+/// positions, and the positions as ascending varuints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OneTimePairs {
+    /// the consumed positions, one ascending set per key material
+    pairs: BTreeMap<Vec<u8>, BTreeSet<u64>>,
 }
 
-impl<'a> wacc::Pairs for Kvp<'a> {
-    fn get(&self, key: &str) -> Option<wacc::Value> {
-        let k = match Key::try_from(key) {
-            Ok(k) => k,
-            _ => return None,
-        };
-        match self.kvp.get(&k) {
-            Some(ref v) => match v {
-                Value::Nil => Some(wacc::Value::Bin {
-                    hint: key.to_string(),
-                    data: Vec::default().into(),
-                }),
-                Value::Str(ref s) => Some(wacc::Value::Str {
-                    hint: key.to_string(),
-                    data: s.clone().into(),
-                }),
-                Value::Data(ref v) => Some(wacc::Value::Bin {
-                    hint: key.to_string(),
-                    data: v.clone().into(),
-                }),
-            },
-            None => {
-                if let Some(entry) = self.entry {
-                    entry.get(key)
-                } else {
-                    None
+impl OneTimePairs {
+    /// an empty record
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// parse the canonical guard-export byte form into the record
+    ///
+    /// # Errors
+    ///
+    /// Reports [`ProposalError::ConsumedState`] when the bytes do not
+    /// parse in the canonical form: the key count does not decode, a key
+    /// or position segment is truncated, a key material or a position
+    /// repeats, or the blob carries trailing bytes.
+    pub fn parse(export: &[u8]) -> Result<Self, ProposalError> {
+        let mut pairs = BTreeMap::new();
+        for (key, positions) in guard_pairs(export)? {
+            if pairs.contains_key(&key) {
+                return Err(malformed_record());
+            }
+            let mut consumed = BTreeSet::new();
+            for position in positions {
+                if !consumed.insert(position) {
+                    return Err(malformed_record());
                 }
             }
+            pairs.insert(key, consumed);
         }
+        Ok(Self { pairs })
     }
 
-    fn put(&mut self, key: &str, value: &wacc::Value) -> Option<wacc::Value> {
-        let k = match Key::try_from(key) {
-            Ok(k) => k,
-            _ => return None,
-        };
-        let v = match value {
-            wacc::Value::Str {
-                hint: _,
-                data: ref s,
-            } => Value::Str(s.to_string()),
-            wacc::Value::Bin {
-                hint: _,
-                data: ref v,
-            } => Value::Data(v.to_vec()),
-            _ => return None,
-        };
-        match self.kvp.insert(k, v) {
-            Some(Value::Nil) => Some(wacc::Value::Bin {
-                hint: key.to_string(),
-                data: Vec::default().into(),
-            }),
-            Some(Value::Str(s)) => Some(wacc::Value::Str {
-                hint: key.to_string(),
-                data: s.into(),
-            }),
-            Some(Value::Data(v)) => Some(wacc::Value::Bin {
-                hint: key.to_string(),
-                data: v.into(),
-            }),
-            None => None,
-        }
-    }
-}
-
-impl<'a> fmt::Display for Kvp<'a> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        for (k, v) in self.kvp.iter() {
-            match v {
-                Value::Nil => writeln!(f, "'{}' -> nil", k)?,
-                Value::Str(s) => writeln!(f, "'{}' -> {}", k, s)?,
-                Value::Data(v) => writeln!(f, "'{}' -> data of length: {}", k, v.len())?,
-            }
-        }
-        write!(f, "")
-    }
-}
-
-impl<'a> Kvp<'a> {
-    /// get an iterator over the keys and values
-    pub fn iter(&self) -> impl Iterator<Item = (&Key, &Value)> {
-        self.kvp.iter()
-    }
-
-    /// sets the entry to look for values in as well
-    pub fn set_entry(&mut self, entry: &'a Entry) -> Result<Option<SeqNo>, Error> {
-        match self.entry {
-            // if this is the first entry processed, make sure the entry's seqno is 0
-            None => {
-                if entry.seqno() != SeqNo::FIRST {
-                    return Err(KvpError::NonZeroSeqNo.into());
-                }
-            }
-            // if the seqno is > 0, make sure the entry's seqno is seqno + 1
-            Some(e) => {
-                if entry.seqno() != e.seqno.next() {
-                    return Err(KvpError::InvalidSeqNo.into());
-                }
-            }
-        }
-
-        // take a snapshot for the undo stack
-        self.snapshot();
-
-        // update the entry
-        self.entry = Some(entry);
-        Ok(self.seqno())
-    }
-
-    /// function for processing the operatios in a given entry and updating the
-    /// state of the key-value pair store.
-    pub fn apply_entry_ops(&mut self, entry: &'a Entry) -> Result<(), Error> {
-        // insert the op mutations and record an undo snapshot with the current
-        // seqno so when this is undone, we're back in the proper state
-        self.insert_op_mutations(entry)?;
-        Ok(())
-    }
-
-    /// get the seqno of the current entry if there is one
-    pub fn seqno(&self) -> Option<SeqNo> {
-        self.entry.map(|entry| entry.seqno)
-    }
-
-    /// function to undo the last apply_entry
-    pub fn undo_entry(&mut self) -> Result<Option<SeqNo>, Error> {
-        // revert the kvp state to just before this entry was added
-        if let Some((entry, kvp)) = self.undo.pop() {
-            self.kvp = kvp;
-            self.entry = entry;
-            Ok(self.seqno())
-        } else {
-            Err(KvpError::EmptyUndoStack.into())
-        }
-    }
-
-    /// function to take a state snapshot and push it onto the undo stack
-    pub(crate) fn snapshot(&mut self) {
-        self.undo.push((self.entry, self.kvp.clone()));
-    }
-
-    /// function to add the op mutations to the kvp
-    pub(crate) fn insert_op_mutations(&mut self, entry: &Entry) -> Result<(), Error> {
-        // process the mutation operations
-        for op in entry.ops() {
-            match op {
-                Op::Update(k, v) => {
-                    self.kvp.insert(k.clone(), v.clone());
-                }
-                Op::Delete(k) => {
-                    self.kvp.remove(k);
-                }
-                Op::Noop(_) => {}
-            }
-        }
-
-        Ok(())
-    }
-
-    /// returns the number of key-value pairs in the virtual store
-    pub fn len(&self) -> usize {
-        self.kvp.len()
-    }
-
-    /// returns if the kvp is empty
+    /// whether no key material carries a consumed position
+    #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.kvp.is_empty()
+        self.pairs.is_empty()
     }
 
-    /// returns the number of entries in the undo sctack
+    /// an iterator over the key materials and their ascending consumed
+    /// positions, in ascending key-byte order
+    pub fn pairs(&self) -> impl Iterator<Item = (&[u8], &BTreeSet<u64>)> {
+        self.pairs
+            .iter()
+            .map(|(key, positions)| (key.as_slice(), positions))
+    }
+
+    /// the ascending consumed positions of one declared key material
+    #[must_use]
+    pub fn positions(&self, key: &[u8]) -> Option<&BTreeSet<u64>> {
+        self.pairs.get(key)
+    }
+
+    /// the later consumed position of one declared key material
+    ///
+    /// The one-time-state rung of the winner rules compares candidates
+    /// with this position: the declared key that consumed the later
+    /// position of its one-time state outranks the other competitor.
+    #[must_use]
+    pub fn latest(&self, key: &[u8]) -> Option<u64> {
+        self.pairs
+            .get(key)
+            .and_then(|positions| positions.iter().next_back().copied())
+    }
+
+    /// record one consumed position of a key material
+    pub fn insert(&mut self, key: &[u8], position: u64) {
+        self.pairs.entry(key.to_vec()).or_default().insert(position);
+    }
+
+    /// merge another record into this one
+    ///
+    /// Consumed state only grows: every key material and position the
+    /// other record carries joins this record's sets.
+    pub fn merge(&mut self, other: &Self) {
+        for (key, positions) in other.pairs.iter() {
+            for position in positions {
+                self.insert(key, *position);
+            }
+        }
+    }
+
+    /// the canonical guard-export byte form of the record
+    ///
+    /// The export is the form [`OneTimePairs::parse`] reads back: the
+    /// varuint count of the keys, then per key in ascending key-byte
+    /// order the varbytes key, the varuint count of the consumed
+    /// positions, and the positions as ascending varuints.
+    #[must_use]
+    pub fn export(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.pairs.len().encode_into_buffer(&mut out);
+        for (key, positions) in &self.pairs {
+            out.extend(Varbytes::new(key.clone()).encode_into());
+            positions.len().encode_into_buffer(&mut out);
+            for position in positions {
+                position.encode_into_buffer(&mut out);
+            }
+        }
+        out
+    }
+}
+
+impl TryFrom<&[u8]> for OneTimePairs {
+    type Error = ProposalError;
+
+    fn try_from(export: &[u8]) -> Result<Self, ProposalError> {
+        Self::parse(export)
+    }
+}
+
+/// the malformed one-time-state record error the export parser reports
+fn malformed_record() -> ProposalError {
+    ProposalError::ConsumedState {
+        msg: "the one-time-state record is malformed".to_string(),
+    }
+}
+
+/// the key material and consumed position pairs of a guard export
+type GuardPairs = Vec<(Vec<u8>, Vec<u64>)>;
+
+/// the key material and consumed positions of a canonical guard export
+///
+/// The export is the canonical byte form the stateful-key guard serializes:
+/// the varuint count of keys, then per key in ascending key-byte order the
+/// varbytes key, the varuint count of the consumed positions, and the
+/// positions as ascending varuints. A blob that does not parse in that form
+/// is malformed.
+pub(crate) fn guard_pairs(export: &[u8]) -> Result<GuardPairs, ProposalError> {
+    let (count, mut rest) =
+        Varuint::<u64>::try_decode_from(export).map_err(|_| malformed_record())?;
+    let mut pairs = Vec::new();
+    for _ in 0..*count {
+        let (key, tail) = Varbytes::try_decode_from(rest).map_err(|_| malformed_record())?;
+        rest = tail;
+        let (position_count, tail) =
+            Varuint::<u64>::try_decode_from(rest).map_err(|_| malformed_record())?;
+        rest = tail;
+        let mut positions = Vec::new();
+        for _ in 0..*position_count {
+            let (position, tail) =
+                Varuint::<u64>::try_decode_from(rest).map_err(|_| malformed_record())?;
+            rest = tail;
+            positions.push(position.to_inner());
+        }
+        pairs.push((key.as_bytes().to_vec(), positions));
+    }
+    if !rest.is_empty() {
+        return Err(malformed_record());
+    }
+    Ok(pairs)
+}
+
+/// the reserved names of the entry mapping, and their subtrees
+pub(crate) const RESERVED_PATHS: [&str; 8] = [
+    "/version", "/vlad", "/prev", "/lipmaa", "/seqno", "/ops", "/locks", "/proofs",
+];
+
+/// the context prefix of the run state of an entry
+pub(crate) const CTX_PREFIX: &str = "/ctx";
+
+/// the undo record of one applied op
+///
+/// An op carries the prior value of its name path, and nothing when the
+/// key was absent before the op. The rewind of a batch replays the
+/// records in the reverse op order, so it restores the exact prior
+/// state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Undo {
+    /// the op put or removed the value at the key
+    Set(Key, Option<Value>),
+}
+
+/// the name-value store of one log
+///
+/// The store keeps one value per name path, and it starts empty. The ops
+/// of one entry apply in order, each applied op records its undo, and
+/// the rewind of one entry reverts the whole batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Kvp {
+    /// the names and values, keyed on the canonical path
+    pairs: BTreeMap<Key, Value>,
+    /// the undo batch of every applied entry, one batch per apply, and
+    /// one record per applied op inside a batch
+    undo: Vec<Vec<Undo>>,
+}
+
+impl Kvp {
+    /// the fresh store with no names and no entries
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// the value at one name path, and nothing on a missing path
+    #[must_use]
+    pub fn get_value(&self, path: &Key) -> Option<&Value> {
+        self.pairs.get(path)
+    }
+
+    /// whether the store carries no name at all
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    /// an iterator over the stored names and their values, in ascending
+    /// path order
+    pub fn iter(&self) -> impl Iterator<Item = (&Key, &Value)> {
+        self.pairs.iter()
+    }
+
+    /// apply one op outside an entry, and record its one-op undo batch
+    ///
+    /// A failed op changes nothing and records nothing.
+    ///
+    /// # Errors
+    ///
+    /// Reports the [`KvpError`] of the apply rules for the op.
+    pub fn apply_op(&mut self, op: &Op) -> Result<(), KvpError> {
+        let undo = self.apply_one(op)?;
+        self.undo.push(vec![undo]);
+        Ok(())
+    }
+
+    /// apply the ops of one entry in order
+    ///
+    /// Every op that applied records its undo, and the batch pushes even
+    /// when the first failed op aborts the entry, so the rewind reaches
+    /// the partial state. An entry with no ops records the empty batch.
+    ///
+    /// # Errors
+    ///
+    /// Reports the [`KvpError`] of the first failed op. The state keeps
+    /// the ops of the entry that applied before the failure.
+    pub fn apply_entry_ops(&mut self, entry: &Entry) -> Result<(), KvpError> {
+        let mut batch = Vec::new();
+        for op in entry.ops() {
+            match self.apply_one(op) {
+                Ok(undo) => batch.push(undo),
+                Err(why) => {
+                    self.undo.push(batch);
+                    return Err(why);
+                }
+            }
+        }
+        self.undo.push(batch);
+        Ok(())
+    }
+
+    /// rewind the last applied batch to its prior state
+    ///
+    /// # Errors
+    ///
+    /// Reports [`KvpError`] when the rewind rejects, which the apply
+    /// rules keep out of the store.
+    pub fn undo_entry(&mut self) -> Result<Option<()>, KvpError> {
+        match self.undo.pop() {
+            Some(batch) => {
+                for record in batch.into_iter().rev() {
+                    let Undo::Set(key, prior) = record;
+                    match prior {
+                        Some(value) => {
+                            self.pairs.insert(key, value);
+                        }
+                        None => {
+                            self.pairs.remove(&key);
+                        }
+                    }
+                }
+                Ok(Some(()))
+            }
+            // an empty undo stack carries no batch: the count of nothing
+            // to rewind is not a store error
+            None => Ok(None),
+        }
+    }
+
+    /// the count of the undo batches on the stack
+    #[must_use]
     pub fn undo_len(&self) -> usize {
         self.undo.len()
     }
 
-    /// Returns a new Kvp with the same key-value pairs but without the entry reference.
-    /// This is needed for wasmtime 37 compatibility where we need 'static lifetimes.
-    pub fn without_entry(&self) -> Kvp<'static> {
-        Kvp {
-            kvp: self.kvp.clone(),
-            entry: None,
-            undo: Vec::new(),
+    /// apply one op, and answer the undo record of what it replaced
+    ///
+    /// The rules read the canonical path of the op: the put rules and
+    /// the delete rules run on one branch each.
+    fn apply_one(&mut self, op: &Op) -> Result<Undo, KvpError> {
+        match op {
+            Op::Update(path, value) => self.apply_put(path, value),
+            Op::Delete(path) => self.apply_delete(path),
+        }
+    }
+
+    /// run the put rules for one canonical path
+    ///
+    /// The folder path reads first, so the standing root rejects its put
+    /// as a folder op, and the reserved names reject the leaf puts.
+    fn apply_put(&mut self, path: &Key, value: &Value) -> Result<Undo, KvpError> {
+        let name = path.as_str();
+        if path.is_branch() {
+            return Err(KvpError::FolderOp {
+                path: name.to_string(),
+            });
+        }
+        if reserved_node_op(name) {
+            return Err(KvpError::ReservedNodeOp {
+                path: name.to_string(),
+            });
+        }
+        if under_ctx_path(name) {
+            return Err(KvpError::UnderCtx {
+                path: name.to_string(),
+            });
+        }
+        let prior = self.pairs.insert(path.clone(), value.clone());
+        Ok(Undo::Set(path.clone(), prior))
+    }
+
+    /// run the delete rules for one canonical path
+    ///
+    /// A delete removes the value at a stored name, and a delete on a
+    /// missing path rejects. The standing root and the reserved names
+    /// reject the same way on a delete.
+    fn apply_delete(&mut self, path: &Key) -> Result<Undo, KvpError> {
+        let name = path.as_str();
+        if reserved_node_op(name) {
+            return Err(KvpError::ReservedNodeOp {
+                path: name.to_string(),
+            });
+        }
+        if path.is_branch() {
+            return Err(KvpError::FolderOp {
+                path: name.to_string(),
+            });
+        }
+        match self.pairs.remove(path) {
+            Some(prior) => Ok(Undo::Set(path.clone(), Some(prior))),
+            None => Err(KvpError::MissingPath {
+                path: name.to_string(),
+            }),
         }
     }
 }
 
+/// whether one canonical path names a reserved node of the entry mapping
+///
+/// The op touches a reserved node when the path is the standing root,
+/// when the path matches a reserved name, and when the path names a node
+/// under one reserved name.
+fn reserved_node_op(canonical: &str) -> bool {
+    canonical == "/"
+        || RESERVED_PATHS.iter().any(|reserved| {
+            canonical == *reserved
+                || (canonical.len() > reserved.len()
+                    && canonical.starts_with(*reserved)
+                    && canonical.as_bytes()[reserved.len()] == b'/')
+        })
+}
+
+/// whether one canonical path sits under the context prefix
+fn under_ctx_path(canonical: &str) -> bool {
+    canonical == CTX_PREFIX
+        || (canonical.len() > CTX_PREFIX.len()
+            && canonical.starts_with(CTX_PREFIX)
+            && canonical.as_bytes()[CTX_PREFIX.len()] == b'/')
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{entry, Script};
+    use super::{Kvp, OneTimePairs, RESERVED_PATHS, guard_pairs, reserved_node_op, under_ctx_path};
+    use crate::error::KvpError;
+    use crate::key::Key;
+    use crate::op::Op;
+    use crate::types::{SeqNo, Version};
+    use crate::{Entry, Value};
+    use multi_cid::Cid;
+    use multi_trait::Null as _;
+    use multi_util::{Varbytes, Varuint};
     use multi_vlad::Vlad;
+    use std::collections::BTreeMap;
 
-    #[test]
-    fn test_default() {
-        let p = Kvp::default();
-        assert_eq!(p.seqno(), None);
-        assert_eq!(p.len(), 0);
-        assert_eq!(p.undo_len(), 0);
+    /// the key of one name path
+    fn key(path: &str) -> Key {
+        Key::try_from(path.to_string()).unwrap()
+    }
+
+    /// the put op of one name path
+    fn put(path: &str, value: Value) -> Op {
+        Op::Update(key(path), value)
+    }
+
+    /// the delete op of one name path
+    fn delete(path: &str) -> Op {
+        Op::Delete(key(path))
+    }
+
+    /// the string value of one test name
+    fn value_text(text: &str) -> Value {
+        Value::Str(text.to_string())
+    }
+
+    /// the canonical byte form of one guard export: the key count, then
+    /// per key the key bytes, the position count, and the ascending
+    /// positions
+    fn record(keys: &[(&[u8], Vec<u64>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&Vec::from(Varuint(u64::try_from(keys.len()).unwrap())));
+        for (key_material, mut positions) in keys
+            .iter()
+            .map(|(key, positions)| (key.to_vec(), positions.clone()))
+        {
+            out.extend_from_slice(&Vec::from(Varbytes::new(key_material)));
+            out.extend_from_slice(&Vec::from(Varuint(u64::try_from(positions.len()).unwrap())));
+            positions.sort_unstable();
+            for position in positions {
+                out.extend_from_slice(&Vec::from(Varuint(position)));
+            }
+        }
+        out
+    }
+
+    /// one entry with the ops: the entry fields carry their in-memory
+    /// defaults, and the apply of the store reads the ops alone
+    fn entry_with_ops(ops: &[Op]) -> Entry {
+        Entry {
+            version: Version::CURRENT,
+            vlad: Vlad::default(),
+            prev: Cid::null(),
+            lipmaa: Cid::null(),
+            seqno: SeqNo::FIRST,
+            ops: ops.to_vec(),
+            locks: Vec::new(),
+            proofs: BTreeMap::new(),
+            address: Cid::null(),
+        }
     }
 
     #[test]
-    #[should_panic]
-    fn test_bad_undo() {
-        let mut p = Kvp::default();
-        // this should panic because no entries have been applied
-        let _ = p.undo_entry().unwrap();
+    fn test_new_is_empty() {
+        let kvp = Kvp::new();
+        assert_eq!(kvp, Kvp::default());
+        assert!(kvp.is_empty());
+        assert_eq!(kvp.undo_len(), 0);
+        assert_eq!(kvp.iter().count(), 0);
+        // the entries of the reserved list answer the path rules
+        assert!(reserved_node_op(RESERVED_PATHS[0]));
+        assert!(reserved_node_op("/"));
+        assert!(under_ctx_path("/ctx"));
+        assert!(under_ctx_path("/ctx/one"));
+        assert!(!under_ctx_path("/ctxx"));
     }
 
     #[test]
-    #[should_panic]
-    fn test_same_seqno() {
-        let mut p = Kvp::default();
-
-        let e1 = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        let _ = p.set_entry(&e1).unwrap();
-        p.apply_entry_ops(&e1).unwrap();
-
-        let e2 = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        // this panics because the seqno of e1 is the same
-        let _ = p.set_entry(&e2).unwrap();
-        p.apply_entry_ops(&e2).unwrap();
+    fn test_reserved_node_ops_reject() {
+        // any op on a reserved name rejects, on the exact name and on the
+        // names under it, and the standing root rejects the same way
+        let mut kvp = Kvp::new();
+        for reserved in RESERVED_PATHS {
+            let child = format!("{reserved}/one");
+            for path in [(*reserved).to_string(), child] {
+                let op = put(&path, value_text("one"));
+                assert!(matches!(
+                    kvp.apply_op(&op),
+                    Err(KvpError::ReservedNodeOp { .. })
+                ));
+                assert!(matches!(
+                    kvp.apply_op(&delete(&path)),
+                    Err(KvpError::ReservedNodeOp { .. })
+                ));
+            }
+        }
+        // the standing root carries a folder path, so the put reads the
+        // folder rule first, and the delete reads the reserved name
+        assert!(matches!(
+            kvp.apply_op(&put("/", value_text("no"))),
+            Err(KvpError::FolderOp { path }) if path == "/"
+        ));
+        assert!(matches!(
+            kvp.apply_op(&delete("/")),
+            Err(KvpError::ReservedNodeOp { path }) if path == "/"
+        ));
+        // the store stays empty
+        assert!(kvp.is_empty());
     }
 
     #[test]
-    fn test_one_entry() {
-        let entry = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Update(
-                "/one".try_into().unwrap(),
-                Value::Str("foo".to_string()),
-            ))
-            .add_op(&Op::Noop("/foo".try_into().unwrap()))
-            .add_op(&Op::Update(
-                "/two".try_into().unwrap(),
-                Value::Str("bar".to_string()),
-            ))
-            .add_op(&Op::Noop("/bar".try_into().unwrap()))
-            .add_op(&Op::Update(
-                "/three".try_into().unwrap(),
-                Value::Str("baz".to_string()),
-            ))
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        let mut p = Kvp::default();
-
-        // apply the entry
-        let mut seqno = p.set_entry(&entry).unwrap();
-        p.apply_entry_ops(&entry).unwrap();
-
-        assert_eq!(seqno, Some(SeqNo::FIRST));
-        assert_eq!(p.len(), 3);
-        assert_eq!(p.undo_len(), 1);
-        assert_eq!(
-            p.kvp.get(&"/one".try_into().unwrap()),
-            Some(&Value::Str("foo".to_string()))
-        );
-
-        // undo it and revert back to default state
-        seqno = p.undo_entry().unwrap();
-
-        assert_eq!(seqno, None);
-        assert_eq!(p.len(), 0);
-        assert_eq!(p.undo_len(), 0);
-        assert_eq!(p.kvp.get(&"/one".try_into().unwrap()), None);
-    }
-
-    /*
-    #[test]
-    fn test_entries() {
-        let mut p = Kvp::default();
-
-        let e1 = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Update(
-                "one".to_string(),
-                Value::Str("foo".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .add_op(&Op::Update(
-                "two".to_string(),
-                Value::Str("bar".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .add_op(&Op::Update(
-                "three".to_string(),
-                Value::Str("baz".to_string()),
-            ))
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        let mut seqno = p.set_entry(&e1).unwrap();
-        p.apply_entry_ops(&e1).unwrap();
-        /*
-            seqno: 0,
-            kvp: {
-                // entry op mutations
-                "one": "foo",
-                "two": "bar",
-                "three": "baz"
-            }
-        */
-        assert_eq!(seqno, Some(0));
-        assert_eq!(p.kvp.len(), 3);
-        assert_eq!(p.undo.len(), 1);
-        assert_eq!(
-            p.kvp.get(&"one".to_string()),
-            Some(Value::Str("foo".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("bar".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-
-        let e2 = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .with_seqno(1)
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Delete("one".to_string()))
-            .add_op(&Op::Update(
-                "two".to_string(),
-                Value::Str("blah".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        seqno = p.set_entry(&e2).unwrap();
-        p.apply_entry_ops(&e2).unwrap();
-        /*
-            seqno: 1,
-            kvp: {
-                // entry op mutations
-                "two": "blah",
-                "three": "baz"
-            }
-        */
-        assert_eq!(seqno, Some(1));
-        assert_eq!(p.kvp.len(), 2);
-        assert_eq!(p.undo.len(), 2);
-        assert_eq!(p.kvp.get(&"one".to_string()), None);
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("blah".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-
-        let e3 = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .with_seqno(2)
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Update(
-                "one".to_string(),
-                Value::Str("foo".to_string()),
-            ))
-            .add_op(&Op::Update(
-                "four".to_string(),
-                Value::Str("qux".to_string()),
-            ))
-            .add_op(&Op::Delete("five".to_string()))
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        seqno = p.set_entry(&e3).unwrap();
-        p.apply_entry_ops(&e3).unwrap();
-        /*
-            seqno: 2,
-            kvp: {
-                // entry op mutations
-                "one": "foo",
-                "two": "blah",
-                "three": "baz",
-                "four": "qux"
-            }
-        */
-
-        assert_eq!(seqno, Some(2));
-        assert_eq!(p.kvp.len(), 4);
-        assert_eq!(p.undo.len(), 3);
-        assert_eq!(
-            p.kvp.get(&"one".to_string()),
-            Some(Value::Str("foo".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("blah".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"four".to_string()),
-            Some(Value::Str("qux".to_string())).as_ref()
-        );
-        assert_eq!(p.kvp.get(&"five".to_string()), None);
+    fn test_ctx_ops_reject() {
+        // a put under the /ctx prefix rejects as an op under the context
+        // prefix, on the exact and on the deeper form
+        let mut kvp = Kvp::new();
+        let create = put("/ctx/one", value_text("one"));
+        assert!(matches!(
+            kvp.apply_op(&create),
+            Err(KvpError::UnderCtx { path }) if path == "/ctx/one"
+        ));
+        // the put on the prefix name itself rejects the same way
+        let on_name = put("/ctx", value_text("ctx"));
+        assert!(matches!(
+            kvp.apply_op(&on_name),
+            Err(KvpError::UnderCtx { path }) if path == "/ctx"
+        ));
+        // the deletes follow the ordinary rules and find no value
+        assert!(matches!(
+            kvp.apply_op(&delete("/ctx/one")),
+            Err(KvpError::MissingPath { path }) if path == "/ctx/one"
+        ));
     }
 
     #[test]
-    fn test_undo_redo() {
-        let mut p = Kvp::default();
-
-        let e1 = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Update(
-                "one".to_string(),
-                Value::Str("foo".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .add_op(&Op::Update(
-                "two".to_string(),
-                Value::Str("bar".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .add_op(&Op::Update(
-                "three".to_string(),
-                Value::Str("baz".to_string()),
-            ))
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        let mut seqno = p.set_entry(&e1).unwrap();
-        p.apply_entry_ops(&e1).unwrap();
-        /*
-            seqno: 0,
-            kvp: {
-                // entry op mutations
-                "one": "foo",
-                "two": "bar",
-                "three": "baz"
-            }
-        */
-        assert_eq!(seqno, Some(0));
-        assert_eq!(p.kvp.len(), 3);
-        // 2 because one snapshot from before the op mutations were applied and
-        // one from before the entry attributes were applied
-        assert_eq!(p.undo.len(), 1);
-        assert_eq!(
-            p.kvp.get(&"one".to_string()),
-            Some(Value::Str("foo".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("bar".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-
-        let e2a = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .with_seqno(1)
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Delete("one".to_string()))
-            .add_op(&Op::Update(
-                "two".to_string(),
-                Value::Str("blah".to_string()),
-            ))
-            .add_op(&Op::Noop)
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        seqno = p.set_entry(&e2a).unwrap();
-        p.apply_entry_ops(&e2a).unwrap();
-        /*
-            seqno: 1,
-            kvp: {
-                // entry op mutations
-                "two": "blah",
-                "three": "baz"
-            }
-        */
-        assert_eq!(seqno, Some(1));
-        assert_eq!(p.kvp.len(), 2);
-        assert_eq!(p.undo.len(), 2);
-        assert_eq!(p.kvp.get(&"one".to_string()), None);
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("blah".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-
-        seqno = p.undo_entry().unwrap();
-        /*
-            seqno: 0,
-            kvp: {
-                // entry op mutations
-                "one": "foo",
-                "two": "bar",
-                "three": "baz"
-            }
-        */
-        assert_eq!(seqno, Some(0));
-        assert_eq!(p.kvp.len(), 3);
-        assert_eq!(p.undo.len(), 1);
-        assert_eq!(
-            p.kvp.get(&"one".to_string()),
-            Some(Value::Str("foo".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"two".to_string()),
-            Some(Value::Str("bar".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.kvp.get(&"three".to_string()),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-
-        let e2b = entry::Builder::default()
-            .with_vlad(&Vlad::default())
-            .with_seqno(1)
-            .add_lock(&Script::default())
-            .with_unlock(&Script::default())
-            .add_op(&Op::Update(
-                "one".to_string(),
-                Value::Str("foo".to_string()),
-            ))
-            .add_op(&Op::Update(
-                "four".to_string(),
-                Value::Str("qux".to_string()),
-            ))
-            .add_op(&Op::Delete("five".to_string()))
-            .try_build(|e| {
-                e.proofs = std::collections::BTreeMap::new();
-                Ok(())
-            })
-            .unwrap();
-
-        seqno = p.set_entry(&e2b).unwrap();
-        p.apply_entry_ops(&e2b).unwrap();
-        /*
-            seqno: 1,
-            kvp: {
-                // entry op mutations
-                "one": "foo",
-                "two": "bar",
-                "three": "baz",
-                "four": "qux"
-            }
-        */
-
-        assert_eq!(seqno, Some(1));
-        assert_eq!(p.kvp.len(), 4);
-        assert_eq!(p.undo.len(), 2);
-        assert_eq!(
-            p.get(&"one"),
-            Some(Value::Str("foo".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.get(&"two"),
-            Some(Value::Str("bar".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.get(&"three"),
-            Some(Value::Str("baz".to_string())).as_ref()
-        );
-        assert_eq!(
-            p.get(&"four"),
-            Some(Value::Str("qux".to_string()))
-        );
-        assert_eq!(p.get(&"five", None));
+    fn test_folder_path_ops_reject() {
+        // a folder of the namespace is a prefix of the stored names, and
+        // an op on a folder path rejects
+        let mut kvp = Kvp::new();
+        assert!(matches!(
+            kvp.apply_op(&put("/group/", value_text("no"))),
+            Err(KvpError::FolderOp { path }) if path == "/group/"
+        ));
+        assert!(matches!(
+            kvp.apply_op(&delete("/group/")),
+            Err(KvpError::FolderOp { path }) if path == "/group/"
+        ));
+        // the store stays empty
+        assert!(kvp.is_empty());
     }
-    */
+
+    #[test]
+    fn test_put_and_get() {
+        let mut kvp = Kvp::new();
+        // a put on a missing path creates the value
+        kvp.apply_op(&put("/one", value_text("one"))).unwrap();
+        assert_eq!(kvp.get_value(&key("/one")), Some(&value_text("one")));
+        // a put on an existing path replaces the value
+        kvp.apply_op(&put("/one", value_text("two"))).unwrap();
+        assert_eq!(kvp.get_value(&key("/one")), Some(&value_text("two")));
+        // a put needs no parent: the store holds names and values alone
+        kvp.apply_op(&put("/deep/middle/low", value_text("low")))
+            .unwrap();
+        assert_eq!(
+            kvp.get_value(&key("/deep/middle/low")),
+            Some(&value_text("low"))
+        );
+        // the binary and nil values store like the strings
+        kvp.apply_op(&put("/binary", Value::Data(vec![0x01, 0x02])))
+            .unwrap();
+        assert_eq!(
+            kvp.get_value(&key("/binary")),
+            Some(&Value::Data(vec![0x01, 0x02]))
+        );
+        kvp.apply_op(&put("/nil", Value::Nil)).unwrap();
+        assert_eq!(kvp.get_value(&key("/nil")), Some(&Value::Nil));
+    }
+
+    #[test]
+    fn test_delete_rules() {
+        let mut kvp = Kvp::new();
+        kvp.apply_op(&put("/one", value_text("one"))).unwrap();
+        // the delete of a stored name removes the value
+        kvp.apply_op(&delete("/one")).unwrap();
+        assert_eq!(kvp.get_value(&key("/one")), None);
+        // the delete of a missing path rejects
+        assert!(matches!(
+            kvp.apply_op(&delete("/one")),
+            Err(KvpError::MissingPath { path }) if path == "/one"
+        ));
+        // the delete of a deeper sibling leaves the rest of the tree
+        kvp.apply_op(&put("/group/one", value_text("one"))).unwrap();
+        kvp.apply_op(&put("/group/two", value_text("two"))).unwrap();
+        kvp.apply_op(&delete("/group/one")).unwrap();
+        assert_eq!(kvp.get_value(&key("/group/one")), None);
+        assert_eq!(kvp.get_value(&key("/group/two")), Some(&value_text("two")));
+    }
+
+    #[test]
+    fn test_iter_walks_the_stored_names() {
+        let mut kvp = Kvp::new();
+        kvp.apply_op(&put("/two", value_text("one"))).unwrap();
+        kvp.apply_op(&put("/one", value_text("two"))).unwrap();
+        // the iterator walks the stored paths in ascending path order
+        let paths: Vec<String> = kvp
+            .iter()
+            .map(|(path, _)| path.as_str().to_string())
+            .collect();
+        assert_eq!(paths, vec!["/one".to_string(), "/two".to_string()]);
+        assert_eq!(kvp.iter().count(), 2);
+    }
+
+    #[test]
+    fn test_undo_of_one_op() {
+        let mut kvp = Kvp::new();
+        let op = put("/one", value_text("one"));
+        kvp.apply_op(&op).unwrap();
+        assert_eq!(kvp.undo_len(), 1);
+        assert_eq!(kvp.get_value(&key("/one")), Some(&value_text("one")));
+        // the rewind restores the prior state: the value with no key
+        let rewound = kvp.undo_entry().unwrap();
+        assert_eq!(rewound, Some(()));
+        assert_eq!(kvp.get_value(&key("/one")), None);
+        assert_eq!(kvp.undo_len(), 0);
+        // the next rewind carries nothing to rewind
+        assert_eq!(kvp.undo_entry().unwrap(), None);
+    }
+
+    #[test]
+    fn test_undo_restores_the_exact_prior_state() {
+        let mut kvp = Kvp::new();
+        kvp.apply_op(&put("/one", value_text("one"))).unwrap();
+        let prior = kvp.clone();
+        // the entry creates a value, changes a value, and deletes a value
+        let ops = [
+            put("/two", value_text("two")),
+            put("/one", value_text("three")),
+            delete("/two"),
+        ];
+        let prior_entry = entry_with_ops(&ops);
+        kvp.apply_entry_ops(&prior_entry).unwrap();
+        assert_ne!(kvp, prior);
+        // the rewind carries the exact prior state back
+        kvp.undo_entry().unwrap();
+        assert_eq!(kvp, prior);
+    }
+
+    #[test]
+    fn test_undo_entry_rewinds_a_partial_apply() {
+        let mut kvp = Kvp::new();
+        let prior = kvp.clone();
+        // the first op applies, and the second op rejects
+        let ops = [put("/one", value_text("one")), delete("/one/missing")];
+        let partial = entry_with_ops(&ops);
+        assert!(kvp.apply_entry_ops(&partial).is_err());
+        // the batch of the partial apply sits on the undo stack
+        assert_eq!(kvp.undo_len(), 1);
+        assert_eq!(kvp.get_value(&key("/one")), Some(&value_text("one")));
+        // the rewind carries the exact prior state back
+        kvp.undo_entry().unwrap();
+        assert_eq!(kvp, prior);
+        assert_eq!(kvp.undo_len(), 0);
+    }
+
+    #[test]
+    fn test_apply_entry_ops_records_the_empty_batch() {
+        let mut kvp = Kvp::new();
+        // an entry with no ops records the empty batch
+        let empty = entry_with_ops(&[]);
+        kvp.apply_entry_ops(&empty).unwrap();
+        assert_eq!(kvp.undo_len(), 1);
+        // the rewind of the empty batch carries the store back, and the
+        // rewind consumes its batch
+        let prior_names = kvp.pairs.clone();
+        kvp.undo_entry().unwrap();
+        assert_eq!(kvp.pairs, prior_names);
+        assert_eq!(kvp.undo_len(), 0);
+    }
+
+    #[test]
+    fn test_apply_op_failure_records_nothing() {
+        let mut kvp = Kvp::new();
+        let before = kvp.clone();
+        // a failed op changes nothing and records no batch
+        assert!(kvp.apply_op(&delete("/missing")).is_err());
+        assert_eq!(kvp, before);
+        assert_eq!(kvp.undo_len(), 0);
+    }
+
+    #[test]
+    fn test_one_time_pairs_parse_and_ordering() {
+        // a guard export of two stateful keys with three consumed
+        // positions parses into the record, and the accessors report the
+        // pair and ordering data: the ascending positions per key and the
+        // later consumed position per key material
+        let export = record(&[(&[0x09u8; 32], vec![0, 7]), (&[0x10u8; 32], vec![3])]);
+        let pairs = OneTimePairs::parse(&export).unwrap();
+        assert_eq!(pairs.pairs().count(), 2);
+        // the keys walk in ascending key-byte order
+        let keys: Vec<&[u8]> = pairs.pairs().map(|(key, _)| key).collect();
+        assert_eq!(keys[0], [0x09u8; 32].as_slice());
+        assert_eq!(keys[1], [0x10u8; 32].as_slice());
+        // the ascending positions of one key material
+        let positions = pairs.positions(&[0x09u8; 32]).unwrap();
+        let consumed: Vec<u64> = positions.iter().copied().collect();
+        assert_eq!(consumed, vec![0, 7]);
+        // the later consumed position per key material
+        assert_eq!(pairs.latest(&[0x09u8; 32]), Some(7));
+        assert_eq!(pairs.latest(&[0x10u8; 32]), Some(3));
+        assert_eq!(pairs.latest(&[0x00u8; 32]), None);
+        assert!(!pairs.is_empty());
+        // the TryFrom path parses the same record
+        assert_eq!(OneTimePairs::try_from(export.as_slice()).unwrap(), pairs);
+        // the guard pairs parse the same export
+        let pairs = guard_pairs(&export).unwrap();
+        assert_eq!(pairs.len(), 2);
+    }
+
+    #[test]
+    fn test_one_time_pairs_parses_the_empty_record() {
+        // the canonical empty record carries the key count alone
+        let empty = OneTimePairs::parse(&record(&[])).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty, OneTimePairs::new());
+    }
+
+    #[test]
+    fn test_one_time_pairs_rejects_malformed_records() {
+        // an empty blob, a truncated record, a record with trailing bytes,
+        // a blob that repeats one key material, and a blob that repeats one
+        // position each fail the parse
+        assert!(OneTimePairs::parse(b"").is_err());
+
+        let export = record(&[(&[7u8; 4], vec![0])]);
+        assert!(OneTimePairs::parse(&export[..export.len() - 1]).is_err());
+        let mut trailing = export.clone();
+        trailing.push(0x00);
+        assert!(OneTimePairs::parse(&trailing).is_err());
+
+        // a blob that declares two keys and repeats one
+        let mut duplicate_key = Vec::new();
+        duplicate_key.extend_from_slice(&Vec::from(Varuint(2u64)));
+        duplicate_key.extend_from_slice(&Vec::from(Varbytes::new([7u8; 4].to_vec())));
+        duplicate_key.extend_from_slice(&Vec::from(Varuint(1u64)));
+        duplicate_key.extend_from_slice(&Vec::from(Varuint(0u64)));
+        duplicate_key.extend_from_slice(&Vec::from(Varbytes::new([7u8; 4].to_vec())));
+        duplicate_key.extend_from_slice(&Vec::from(Varuint(1u64)));
+        duplicate_key.extend_from_slice(&Vec::from(Varuint(1u64)));
+        assert!(OneTimePairs::parse(&duplicate_key).is_err());
+
+        // a blob that repeats one position of a key
+        let mut duplicate_position = Vec::new();
+        duplicate_position.extend_from_slice(&Vec::from(Varuint(1u64)));
+        duplicate_position.extend_from_slice(&Vec::from(Varbytes::new([7u8; 4].to_vec())));
+        duplicate_position.extend_from_slice(&Vec::from(Varuint(2u64)));
+        duplicate_position.extend_from_slice(&Vec::from(Varuint(0u64)));
+        duplicate_position.extend_from_slice(&Vec::from(Varuint(0u64)));
+        assert!(OneTimePairs::parse(&duplicate_position).is_err());
+    }
+
+    #[test]
+    fn test_one_time_pairs_insert_and_merge() {
+        // a set-insert merges on repeat, and one merge grows each side's
+        // keys and positions
+        let mut pairs = OneTimePairs::new();
+        pairs.insert(&[7u8; 8], 3);
+        pairs.insert(&[7u8; 8], 3);
+        pairs.insert(&[7u8; 8], 9);
+        pairs.insert(&[1u8; 4], 0);
+        assert_eq!(pairs.positions(&[7u8; 8]).unwrap().len(), 2);
+        assert_eq!(pairs.latest(&[7u8; 8]), Some(9));
+        let mut merged = OneTimePairs::new();
+        merged.insert(&[7u8; 8], 5);
+        merged.insert(&[2u8; 4], 1);
+        pairs.merge(&merged);
+        assert_eq!(pairs.positions(&[7u8; 8]).unwrap().len(), 3);
+        assert_eq!(pairs.latest(&[7u8; 8]), Some(9));
+        assert_eq!(pairs.latest(&[2u8; 4]), Some(1));
+        assert_eq!(pairs.latest(&[1u8; 4]), Some(0));
+    }
+
+    #[test]
+    fn test_one_time_pairs_export_round_trips() {
+        // the export of a grown record parses back to the same record,
+        // and the empty record exports as the empty count
+        let mut pairs = OneTimePairs::new();
+        pairs.insert(&[1u8; 4], 0);
+        pairs.insert(&[2u8; 4], 1);
+        pairs.insert(&[2u8; 4], 7);
+        let record = pairs.export();
+        assert_eq!(OneTimePairs::parse(&record).unwrap(), pairs);
+        assert_eq!(
+            OneTimePairs::parse(&OneTimePairs::new().export()).unwrap(),
+            OneTimePairs::new()
+        );
+    }
+
+    #[test]
+    fn test_proof_names_carry_in_the_undo_records() {
+        // the undo records of one batch revert in the reverse op order,
+        // so a batch of puts and deletes of one name restores the prior
+        // value on every form
+        let mut kvp = Kvp::new();
+        kvp.apply_op(&put("/one", value_text("one"))).unwrap();
+        let ops = [
+            put("/one", Value::Nil),
+            put("/two", value_text("two")),
+            delete("/two"),
+        ];
+        kvp.apply_entry_ops(&entry_with_ops(&ops)).unwrap();
+        assert_eq!(kvp.get_value(&key("/one")), Some(&Value::Nil));
+        assert_eq!(kvp.get_value(&key("/two")), None);
+        kvp.undo_entry().unwrap();
+        assert_eq!(kvp.get_value(&key("/one")), Some(&value_text("one")));
+        assert_eq!(kvp.get_value(&key("/two")), None);
+    }
 }

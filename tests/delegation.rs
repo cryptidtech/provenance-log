@@ -1,654 +1,335 @@
-#![allow(
-    clippy::needless_collect,
-    clippy::unnecessary_wraps,
-    clippy::too_many_lines,
-    clippy::match_same_arms
-)]
 // SPDX-License-Identifier: Apache-2.0
-//! Integration tests for delegation and governance
+
+//! Integration tests for the delegation flows of the log
 //!
-//! This test suite covers:
-//! - Delegation mechanism with branch-specific keys
-//! - Force recovery scenarios
-//! - Precedence rules with multiple lock scripts
+//! The delegation model of the log rides the root binding: one entry
+//! publishes a delegate key at a state path and rebinds the root to a
+//! verifier that checks against the key the path stores, and the next
+//! entries authorize under the published key alone. The suite covers
+//! the binding change, the authorized follow-up entries, the rotation
+//! to a second delegate, and the rejections when the binding names no
+//! published key or a foreign proof rides it.
 
-use multi_cid::cid;
-use multi_codec::Codec;
-use multi_hash::mh;
-use multi_key::{EncodedMultikey, Multikey, ViewBuilder};
-use multi_vlad::{vlad, Vlad};
-use provenance_log::{entry, log, Key, Op, Script, SeqNo, Value, Version};
-use std::path::PathBuf;
+mod common;
 
-/// Helper function to load a WAST script from the examples directory
-fn load_script(path: &Key, file_name: &str) -> Script {
-    let mut pb = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    pb.push("examples/provenance-log/wast");
-    pb.push(file_name);
-    provenance_log::script::Builder::from_code_file(&pb)
-        .with_path(path)
-        .try_build()
-        .unwrap()
+use common::{
+    Signer, Site, append_entry_over, append_site_entry, data_op, ea_lock_over, links_of,
+    ml_dsa_key, next_seqno, public_bytes, standing_inputs, value_op,
+};
+use provenance_log::error::{Error, LogError};
+use provenance_log::key::Key;
+use provenance_log::lock::LockBinding;
+use provenance_log::proof::Multiproof;
+use provenance_log::types::CheckCount;
+use provenance_log::value::Value;
+use provenance_log::{BuildInputs, Entry, Log};
+
+/// the delegation binding of one published key path: the lock whose
+/// verifier runs both detached checks over the resolved key at the
+/// path, and whose prover signs the same challenge with the key the
+/// relative name `signer` names
+#[must_use]
+fn verifier(path: &str) -> Multiproof {
+    ea_lock_over(path)
 }
 
-/// Helper function to create a test multikey with specific data
-/// Returns different keys only for "root2" and "admin2" to support the cross-branch test
-/// All other hints return the same key to avoid breaking existing tests
-fn create_test_key(hint: &str) -> Multikey {
-    // Only use distinct keys for the cross-branch modification test
-    let key_hex = match hint {
-        "root2" => {
-            // Distinct root key for cross-branch test
-            "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-        }
-        "admin2" => {
-            // Distinct admin key for cross-branch test (different from root2)
-            "fba2480260874657374206b6579010120d784f92e18bdba433b8b0f6cbf140bc9629ff607a59997357b40d22c3883a3b8"
-        }
-        // All other tests use the same default key (to maintain backward compatibility)
-        _ => {
-            "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-        }
-    };
-
-    EncodedMultikey::try_from(key_hex).unwrap().to_inner()
+/// the root binding of one delegation verifier
+#[must_use]
+fn delegation_binding(path: &str) -> LockBinding {
+    LockBinding::new(Key::default(), verifier(path)).expect("the root binds")
 }
 
-/// Helper function to create a test VLAD
-fn create_test_vlad(key: &Multikey) -> Vlad {
-    let wasm_bytes: Vec<u8> = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    vlad::Builder::default()
-        .with_signing_key(key)
-        .with_message(&wasm_bytes)
-        .try_build()
-        .unwrap()
+/// the counts of one whole verification pass
+fn counts(log: &Log) -> Vec<CheckCount> {
+    log.verify()
+        .map(|item| item.expect("the log verifies").count)
+        .collect()
 }
 
-/// Helper function to create an update op with a public key
-fn get_key_update_op(k: &str, key: &Multikey) -> Op {
-    let kcv = ViewBuilder::new(key).conv().build().unwrap();
-    let pk = kcv.to_public_key().unwrap();
-    Op::Update(k.try_into().unwrap(), Value::Data(pk.into()))
+/// commits one delegation stage: the publication of the delegate key
+/// and the root binding change, under the standing authorization
+///
+/// The site signer proves the possession of the published key through
+/// its ring, so the caller admits the delegate key before the stage.
+#[must_use]
+fn delegate_entry(site: &mut Site, path: &str, delegate: &multi_key::Multikey) -> Entry {
+    let delegate_public = public_bytes(delegate);
+    let bindings = vec![delegation_binding(path)];
+    append_site_entry(
+        site,
+        &[data_op(path, &delegate_public)],
+        bindings,
+        Vec::from([Some(delegate_public)]),
+    )
 }
 
 #[test]
-fn test_branch_specific_delegation() {
-    let root_key = create_test_key("root");
-    let admin_key = create_test_key("admin");
-    let data_key = create_test_key("data");
-    let vlad = create_test_vlad(&root_key);
-
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let root_lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    // Create lock scripts for different branches
-    let admin_lock = load_script(&Key::try_from("/admin/").unwrap(), "lock.wast");
-    let data_lock = load_script(&Key::try_from("/data/").unwrap(), "lock.wast");
-
-    // Entry 1: Root key sets up delegation
-    let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&root_lock)
-        .add_lock(&admin_lock) // Delegate /admin/ branch
-        .add_lock(&data_lock) // Delegate /data/ branch
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &root_key))
-        .add_op(&get_key_update_op("/keys/primary", &root_key))
-        .add_op(&get_key_update_op("/admin/pubkey", &admin_key))
-        .add_op(&get_key_update_op("/data/pubkey", &data_key))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&root_key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Entry 2: Admin key modifies /admin/ branch
-    let e2 = entry::Builder::from(&e1)
-        .with_version(Version::LEGACY)
-        .add_lock(&root_lock)
-        .add_lock(&admin_lock)
-        .add_lock(&data_lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Update(
-            "/admin/users/alice".try_into().unwrap(),
-            Value::Str("alice@example.com".to_string()),
-        ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&admin_key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Entry 3: Data key modifies /data/ branch
-    let e3 = entry::Builder::from(&e2)
-        .with_version(Version::LEGACY)
-        .add_lock(&root_lock)
-        .add_lock(&admin_lock)
-        .add_lock(&data_lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Update(
-            "/data/records/123".try_into().unwrap(),
-            Value::Str("record data".to_string()),
-        ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&data_key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create log
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&e1)
-        .append_entry(&e2)
-        .append_entry(&e3)
-        .try_build()
-        .unwrap();
-
-    // Verify all entries
-    let mut verify_count = 0;
-    for result in log.verify() {
-        assert!(result.is_ok(), "Delegated operations should verify");
-        verify_count += 1;
-    }
-    assert_eq!(verify_count, 3);
-}
-
-#[test]
-fn test_delegation_prevents_cross_branch_modification() {
-    let root_key = create_test_key("root2");
-    let admin_key = create_test_key("admin2");
-    let vlad = create_test_vlad(&root_key);
-
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let root_lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    let admin_lock = load_script(&Key::try_from("/admin/").unwrap(), "lock.wast");
-
-    // Entry 1: Setup delegation
-    let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&root_lock)
-        .add_lock(&admin_lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &root_key))
-        .add_op(&get_key_update_op("/keys/primary", &root_key))
-        .add_op(&get_key_update_op("/admin/pubkey", &admin_key))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&root_key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Entry 2: Admin key tries to modify root (should fail)
-    let e2 = entry::Builder::from(&e1)
-        .with_version(Version::LEGACY)
-        .add_lock(&root_lock)
-        .add_lock(&admin_lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Update(
-            "/system/critical".try_into().unwrap(),
-            Value::Str("hacked".to_string()),
-        ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            // Admin key tries to sign (not authorized for /system/)
-            let sv = ViewBuilder::new(&admin_key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create log
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&e1)
-        .append_entry(&e2)
-        .try_build()
-        .unwrap();
-
-    // Verify - second entry should fail
-    let mut found_error = false;
-    for result in log.verify() {
-        if result.is_err() {
-            found_error = true;
-            break;
-        }
-    }
-    assert!(
-        found_error,
-        "Admin key should not be able to modify root branch"
+fn a_delegation_binding_authorizes_its_published_key() {
+    let mut site = Site::new();
+    // the first entry commits the delegation binding under the standing
+    // authorization, with the possession proof of the published key
+    let delegate = ml_dsa_key();
+    let delegate_public = public_bytes(&delegate);
+    // the site signer admits the delegate key, so the build proves the
+    // possession of the key it publishes
+    site.signer.add_key(delegate.clone());
+    let _commitment = delegate_entry(&mut site, "/keys/delegate", &delegate);
+    assert_eq!(
+        site.committed
+            .get_value(&"/keys/delegate".try_into().expect("the path parses")),
+        Some(&Value::Data(delegate_public.clone())),
+        "the delegate published",
     );
+    // the delegate signs the next entry over its published bytes, and
+    // the delegation verifier passes at its first detached check
+    let delegation = verifier("/keys/delegate");
+    let site_governing = vec![delegation_binding("/keys/delegate")];
+    let inputs = BuildInputs {
+        authorization_lock: delegation,
+        authorization_signer: delegate_public,
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let mut delegate_signer = Signer::with_keys(Vec::from([delegate.clone()]));
+    let authorized = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[value_op("/notes", Value::Str(String::from("delegated")))],
+        &inputs,
+        &mut delegate_signer,
+    );
+    let expected_counts = counts(&site.log);
+    assert_eq!(
+        expected_counts,
+        vec![CheckCount::new(0), CheckCount::new(0), CheckCount::new(0)],
+        "the delegation proof passes at its first detached check",
+    );
+    assert_eq!(authorized.seqno().as_u64(), 2, "the chain advanced");
+    assert_eq!(site.log.head, *authorized.address(), "the head advanced");
 }
 
 #[test]
-fn test_force_recovery_with_precedence() {
-    let root_key = create_test_key("recovery_root");
-    let compromised_key = create_test_key("compromised");
-    let recovery_key = create_test_key("recovery");
-    let vlad = create_test_vlad(&root_key);
-
-    // Create test CIDs for lock scripts
-    let mut hash_builder = mh::Builder::new(Codec::Sha2256)
-        .expect("SHA2-256 is a hashing codec, a builder for it should always be created");
-    hash_builder.update(b"normal lock");
-    let _cid1 = cid::Builder::new(Codec::Cidv1)
-        .with_target_codec(Codec::DagCbor)
-        .with_hash(&hash_builder.try_build().unwrap())
-        .try_build()
-        .unwrap();
-
-    let mut hash_builder = mh::Builder::new(Codec::Sha3256)
-        .expect("SHA3-256 is a hashing codec, a builder for it should always be created");
-    hash_builder.update(b"recovery lock");
-    let _cid2 = cid::Builder::new(Codec::Cidv1)
-        .with_target_codec(Codec::DagCbor)
-        .with_hash(&hash_builder.try_build().unwrap())
-        .try_build()
-        .unwrap();
-
-    // Load scripts
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    // Create lock scripts - recovery lock has root path (higher precedence)
-    let normal_lock = load_script(&Key::try_from("/normal/").unwrap(), "lock.wast");
-    let recovery_lock = load_script(&Key::default(), "lock.wast"); // Root path = highest precedence
-
-    // Entry 1: Setup with both locks
-    let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&normal_lock)
-        .add_lock(&recovery_lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &root_key))
-        .add_op(&get_key_update_op("/keys/primary", &root_key))
-        .add_op(&get_key_update_op("/normal/pubkey", &compromised_key))
-        .add_op(&get_key_update_op("/recovery/pubkey", &recovery_key))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&root_key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Verify the entry structure
-    assert_eq!(e1.locks().count(), 2);
-
-    // Test lock sorting
-    let locks: Vec<Script> = vec![normal_lock, recovery_lock.clone()];
-    let sorted = e1.sort_locks(&locks).unwrap();
-    // Recovery lock (root path) should come first
-    assert_eq!(sorted[0], recovery_lock);
+fn the_delegation_chain_rotates_to_a_second_delegate() {
+    let mut site = Site::new();
+    // the first entry delegates to the first delegate
+    let first = ml_dsa_key();
+    let first_public = public_bytes(&first);
+    site.signer.add_key(first.clone());
+    let _bound = delegate_entry(&mut site, "/keys/delegate", &first);
+    // the first delegate signs the entry that rebinds to the second
+    // delegate, and its ring holds the second key for the publication
+    // proof
+    let second = ml_dsa_key();
+    let second_public = public_bytes(&second);
+    let mut first_ring = Signer::with_keys(Vec::from([first.clone()]));
+    first_ring.add_key(second.clone());
+    let site_governing = vec![delegation_binding("/keys/delegate")];
+    let bindings = vec![delegation_binding("/keys/relay")];
+    let inputs = BuildInputs {
+        authorization_lock: verifier("/keys/delegate"),
+        authorization_signer: first_public,
+        bindings,
+        governing: site_governing,
+        op_signers: Vec::from([Some(second_public.clone())]),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let _rotated = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[data_op("/keys/relay", &second_public)],
+        &inputs,
+        &mut first_ring,
+    );
+    // the committed binding names the relay verifier, and the second
+    // delegate signs the next entry over it
+    assert!(
+        site.committed
+            .get_value(&"/keys/relay".try_into().expect("the path parses"))
+            .is_some(),
+        "the relay key published",
+    );
+    let mut second_signer = Signer::with_keys(Vec::from([second]));
+    let site_governing = vec![delegation_binding("/keys/relay")];
+    let inputs = BuildInputs {
+        authorization_lock: verifier("/keys/relay"),
+        authorization_signer: second_public,
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let relayed = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[],
+        &inputs,
+        &mut second_signer,
+    );
+    let expected_counts = counts(&site.log);
+    assert_eq!(
+        expected_counts,
+        vec![
+            CheckCount::new(0),
+            CheckCount::new(0),
+            CheckCount::new(0),
+            CheckCount::new(0),
+        ],
+        "the rotation chain keeps its per-entry authorizers",
+    );
+    assert_eq!(relayed.seqno().as_u64(), 3, "the chain advanced");
 }
 
 #[test]
-fn test_multiple_delegation_levels() {
-    let root_key = create_test_key("multi_root");
-    let level1_key = create_test_key("level1");
-    let level2_key = create_test_key("level2");
-    let vlad = create_test_vlad(&root_key);
+fn a_binding_without_its_published_key_rejects_the_next_stage() {
+    let mut site = Site::new();
+    // the first stage commits a binding whose path no op publishes: the
+    // standing verifier authorizes the change, and the ghost binding
+    // lands
+    let ghost = verifier("/keys/ghost");
+    let binding = delegation_binding("/keys/ghost");
+    let ghost_stage = append_site_entry(&mut site, &[], vec![binding.clone()], Vec::new());
+    assert_eq!(site.log.entries.len(), 2, "the ghost binding landed");
+    assert_eq!(
+        counts(&site.log),
+        vec![CheckCount::new(0), CheckCount::new(0)],
+        "the ghost stage rides the standing authorization",
+    );
+    // the next stage rides the ghost binding: the verifier resolves no
+    // key at the path, and the replay rejects at the push
+    let ml = ml_dsa_key();
+    let ml_public = public_bytes(&ml);
+    let mut ml_signer = Signer::with_keys(Vec::from([ml]));
+    let site_governing = vec![binding];
+    let inputs = BuildInputs {
+        authorization_lock: ghost,
+        authorization_signer: ml_public,
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let staged = common::stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[],
+        &inputs,
+        &mut ml_signer,
+    );
+    // the unbound ghost reference rides the verifier run of the replay
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { msg, .. }))
+            if msg.contains("/keys/ghost")),
+        "the delegation without its key rejects: {rejected:?}",
+    );
+    // the log stayed at its two entries
+    assert_eq!(site.log.entries.len(), 2);
+    // the staged entry rides a different sequence number, so the replay
+    // of the log stays untouched
+    let seqno = next_seqno(&site.log);
+    assert_eq!(seqno.as_u64(), ghost_stage.seqno().as_u64() + 1);
+}
 
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let root_lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
+#[test]
+fn a_foreign_proof_codec_rejects_under_the_binding() {
+    let mut site = Site::new();
+    // the delegation binding publishes its own key under the standing
+    // authorization, and the binding change lands in the committed state
+    let delegate = ml_dsa_key();
+    site.signer.add_key(delegate.clone());
+    let _changed = delegate_entry(&mut site, "/keys/delegate", &delegate);
+    assert_eq!(site.log.entries.len(), 2, "the binding change landed");
+    // the foreign entry: a stateful key rides the delegation verifier.
+    // The bound checks consult only /keys/delegate, so the proof codec
+    // pairs with no check key, and the replay rejects at the codec
+    // consult
+    let foreign = common::stateful_key();
+    let foreign_public = public_bytes(&foreign);
+    let mut foreign_signer = Signer::with_keys(Vec::from([foreign]));
+    let site_governing = vec![delegation_binding("/keys/delegate")];
+    let inputs = BuildInputs {
+        authorization_lock: verifier("/keys/delegate"),
+        authorization_signer: foreign_public,
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let seqno = next_seqno(&site.log);
+    let links = links_of(&site.log, seqno);
+    let (entry, _proposed) = common::build_entry(
+        &site.vlad,
+        &site.committed.clone(),
+        seqno,
+        &links.0,
+        &links.1,
+        &[],
+        &inputs,
+        &mut foreign_signer,
+    );
+    let rejected = site.log.try_append(&entry);
+    assert!(
+        matches!(&rejected, Err(Error::Eval(_) | Error::Log(_))),
+        "the foreign proof rejects: {rejected:?}",
+    );
+    // the log unchanged
+    assert_eq!(site.log.entries.len(), 2);
+}
 
-    let level1_lock = load_script(&Key::try_from("/org/").unwrap(), "lock.wast");
-    let level2_lock = load_script(&Key::try_from("/org/dept/").unwrap(), "lock.wast");
-
-    // Entry 1: Root sets up multi-level delegation
-    let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&root_lock)
-        .add_lock(&level1_lock)
-        .add_lock(&level2_lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &root_key))
-        .add_op(&get_key_update_op("/keys/primary", &root_key))
-        .add_op(&get_key_update_op("/org/pubkey", &level1_key))
-        .add_op(&get_key_update_op("/org/dept/pubkey", &level2_key))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&root_key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Entry 2: Level 1 key modifies its branch
-    let e2 = entry::Builder::from(&e1)
-        .with_version(Version::LEGACY)
-        .add_lock(&root_lock)
-        .add_lock(&level1_lock)
-        .add_lock(&level2_lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Update(
-            "/org/policy".try_into().unwrap(),
-            Value::Str("policy v1".to_string()),
-        ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&level1_key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Entry 3: Level 2 key modifies its deeper branch
-    let e3 = entry::Builder::from(&e2)
-        .with_version(Version::LEGACY)
-        .add_lock(&root_lock)
-        .add_lock(&level1_lock)
-        .add_lock(&level2_lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Update(
-            "/org/dept/budget".try_into().unwrap(),
-            Value::Str("100000".to_string()),
-        ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&level2_key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create log
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&e1)
-        .append_entry(&e2)
-        .append_entry(&e3)
-        .try_build()
-        .unwrap();
-
-    // Verify all entries
-    let mut verify_count = 0;
-    for result in log.verify() {
-        assert!(result.is_ok(), "Multi-level delegation should verify");
-        verify_count += 1;
+#[test]
+fn the_delegation_stage_carries_its_new_root_binding() {
+    let mut site = Site::new();
+    let delegate = ml_dsa_key();
+    site.signer.add_key(delegate.clone());
+    // the delegation stage carries the new root binding at `/`, whose
+    // lock is the verifier over the published path
+    let committed_before = site.committed.clone();
+    let changed = delegate_entry(&mut site, "/keys/delegate", &delegate);
+    assert_eq!(changed.locks().len(), 1);
+    assert_eq!(
+        changed.locks()[0].path(),
+        &Key::default(),
+        "the delegation stage rebinds the root",
+    );
+    assert_eq!(
+        changed.locks()[0].lock().encode(),
+        verifier("/keys/delegate").encode(),
+        "the delegation stage carries the delegation verifier",
+    );
+    // the standing state only gains the published key: the committed
+    // state rides the caller's apply of the entry ops
+    let mut replayed = committed_before;
+    for op in changed.ops() {
+        replayed.apply_op(op).expect("the delegation op replays");
     }
-    assert_eq!(verify_count, 3);
-}
-
-#[test]
-fn test_lock_script_precedence_ordering() {
-    let key = create_test_key("precedence");
-    let vlad = create_test_vlad(&key);
-
-    // Create test CIDs
-    let mut hash_builder = mh::Builder::new(Codec::Sha2256)
-        .expect("SHA2-256 is a hashing codec, a builder for it should always be created");
-    hash_builder.update(b"script 1");
-    let cid1 = cid::Builder::new(Codec::Cidv1)
-        .with_target_codec(Codec::DagCbor)
-        .with_hash(&hash_builder.try_build().unwrap())
-        .try_build()
-        .unwrap();
-
-    let mut hash_builder = mh::Builder::new(Codec::Sha3256)
-        .expect("SHA3-256 is a hashing codec, a builder for it should always be created");
-    hash_builder.update(b"script 2");
-    let cid2 = cid::Builder::new(Codec::Cidv1)
-        .with_target_codec(Codec::DagCbor)
-        .with_hash(&hash_builder.try_build().unwrap())
-        .try_build()
-        .unwrap();
-
-    // Create lock scripts at different path levels
-    let root_lock = provenance_log::script::Builder::from_code_cid(&cid1)
-        .with_path(&Key::default()) // "/"
-        .try_build()
-        .unwrap();
-
-    let branch_lock = provenance_log::script::Builder::from_code_cid(&cid1)
-        .with_path(&Key::try_from("/app/").unwrap()) // "/app/"
-        .try_build()
-        .unwrap();
-
-    let sub_branch_lock = provenance_log::script::Builder::from_code_cid(&cid2)
-        .with_path(&Key::try_from("/app/data/").unwrap()) // "/app/data/"
-        .try_build()
-        .unwrap();
-
-    let leaf_lock = provenance_log::script::Builder::from_code_cid(&cid2)
-        .with_path(&Key::try_from("/app/data/users").unwrap()) // "/app/data/users"
-        .try_build()
-        .unwrap();
-
-    // Create entry with operations at various levels
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .add_op(&Op::Update(
-            "/app/data/users/alice".try_into().unwrap(),
-            Value::Str("alice".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/app/config".try_into().unwrap(),
-            Value::Str("config".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Test lock sorting with various input orders
-    let locks_in = vec![
-        leaf_lock,
-        root_lock.clone(),
-        sub_branch_lock,
-        branch_lock.clone(),
-    ];
-
-    let sorted = entry.sort_locks(&locks_in).unwrap();
-
-    // Verify precedence: root -> branch -> sub_branch -> leaf
-    assert_eq!(sorted[0], root_lock);
-    assert_eq!(sorted[1], branch_lock);
-    // The remaining order depends on which locks apply to the operations
-}
-
-#[test]
-fn test_delegation_key_rotation() {
-    let root_key = create_test_key("rotation_root");
-    let old_delegate = create_test_key("old_delegate");
-    let new_delegate = create_test_key("new_delegate");
-    let vlad = create_test_vlad(&root_key);
-
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let root_lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-    let delegate_lock = load_script(&Key::try_from("/delegated/").unwrap(), "lock.wast");
-
-    // Entry 1: Setup initial delegation
-    let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&root_lock)
-        .add_lock(&delegate_lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &root_key))
-        .add_op(&get_key_update_op("/keys/primary", &root_key))
-        .add_op(&get_key_update_op("/delegated/pubkey", &old_delegate))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&root_key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Entry 2: Old delegate does some work
-    let e2 = entry::Builder::from(&e1)
-        .with_version(Version::LEGACY)
-        .add_lock(&root_lock)
-        .add_lock(&delegate_lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Update(
-            "/delegated/data".try_into().unwrap(),
-            Value::Str("old delegate work".to_string()),
-        ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&old_delegate).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Entry 3: Root rotates the delegated key
-    let e3 = entry::Builder::from(&e2)
-        .with_version(Version::LEGACY)
-        .add_lock(&root_lock)
-        .add_lock(&delegate_lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/delegated/pubkey", &new_delegate)) // Rotate key
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&root_key).sign().build().unwrap(); // Root authority
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Entry 4: New delegate does work
-    let e4 = entry::Builder::from(&e3)
-        .with_version(Version::LEGACY)
-        .add_lock(&root_lock)
-        .add_lock(&delegate_lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Update(
-            "/delegated/data".try_into().unwrap(),
-            Value::Str("new delegate work".to_string()),
-        ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&new_delegate).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create log
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&e1)
-        .append_entry(&e2)
-        .append_entry(&e3)
-        .append_entry(&e4)
-        .try_build()
-        .unwrap();
-
-    // Verify all entries including key rotation
-    let mut verify_count = 0;
-    for result in log.verify() {
-        assert!(result.is_ok(), "Key rotation should verify correctly");
-        verify_count += 1;
-    }
-    assert_eq!(verify_count, 4);
+    assert_eq!(
+        replayed.get_value(&"/keys/delegate".try_into().expect("the path parses")),
+        Some(&Value::Data(public_bytes(&delegate))),
+        "the delegate key rides the replayed state",
+    );
+    // the standing inputs over the delegation governing list name the
+    // delegation verifier of the next stage
+    let delegation = delegation_binding("/keys/delegate");
+    let stage_inputs = standing_inputs(
+        &site.signer,
+        Vec::from([delegation.clone()]),
+        Vec::from([delegation]),
+    );
+    assert_eq!(
+        stage_inputs.authorization_lock.encode(),
+        verifier("/keys/delegate").encode(),
+        "the next stage rides the delegation verifier",
+    );
+    assert_eq!(stage_inputs.bindings.len(), 1);
 }

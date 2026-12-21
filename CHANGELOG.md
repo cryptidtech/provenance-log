@@ -5,6 +5,420 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [7.0.0] - 2026-12-21
+
+The hardening release, and the first crates.io release of the crate.
+The version numbering follows the internal history of the branch, and
+crates.io never carried the versions of the earlier sections. The
+crate holds names and values, binds its locks to name paths, and
+evaluates every entry root to leaf through the possession and
+authorization runs. The crate carries one wire form: the multiformats
+wire. The entry links, the entry address, and the log range ends are
+CIDs.
+
+### Added
+
+- **The name-value store.** `Kvp` is the `BTreeMap<Key, Value>` store
+  that holds only names and values, with the undo stack of its applied
+  ops. A folder is a key prefix. The keys rule keeps a public
+  `Multikey` under `/keys/`, and it rejects a non-key value there. The
+  node kinds and the virtual `/entry` node leave the store.
+- **The lock bindings.** The locks become the name-path-scoped binding
+  list `LockBinding { path, lock }` of one sorted collection, and the
+  proofs map keys over the indexed `ProofName` forms in place of
+  paths. One canonical constructor sorts a binding list by path and
+  rejects a duplicate path. The decoder rejects an unsorted list, a
+  binding on a reserved path, and an unknown or out-of-range proof
+  name.
+- **The root-to-leaf evaluation.** The evaluation runs root to leaf
+  over the binding list. The governing bindings are the locks list of
+  the previous entry, so a binding cannot approve its own
+  installation. The binding at `/` runs one time per entry over the
+  whole body with the `entry` proof. Each other binding of a
+  collection runs one time per target with the `op/<i>/lock/<j>`,
+  `bind/<k>/lock/<j>`, or `unbind/<k>/lock/<j>` proof, and a
+  collection rejects when one run fails. The binding at `/` must
+  grant the `EventAuthorization` purpose, the exact-proofs rule holds
+  the required names only, and the removal of the binding at `/`
+  rejects.
+- **The possession proofs.** The possession channel replaces the
+  key-publication channel: an op that publishes a key carries the
+  `op/<i>/possession` proof over the challenge that the entry body
+  and the op index derive. A signature key proves possession through
+  its ring, and an ML-KEM key proves possession through the KKW18 run
+  under the `mpcith` feature.
+- **The KEM possession limit.** A closed deviation stays: the
+  possession proof of a KEM key rides the `multi-mpcith` 0.5 KKW18
+  engine, and the engine caps what it verifies until the algorithm
+  supports more. A KEM publication without the `mpcith` feature
+  rejects with `PossessionUnsupported`.
+- **The CID links.** The entry links `prev` and `lipmaa`, the entry
+  address, and the `foot` and `head` of a `Log` are `multi_cid::Cid`
+  values. The entry address is a CID version 1 over the
+  `provenance-log-entry` target codec `0x1209` and the entry digest.
+  The `Entries` map keys on the CID of each entry. The `check_link`
+  gate passes the null link of a genesis entry, and it rejects a link
+  of another version, target codec, or digest length. The
+  `LockAddress` of the node state stays a framed multihash.
+
+### Changed
+
+- **Breaking — the dependency family.** The crate rides the published
+  family with their default features off: `multi-codec` 4.1,
+  `multi-util` 3.0, `multi-hash` 5.0, `multi-sig` 4.0, `multi-key`
+  4.0, `multi-sponge` 0.6, `multi-transcript` 0.6, `multi-vlad` 0.9,
+  `multi-mpcith` 0.5, and the new `multi-cid` 0.6. The `multi-proof`
+  dependency moves from a path dependency to the published crate
+  0.9.1. The test suite rides `postcard` 1.0.
+- **Breaking — the sole multiformats wire form.** The crate carries
+  one wire form: the multiformats frame. Entries and logs carry wire
+  version 6, and the wires of versions 5 and earlier stop decoding.
+  No compatibility path ships.
+- **Breaking — the readable link shape.** The readable serde form of
+  the links follows the CID form: the `prev`, `lipmaa`, `foot`,
+  `head`, and address values carry the `cid` struct of the version
+  codec, the encoding, and the hash.
+
+### Removed
+
+- **The VBARE wire form.** The crate loses the VBARE form end to end.
+  The `vbare` feature with its `deprecated`, `legacy_chacha20_fallback`,
+  and `wasm` aliases leaves the crate, with the `src/serde/vbare`
+  frame code, the `schemas/vbare` messages, the `build.rs` file and
+  its `vbare` and `vbare-compiler` build dependencies, and the
+  `anyhow` dependency. The `WireForm` dispatch, its
+  `DEFAULT_WIRE_FORM` plumbing, and the form fields of `Entry`,
+  `Log`, and the node and provider states leave too. The
+  `serde_vbare`, `vbare_tests`, and `cross_form_tests` test targets
+  go. The multiformats frame is the sole remaining wire form.
+
+## [6.0.0] - 2026-12-19
+
+The lock-instruction-set and fork-resolution release, on edition 2024.
+The crate rides the `multi-proof` 0.7.0 container model of container
+version 66, whose canonical locks merge the prover and verifier
+transcripts inside one container whose public value 0 names the
+transcript hash, whose wire no longer carries a role value, and whose
+decoder rejects container version 65. The runs evaluate the
+`multi-transcript` 0.4.0 instruction sets: the lock instruction set
+carries the tags 0 to 20 and 26 to 27, the full instruction set adds
+the tags 21 to 25 and 28 to 30, and a lock that carries an instruction
+outside its set rejects at decode. Entries move to entry version 4,
+and the entries and logs of the 5.0.0 wire stop decoding. No
+compatibility path ships.
+
+### Added
+
+- **The lock instruction set and the engine.** The `engine` module
+  carries `PlogEngine` and `LockInstruction`, the instruction tables
+  the two sets give, and the decode rule that rejects an instruction
+  outside the set of its transcript. The conformance suite
+  (`tests/conformance.rs`) proves the 56 vector table: the vectors
+  inside the lock set, the prover vectors, and the out-of-set vectors
+  both at build and at decode.
+- **The pass detail and the pass.** `PassDetail` carries the key
+  bytes, the scheme class of the proof codec, and the optional
+  one-time leaf position of a passed signature check, and
+  `PassDetailled` binds an interpreter run to the detail. The provider
+  `Check` carries the optional detail for a signature check and stops
+  being `Copy`. A pass of `CheckThreshold` sets the class to
+  `Threshold` and its key to the lowest key that verified, with the
+  leaf of that key. `Pass { count, detail }` rides
+  `EvalOutcome::Verified`, and the verification of an entry rejects an
+  authorization run that passes with no check detail
+  (`AuthorizationDetailMissing`).
+- **The fork resolution.** `Log::resolve_fork(candidates)` verifies
+  the competing entries against the committed state before their
+  sequence number, drops every candidate that fails its entry
+  verification or its leaf rule, and reports the index of the winner
+  the ladder selects. `Log::try_replace(entry)` replaces the entry at
+  the sequence number of a competing entry when the competing entry
+  wins the ladder, discards every later entry, keeps the leaves of
+  each discarded entry in the site record, and rejects the genesis
+  sequence number. The lipmaa rule rejects a lipmaa link that is not
+  null at a position that is not a lipmaa position
+  (`UnexpectedLipmaaLink`).
+- **`ReportedEntry` carries the `Pass`** of the authorization run
+  beside the count, and a reported entry converts into a ladder
+  `Candidate` through `From`.
+
+### Changed
+
+- **Breaking — the merged container.** The container carries version
+  66, holds no role value, and carries the merged prover transcript
+  beside the verifier transcript. The multi-sponge span table of the
+  known-answer tests moves to the merged-container challenge order;
+  the KAT vector constants settle at the 6.0.0 release.
+- **Breaking — the run API.** `EvalOutcome::Verified` holds an
+  `Option<Pass>` instead of an `Option<CheckCount>`, `verify_lock`,
+  `verify_genesis_lock`, and `prove` carry the `PassDetailled` bound of
+  their provider check type, and `entry::Builder::try_build` carries it
+  too. A provider whose check verdict carries no `PassDetailled` impl
+  stops compiling, and a log whose run passes on a detail-less verdict
+  stops verifying.
+- **Breaking — the versions and the dependency graph.** The crate is
+  6.0.0 on edition 2024, and rides `multi-proof` 0.7.0,
+  `multi-transcript` 0.4.0, `multi-sponge` 0.5.0, and
+  `multi-vlad` 0.7.0. Entries carry entry version 4, and a version-3
+  entry and log reject at decode.
+
+## [5.0.0] - 2026-12-15
+
+The two-role stack release. The crate rides the `multi-proof` 0.6.0
+two-role container core and the `multi-transcript` 0.3.0 command stacks:
+every entry evaluates through exactly one entry-authorization run and
+one leaf run per published key, the run layer executes the canonical
+standing lock pairs, and the site ledger persists the one-time leaves
+the runs consumed. The 4.0.0 container-era surface — the unlock
+containers, the paired container model, the deposit-table handoff, the
+pairing runs, and the position contexts — retires whole. Entries and
+logs of the 4.0.0 wire stop decoding. No compatibility path ships.
+
+### Added
+
+- **The two-role evaluation layer.** The `proof` module carries the
+  crate's container types (`Multiproof`, `Purpose` with the
+  `EventAuthorization` and `KeyPublication` purposes, `Family` with the
+  `Signature` and `Mpcith` families). The `context` module is the run
+  interpreter over the two roles, with the caps, the role rules, the
+  static stack-shape check, the committed-state resolution rule, the
+  squeeze-only `sign` rule, the two-check rule, and the fail-closed
+  wildcard arm.
+- **The canonical standing pairs and the runners.** The `transcripts`
+  module carries the standing entry-authorization lock and the standing
+  key-publication lock, the genesis verifier and prover pair, the
+  prover builders per purpose, and the runners `prove`,
+  `verify_lock`, and `verify_genesis_lock` whose outcomes evaluate to
+  `CheckCount`.
+- **The provider.** `provider::PlogProvider` is the purpose-scoped
+  `CryptoProvider` for the runs: `new(purpose, keys)` plus
+  `persist_with` for the stateful-key advance, `with_seed` for the
+  declared one-time pairs, and `consumed_snapshot` for the export. The
+  provider enforces the purpose allowlist (which key codecs each
+  purpose authorizes) and the one-time leaf rules through the
+  `SignStateGuard` guard and its `LeafViolation` rejections. The
+  classic-signature authorization and the XEdDSA codecs ride the
+  `compat` feature.
+- **The node namespace and the winner ladder.** The `node` module
+  carries the node model (`Node`, `NodeKind`, `NodeUpdate`, and the
+  `LockAddress` digests) the ops apply over, and the `ladder` module
+  carries the winner rules that order two competing entries at the same
+  sequence number (the lowest check count, the threshold class over the
+  single-signer class, the canonically lower declared key, and the
+  later one-time position, with the call order breaking a full tie).
+- **The site ledger API.** `OneTimePairs` carries the canonical
+  ledger record (`parse`, `export`, `insert`, `merge`, `positions`,
+  `latest`), and `ReportedEntry { count, entry, state, consumed }`
+  reports each verified entry with the positions its runs consumed.
+  `Log::consumed_one_time` carries the committed record that
+  `try_append` seeds from.
+
+### Changed
+
+- **Breaking — the wire moves to entry and log version 3.** An entry
+  carries exactly the evaluated container locks (the
+  entry-authorization lock and the leaf lock of each key publication)
+  and the proofs map named after the reserved nodes the proofs serve
+  (`/proofs/entry`, `/proofs/<path>`), and its content address is the
+  canonical multihash of the entry frames. The container-era address
+  forms and the `entry_cid_compat` surface retire, and a version-2
+  entry or log rejects at decode. No re-encoder exists.
+- **Breaking — the container-era API retires.** The `container`
+  module and `proposal_position`, the `PositionContext`,
+  `SuppliedValues`, and `ScriptContext` run-state surfaces,
+  `entry::Builder::with_unlock`, `log::Builder::with_first_lock`,
+  `run_two_stage` with the deposit-table namespaces, and the unlock-mint
+  producer-builder flow all leave the crate. The examples
+  `unlock_run` and `log_foot` go with them.
+- **Breaking — the ops and the namespace rules.** `Op::Noop` retires.
+  `Op::Update` carries a `NodeUpdate` (the optional kind, value, and
+  lock fields) over the node namespace, whose create, update, delete,
+  kind-change, and lock rules the reserved nodes (`/entry`, `/keys`,
+  the `/ctx` names, the reserved node list) bound. An update that binds
+  a lock names a lock address, and the entry-authorization lock of the
+  next entry resolves from the `/entry` node of the committed state.
+- **Breaking — the acceptance gate.** The `proposal::gate` structural
+  duties reject an entry whose locks do not form the exact set its
+  evaluation resolves, whose publication op binds a foreign lock, or
+  whose publication op updates a node the committed lock already
+  serves, fail-closed before any run starts.
+- **The genesis ceremony and the ledger.** The ceremony construction
+  stays canonical (the standing pairs, the ephemeral binding, the VLAD,
+  the genesis entry, the recovery shares), and it now seeds the
+  returned log's committed ledger with the one-time leaves its own
+  validation walk consumed, so an adopted log appends through
+  `try_append` directly and a replayed leaf rejects at once.
+  `record_recovery_share(&mut SignStateGuard, share_material)` records
+  each consumed share leaf, and `GenesisError` carries the
+  `ShareLeafReuse`, `ThresholdTooLow`, `ShareCountBelowThreshold`, and
+  `CeremonyFailed` arms.
+- **The feature surface.** `fips` swaps the sponge duplex to the
+  Shake256 duplex and the lock-address digest to the SHA2-512 multihash
+  (the challenge values differ between the modes, so a proof verifies
+  only in the mode that built it), `compat` authorizes six classic
+  signature codecs for both purposes alongside the XEdDSA codecs, the
+  new `mpcith` feature carries the MPC-in-the-head check through the
+  `multi-mpcith` engine, and `slow-tests` opts the XMSS suites into the
+  test runs.
+- **Dependencies**: `multi-proof` 0.6, `multi-transcript` 0.3,
+  `multi-vlad` 0.6, `multi-mpcith` 0.4 (behind `mpcith`),
+  `multi-sponge` 0.4, `multi-hash` 4.0, `multi-key` 3.0,
+  `multi-sig` 3.0, `multi-trait` 1.1, `multi-util` 2.0, and
+  `thiserror` 2.0. The `once_cell` dependency is gone.
+
+## [4.0.0] - 2026-11-29
+
+The genesis ceremony and deposit handoff release. This release moves
+the log's `multi-proof` integration surface to the container release:
+the 0.5.0 container release of `multi-proof` replaces the statement
+-container release integration surface of the log — locks, unlocks,
+and proofs run over the public-input wire and the check zoo, the
+two-stage pairing rides the deposit-table handoff, and the unlock
+mint runs through the producer builder. Logs of the 3.0.0-era pairing
+state stop verifying; no compatibility path ships.
+
+### Added
+
+- **The canonical genesis ceremony** (`genesis` module): `genesis::run`
+  mints the whole genesis set as one construction — the two-leaf
+  primary pair and recovery pair, the ephemeral two-leaf genesis
+  binding pair, the genesis verifier container (the VLAD's message),
+  the VLAD identity commit, the genesis entry, and the log the set
+  publishes — and `Genesis` carries the assembled result as one unit:
+  the log, the Vlad, the first `Multiproof` lock, the genesis entry,
+  the advanced primary `Multikey`, and the split recovery shares. An
+  aborted ceremony publishes nothing and drops the minted secrets with
+  the call. The suite is `lamport-merkle-blake3-256-v1`
+  (exported as `GENESIS_SUITE`), every ceremony signature is a one-time
+  leaf over its own key, and
+  the leaf budget of each construction pair is two leaves with the
+  spend order the ceremony pins. `record_recovery_share` merges one
+  published share into the caller's recovery view. The ceremony binds
+  freshness to the genesis entry's own position block and the lock
+  program's absorb list, and rejects a re-publication: a genesis
+  re-publication fails cold at the freshness binding, a non-genesis
+  re-publication at `GenesisError`'s reused-position
+  `ReusedOneTimePosition` arm.
+- `GenesisError` variants: the errors of the ceremony and its
+  re-publication rules, distinct from the log and proposal errors.
+
+### Changed
+
+- **The deposit-table handoff.** `run_two_stage` and the unlock
+  pairing retire the seal/open checkpoint state: the prover run
+  deposits its pushed authorization material under `RUN_NAMESPACE`,
+  and the verifier run's `Open` loads the deposit table as its first
+  step and fails closed when no table is recorded or the table is
+  malformed. The pairing carries the one-time leaves it consumed in
+  the merged record the acceptance gate seeds, and the persisted
+  `consumed_one_time` record is the log's own acceptance memory: the
+  gate consumes a record once, and a replay re-verifies the binding's
+  leaves fresh over an empty run state.
+- **The unlock mint.** The unlock containers mint through the
+  `multi-proof` producer builder over the canonical genesis programs;
+  the derivation API the log's 3.0.0-era flows reached for is retired
+  upstream, and the builder's producing trace replaces it.
+- **Dependencies**: the crate follows the `multi-proof` 0.5.0
+  container release and its members — `multi-sponge` 0.4 and
+  `multi-transcript` 0.2 — and the `multi-vlad` 0.5 ceremony release
+  (`try_build_genesis_ceremony` mints the genesis binding's
+  ephemeral signature work). The executor rejection wording follows
+  the deposit-table failure classes.
+
+## [3.0.0] - 2026-11-26
+
+### Summary
+
+The multiproof-container release. Entry authorization stops being WASM
+script execution: a lock is a verifier multiproof container of the
+`multi-proof` 0.4.0 statement protocol, an unlock is an explicit prover
+multiproof container, and the log runs every authorization through the
+`multi-proof` executor over a two-stage prover/verifier pairing. The
+entry links move to plain blake3-256 multihashes over the canonical
+entry bytes, the serialization becomes multiformats-only, `wacc` and
+`wasmtime` leave the dependency tree, and the crate relicenses to
+`Apache-2.0`. Logs, entries, stored locks and unlocks, and VLADs
+carrying the 2.4.0-era WASM message forms stop loading; no
+compatibility path ships.
+
+### Added
+
+- The `container` module: the multiproof carriers of the entry's lock
+  and unlock fields. Locks hold verifier multiproof containers and the
+  unlock holds an explicit prover multiproof container, both
+  `Multiproof` values of the multi-proof statement protocol.
+  `container::first_lock(suite, position, message)` seals the genesis
+  first lock over the crate's canonical verifier program, with the log
+  identity's message as the lock comment; `seal_lock` stamps the log's
+  VLAD canonical bytes as the lock's subject attribute; `build_unlock`
+  seals the unlock container the author signs; `path_authorization_pop`
+  seals the path-attributed authorization evidence of one affected key
+  path. `run_two_stage` runs one lock-unlock pairing to completion in a
+  fresh `ScriptContext`: the derived prover run seals its run state
+  under `RUN_NAMESPACE` (`"provenance-log/unlock"`) and the verifier run
+  opens the sealed state before it re-derives the absorb history, and
+  the pairing reports through `RunOutcome`.
+- The executor-backed log verification. `Log::verify()` runs each
+  entry's unlock against the governing lock containers — the previous
+  entry's, or the first lock while the log has no entries — through the
+  pairing, records the one-time state positions the proofs consumed, and
+  reports the run count per entry. `Log::try_append` runs the structural
+  acceptance gate: a version-differing entry rejects before the gate, and
+  the gate reports the merged one-time-state record only after the replay
+  succeeds.
+- The program-container examples replace the retired guest scripts:
+  `examples/log_foot.rs` (log-foot genesis over a verifier container,
+  seeded from a VLAD message), `examples/unlock_run.rs` (an unlock
+  container preparing the run state before the verifier executes), and
+  `examples/update_flow.rs` (stage an entry, append it through the gate,
+  replay the log).
+- Entry version 2 carries the new container semantics unchanged: `Version::CURRENT` stays 2, and
+  the version gate keeps its rule — only the current version decodes.
+
+### Changed
+
+- **Multihash links**: the prev, lipmaa, and genesis links and the
+  genesis first-entry reference are plain `Multihash` values of the
+  multi-hash crate; codec objects no longer ride the links. The entry's
+  self-address is the blake3-256 multihash over the entry's canonical
+  bytes (`canonical_address`), which replaces the Cidv1/DagCbor content
+  address of the earlier releases, and the null link is
+  `Multihash::default()`. The `Entries` store keys on the canonical link
+  bytes, and the foot and head become link-typed. The alleged-address
+  recompute, the prev-link check, the lipmaa check, the foot/head walk,
+  and the forking references keep their logic over the new link type.
+- **Multiformats-only serialization**: the `dag_cbor` feature, the
+  `multi-cbor` optional and dev dependencies, the `multi-cid`
+  dependency, the `serde` bridge module (`src/serde`), and the bridge's
+  CBOR round-trip tests left the crate. The default feature set is now
+  empty, and the wire form is the multiformats codec surface only: no
+  CBOR round-trip of entries or logs exists.
+- **Dependencies**: the crate now depends on the `multi-proof` statement
+  protocol (0.4.0, path dependency) and moves with it to the
+  next-generation sibling graph: `multi-codec` 1.6 → 2.0, `multi-hash`
+  2.0 → 4.0, `multi-key` 2.2 → 3.0, `multi-sig` 1.6 → 3.0, `multi-util`
+  1.2 → 2.0, `multi-vlad` 0.3 → 0.4, plus the new `multi-sponge` 0.3 and
+  `multi-transcript` 0.1 members of the `multi-proof` workspace.
+- **Relicensing**: the crate relicensed from `FSL-1.1-Apache-2.0` to
+  `Apache-2.0`: the canonical Apache License 2.0 text replaces
+  `LICENSE-FSL`, every remaining FSL source header now declares
+  `Apache-2.0`, and the README names the new license. The change joins
+  the 3.0.0 breaking release.
+
+### Removed
+
+- The WASM script runtime. `Script` and its `Bin`, `Code`, and `Cid`
+  payloads, the wacc VM execution over entries, the `wacc` and
+  `wasmtime` dependencies and their `[patch.crates-io]` entries, the
+  component guest-script example crates under
+  `examples/provenance-log/scripts`, and the legacy `.wast` fixtures
+  under `examples/provenance-log/wast` left the crate. The
+  `ScriptKindMismatch` gates of the 2.3.0 release went with them.
+
+### CI
+
+- Added a macOS build job covering aarch64-apple-darwin and x86_64-apple-darwin on the self-hosted macOS runner pool.
+
 ## [2.4.0] - 2026-10-08
 
 ### Changed

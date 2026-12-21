@@ -1,181 +1,126 @@
-// SPDX-License-Identifier: FSL-1.1
-use crate::{error::EntryError, Error, Key, Op, Script, SeqNo, Value, Version};
+// SPDX-License-Identifier: Apache-2.0
+
+//! The entry of a provenance log
+//!
+//! An entry is one authenticated state change of the log. The fields sit
+//! in the wire in one order: the version, the VLAD, the previous link, the
+//! lipmaa link, the sequence number, the operations, the lock bindings,
+//! and the proofs.
+//!
+//! The lock bindings are the full binding set of the log after the entry,
+//! in ascending path order, with one binding per path. The binding at the
+//! root is the standing entry-authorization binding, and the other
+//! bindings are the per-path verifier containers the governing lists
+//! bind. The proofs are the proof data of the runs the acceptance gate
+//! evaluates, keyed by one validated [`ProofName`].
+//!
+//! Three canonical encodings serve the runs of the log:
+//!
+//! - [`Entry::encode_canonical`] is the complete wire, including the
+//!   proofs.
+//! - [`Entry::encode_without_proof`] drops one named proof from the
+//!   proofs map. The `/entry` value is this wire with the
+//!   [`ENTRY_PROOF_NAME`](crate::entry::ENTRY_PROOF_NAME) name is dropped, so the entry proof commits to
+//!   every other proof without committing to itself.
+//! - [`Entry::encode_body`] stops before the proofs section. The
+//!   `/ctx/entry/body` value is this wire.
+//!
+//! The entry address is one CID of the 64-octet multihash digest of
+//! [`Entry::encode_canonical`]. The previous link and the lipmaa link
+//! carry the same CID form, and the null link of a genesis entry is the
+//! null CID.
+//!
+//! The build order of one entry runs at
+//! `Builder::try_build`: the possession proof of each key-writing op,
+//! then the op and binding runs of the governing bindings, then the
+//! entry-authorization prover run over the entry that carries every
+//! other proof.
+
+use crate::error::{EntryError, Error};
+use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY};
+use crate::lock::{LockBinding, ProofName};
+use crate::op::Op;
+use crate::pairs::Kvp;
+use crate::proof::Multiproof;
+use crate::proposal;
+use crate::provider::{self, PassDetailled};
+use crate::types::{SeqNo, Version};
+use core::cmp::Ordering;
 use core::fmt;
 use multi_base::Base;
-use multi_cid::{cid, Cid, EncodedCid};
+use multi_cid::Cid;
 use multi_codec::Codec;
-use multi_hash::mh;
-use multi_trait::{EncodeInto, EncodeIntoBuffer, Null, TryDecodeFrom};
-use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varbytes, Varuint};
+use multi_hash::{Builder as MultihashBuilder, Multihash};
+use multi_proof::{Context, CryptoProvider, Stack};
+use multi_trait::{EncodeInto, EncodeIntoBuffer, Null as _, TryDecodeFrom};
+use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varbytes};
 use multi_vlad::Vlad;
-use once_cell::sync::OnceCell;
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, HashSet},
-    convert::From,
-};
-use wacc::ScriptKind;
-
-/// the multicodec sigil for a provenance entry
-pub const SIGIL: Codec = Codec::ProvenanceLogEntry;
-
-/// the current version of provenance entries this supports
-pub const ENTRY_VERSION: u64 = 2;
-
-/// the list of keys for the fields in an entry
-///
-/// Note: individual proofs are accessed via dynamic `/proofs/<name>` paths,
-/// not through this static list.
-pub const ENTRY_FIELDS: &[&str] = &[
-    "/entry/",
-    "/entry/version",
-    "/entry/vlad",
-    "/entry/prev",
-    "/entry/lipmaa",
-    "/entry/seqno",
-    "/entry/ops",
-    "/entry/unlock",
-];
-
-/// the script kind that an entry version demands for the scripts it carries:
-/// version 1 demands core-module scripts and version 2 demands WASM components
-pub(crate) const fn required_script_kind(version: Version) -> ScriptKind {
-    if version.as_u64() >= 2 {
-        ScriptKind::Component
-    } else {
-        ScriptKind::Module
-    }
-}
-
-/// Returns the `(expected, Some(actual))` kind pair for the first carried
-/// script whose detected kind contradicts the kind the entry's version demands.
-///
-/// An entry's unlock script and its own lock scripts must carry the script
-/// kind that its version demands. Undetectable payloads (empty payloads,
-/// `Script::Cid`) pass, keeping their compile-time failure behavior; the
-/// detected kind of a `Script::Cid` reference resolves at execution time.
-pub(crate) fn carried_script_violation(
-    version: Version,
-    script: &Script,
-) -> Option<(ScriptKind, Option<ScriptKind>)> {
-    let required = required_script_kind(version);
-    match ScriptKind::detect(script.as_ref()) {
-        Some(actual) if actual != required => Some((required, Some(actual))),
-        _ => None,
-    }
-}
+use std::collections::BTreeMap;
 
 /// a base encoded provenance entry
 pub type EncodedEntry = BaseEncoded<Entry>;
 
-/// An Entry represents a single state change in a provenance log
+/// the multicodec sigil for a provenance entry
+pub const SIGIL: Codec = Codec::ProvenanceLogEntry;
+
+/// the digest length of the entry address, in octets
+pub const ENTRY_ADDRESS_DIGEST_LEN: usize = 64;
+
+/// the proof name of the entry-authorization proof
+pub const ENTRY_PROOF_NAME: &str = "entry";
+
+/// An Entry holds one authenticated state change of a provenance log
 ///
-/// Each entry contains:
-/// - **Operations** (`ops`): State mutations (create, update, delete) on the virtual key-value namespace
-/// - **Lock Scripts** (`locks`): WebAssembly scripts that authorize future entries
-/// - **Unlock Script** (`unlock`): A WebAssembly script that proves authorization from the previous entry
-/// - **Proof** (`proof`): Cryptographic proof data (signatures, ZK proofs, hash preimages) used by scripts
-/// - **Links**: Content-addressed references to previous entries and Lipmaa back-links
+/// The operations apply to the name-value store. The lock bindings are
+/// the full binding set of the log after the entry, one binding per name
+/// path, in ascending path order. The proofs map holds the proof data of
+/// the runs the acceptance gate evaluates, named after the run forms of
+/// [`ProofName`].
 ///
-/// # Verification Process
-///
-/// When an entry is verified:
-/// 1. The unlock script executes, setting up stack state and proving authorization
-/// 2. The previous entry's lock scripts execute, checking the unlock script's proof
-/// 3. If verification succeeds, the entry's operations are applied to the key-value store
-/// 4. The entry's lock scripts become the authorization for the next entry
-///
-/// # Thread Safety
-///
-/// `Entry` is `Send + Sync`. The internal `cached_cid` field uses `OnceCell` for thread-safe
-/// lazy initialization of the computed CID.
-///
-/// # Builder Pattern
-///
-/// Entries should be constructed using the [`Builder`] pattern, which ensures all required
-/// fields are present and handles proof generation:
-///
-/// ```rust,no_run
-/// use provenance_log::{Entry, entry, SeqNo, Script, Op, Key, Value};
-/// use multi_vlad::Vlad;
-///
-/// let vlad = Vlad::default();
-/// let entry = entry::Builder::default()
-///     .with_vlad(&vlad)
-///     .with_seqno(SeqNo::FIRST)
-///     .with_unlock(&Script::default())
-///     .add_op(&Op::Update(
-///         Key::try_from("/data").unwrap(),
-///         Value::Str("value".into())
-///     ))
-///     .try_build(|entry| {
-///         // Generate named proofs (signatures, etc.) from the entry
-///         Ok(std::collections::BTreeMap::new())
-///     })
-///     .unwrap();
-/// ```
-///
-/// # Examples
-///
-/// Accessing entry data:
-///
-/// ```rust,no_run
-/// # use provenance_log::{Entry, SeqNo};
-/// # let entry = Entry::default();
-/// // Get the sequence number
-/// let seqno: SeqNo = entry.seqno();
-///
-/// // Get the CID of this entry
-/// let cid = entry.cid();
-///
-/// // Iterate over operations
-/// for op in entry.ops() {
-///     println!("Operation: {:?}", op);
-/// }
-///
-/// // Get the entry's branch context (longest common key prefix)
-/// let context = entry.context();
-/// ```
-#[derive(Clone, Eq, PartialEq)]
+/// The bindings and the proofs of an entry never name keys or handles of
+/// the provider, so a complete entry is public data.
+#[derive(Clone)]
 pub struct Entry {
-    /// the entry version
+    /// the entry wire version
     pub(crate) version: Version,
     /// long lived address for this provenance log
     pub(crate) vlad: Vlad,
-    /// link to the previous entry
+    /// the CID of the previous entry address
     pub(crate) prev: Cid,
-    /// lipmaa link provides O(log n) traversal between entries
+    /// lipmaa link provides O(log n) traversal between entries, in the
+    /// CID form
     pub(crate) lipmaa: Cid,
     /// sequence numbering of entries
     pub(crate) seqno: SeqNo,
-    /// operations on the namespace in this entry
+    /// operations on the name-value store in this entry
     pub(crate) ops: Vec<Op>,
-    /// the lock scripts associated with keys
-    pub(crate) locks: Vec<Script>,
-    /// the script that unlocks this entry, must include all fields except itself
-    pub(crate) unlock: Script,
-    /// named proofs that this entry is valid. each proof is a named cryptographic
-    /// proof (digital signature, zkp, hash preimage, etc.) referenced by the
-    /// unlock script and required by the lock script in the previous Entry.
-    /// this data is generated using the Entry Builder by passing a closure to
-    /// the `try_build` function that gets called with the complete serialized
-    /// Entry to generate this data.
-    pub(crate) proofs: BTreeMap<String, Vec<u8>>,
-    /// Cached CID to avoid recomputation (not serialized)
-    pub(crate) cached_cid: OnceCell<Cid>,
+    /// the full binding set of the log after the entry, in ascending
+    /// path order
+    pub(crate) locks: Vec<LockBinding>,
+    /// the proof data of the runs, keyed by one validated proof name
+    pub(crate) proofs: BTreeMap<ProofName, Vec<u8>>,
+    /// the entry address of the complete canonical wire
+    pub(crate) address: Cid,
 }
 
-impl Ord for Entry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.seqno.cmp(&other.seqno)
+impl PartialEq for Entry {
+    /// Equality compares the content of the entry, not the wire records:
+    /// the two links compare as the CIDs the fields carry, and the
+    /// address, whose hash reads the canonical bytes of the entry, stays
+    /// out of the comparison
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.vlad == other.vlad
+            && self.prev == other.prev
+            && self.lipmaa == other.lipmaa
+            && self.seqno == other.seqno
+            && self.ops == other.ops
+            && self.locks == other.locks
+            && self.proofs == other.proofs
     }
 }
 
-impl PartialOrd for Entry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
+impl Eq for Entry {}
 
 impl CodecInfo for Entry {
     /// Return that we are a ProvenanceEntry object
@@ -199,30 +144,27 @@ impl EncodingInfo for Entry {
     }
 }
 
-impl wacc::Pairs for Entry {
-    fn get(&self, key: &str) -> Option<wacc::Value> {
-        let key = match Key::try_from(key) {
-            Ok(key) => key,
-            Err(_) => return None,
-        };
-        match self.get_value(&key) {
-            Some(value) => match value {
-                Value::Data(data) => Some(wacc::Value::Bin {
-                    hint: key.to_string(),
-                    data: data.into(),
-                }),
-                Value::Str(s) => Some(wacc::Value::Str {
-                    hint: key.to_string(),
-                    data: s.into(),
-                }),
-                Value::Nil => None,
-            },
-            None => None,
-        }
+impl Ord for Entry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.seqno.cmp(&other.seqno)
     }
+}
 
-    fn put(&mut self, _key: &str, _value: &wacc::Value) -> Option<wacc::Value> {
-        None
+impl PartialOrd for Entry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Entry")
+            .field("version", &self.version.as_u64())
+            .field("seqno", &self.seqno.as_u64())
+            .field("ops", &self.ops.len())
+            .field("locks", &self.locks.len())
+            .field("proofs", &self.proofs.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -236,962 +178,1169 @@ impl From<Entry> for Vec<u8> {
 
 impl EncodeIntoBuffer for Entry {
     fn encode_into_buffer(&self, v: &mut Vec<u8>) {
-        // add in the entry sigil
-        u64::from(SIGIL).encode_into_buffer(v);
-        // add in the version
-        Varuint(self.version.as_u64()).encode_into_buffer(v);
-        // add in the vlad
-        self.vlad.encode_into_buffer(v);
-        // add in the prev link
-        self.prev.encode_into_buffer(v);
-        // add in the lipmaa link
-        self.lipmaa.encode_into_buffer(v);
-        // add in the seqno
-        Varuint(self.seqno.as_u64()).encode_into_buffer(v);
-        // add in the number of ops
-        Varuint(self.ops.len()).encode_into_buffer(v);
-        // add in the ops
-        self.ops.iter().for_each(|op| op.encode_into_buffer(v));
-        // first add the number of keys
-        Varuint(self.locks.len()).encode_into_buffer(v);
-        // add in the locks
-        self.locks
-            .iter()
-            .for_each(|script| script.encode_into_buffer(v));
-        // add in the unlock script
-        self.unlock.encode_into_buffer(v);
-        // add in the proofs map
-        Varuint(self.proofs.len()).encode_into_buffer(v);
-        for (name, sig_bytes) in &self.proofs {
-            name.len().encode_into_buffer(v);
-            v.extend_from_slice(name.as_bytes());
-            sig_bytes.len().encode_into_buffer(v);
-            v.extend_from_slice(sig_bytes);
-        }
+        let wire = self.encode_into();
+        v.extend_from_slice(&wire);
     }
 }
 
 impl EncodeInto for Entry {
     fn encode_into(&self) -> Vec<u8> {
-        let mut buffer = Vec::new();
-        self.encode_into_buffer(&mut buffer);
-        buffer
+        crate::serde::multiformats::entry::encode(self)
     }
 }
 
-impl<'a> TryFrom<&'a [u8]> for Entry {
+impl TryFrom<&[u8]> for Entry {
     type Error = Error;
 
-    fn try_from(bytes: &'a [u8]) -> Result<Self, Self::Error> {
-        let (pe, _) = Self::try_decode_from(bytes)?;
-        Ok(pe)
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let (entry, _) = Self::try_decode_from(bytes)?;
+        Ok(entry)
     }
 }
 
 impl<'a> TryDecodeFrom<'a> for Entry {
     type Error = Error;
 
+    /// The decoder reads the canonical multiformats sigil frame, whose
+    /// sigil varuint opens the frame and whose trailing bytes fall out
+    /// of the parse.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        // decode the sigil
-        let (sigil, ptr) = Codec::try_decode_from(bytes)?;
-        if sigil != SIGIL {
-            return Err(EntryError::MissingSigil.into());
-        }
-        // decode the version
-        let (version, ptr) = Varuint::<u64>::try_decode_from(ptr)?;
-        let version = Version::new(version.to_inner());
-        if !version.is_supported() {
-            return Err(EntryError::InvalidVersion(1).into());
-        }
-        // decode the vlad
-        let (vlad, ptr) = Vlad::try_decode_from(ptr)?;
-        // decode the prev cid
-        let (prev, ptr) = Cid::try_decode_from(ptr)?;
-        // decode the lipmaa cid
-        let (lipmaa, ptr) = Cid::try_decode_from(ptr)?;
-        // decode the seqno
-        let (seqno, ptr) = Varuint::<u64>::try_decode_from(ptr)?;
-        let seqno = SeqNo::new(seqno.to_inner());
-        // decode the number of ops
-        let (num_ops, ptr) = Varuint::<usize>::try_decode_from(ptr)?;
-        if *num_ops > crate::limits::MAX_OPS_PER_ENTRY {
-            return Err(EntryError::TooManyOps(*num_ops, crate::limits::MAX_OPS_PER_ENTRY).into());
-        }
-        // decode the ops
-        let (ops, ptr) = if *num_ops == 0 {
-            (Vec::default(), ptr)
-        } else {
-            let mut ops = Vec::with_capacity(*num_ops);
-            let mut p = ptr;
-            for _ in 0..*num_ops {
-                let (op, ptr) = Op::try_decode_from(p)?;
-                ops.push(op);
-                p = ptr;
-            }
-            (ops, p)
-        };
-        // decode the number of lock scripts
-        let (num_locks, ptr) = Varuint::<usize>::try_decode_from(ptr)?;
-        if *num_locks > crate::limits::MAX_LOCKS_PER_ENTRY {
-            return Err(
-                EntryError::TooManyLocks(*num_locks, crate::limits::MAX_LOCKS_PER_ENTRY).into(),
-            );
-        }
-        // decode the ops
-        let (locks, ptr) = if *num_locks == 0 {
-            (Vec::default(), ptr)
-        } else {
-            let mut locks = Vec::with_capacity(*num_locks);
-            let mut p = ptr;
-            for _ in 0..*num_locks {
-                let (lock, ptr) = Script::try_decode_from(p)?;
-                locks.push(lock);
-                p = ptr;
-            }
-            (locks, p)
-        };
-        // decode the unlock script
-        let (unlock, ptr) = Script::try_decode_from(ptr)?;
-        // decode the proofs map
-        let (num_proofs, ptr) = Varuint::<usize>::try_decode_from(ptr)?;
-        if *num_proofs > crate::limits::MAX_PROOFS_PER_ENTRY {
-            return Err(EntryError::TooManyProofs(
-                *num_proofs,
-                crate::limits::MAX_PROOFS_PER_ENTRY,
-            )
-            .into());
-        }
-        let (proofs, ptr) = {
-            let mut proofs = BTreeMap::new();
-            let mut p = ptr;
-            for _ in 0..*num_proofs {
-                let (name_bytes, ptr) = Varbytes::try_decode_from(p)?;
-                let name = String::from_utf8(name_bytes.to_inner())?;
-                if name.is_empty() {
-                    return Err(EntryError::InvalidProofName.into());
-                }
-                let (proof_bytes, ptr) = Varbytes::try_decode_from(ptr)?;
-                let proof = proof_bytes.to_inner();
-                if proof.len() > crate::limits::MAX_PROOF_SIZE {
-                    return Err(EntryError::ProofTooLarge(
-                        proof.len(),
-                        crate::limits::MAX_PROOF_SIZE,
-                    )
-                    .into());
-                }
-                proofs.insert(name, proof);
-                p = ptr;
-            }
-            (proofs, p)
-        };
-
-        Ok((
-            Self {
-                version,
-                vlad,
-                prev,
-                lipmaa,
-                seqno,
-                ops,
-                locks,
-                unlock,
-                proofs,
-                cached_cid: OnceCell::new(),
-            },
-            ptr,
-        ))
+        crate::serde::multiformats::entry::parse(bytes)
     }
 }
 
-impl fmt::Debug for Entry {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "{:?} - #{}\n\t{}\n\t{}",
-            SIGIL,
-            self.seqno,
-            EncodedCid::new(Base::Base32Lower, self.cid()),
-            EncodedCid::new(Base::Base32Lower, self.prev())
-        )
+/// the framed lock container that follows one binding path, with the
+/// decoding rest
+///
+/// # Errors
+///
+/// Returns the decode error of the container, whose strict decode bounds
+/// its own slice inside the frame.
+pub(crate) fn container_of_frame(bytes: &[u8]) -> Result<(Multiproof, &[u8]), Error> {
+    let (frame, rest) = Varbytes::try_decode_from(bytes)?;
+    let inner = frame.to_inner();
+    let (lock, _) = Multiproof::try_decode_from(inner.as_slice())?;
+    Ok((lock, rest))
+}
+
+/// the varuint count of one capped wire section
+///
+/// The counts that enter the wire sit at or under the section caps in
+/// both wire directions, so the fallback never carries a real section.
+pub(crate) fn wire_count(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+/// the section length under one cap, or the count that exceeded it
+pub(crate) fn wire_len(count: u64, cap: usize) -> Result<usize, usize> {
+    let len = usize::try_from(count).map_err(|_| usize::MAX)?;
+    if len > cap {
+        return Err(len);
+    }
+    Ok(len)
+}
+
+/// the entry address digest of canonical entry bytes
+///
+/// The digest is the 64-octet blake3 output under the default build and
+/// the SHA2-512 digest under the `fips` build, so the address multihash
+/// carries the two multihash prefix octets and a 64-octet digest, 66
+/// bytes in total.
+///
+/// # Errors
+///
+/// Returns the multihash rejection of the builder.
+pub(crate) fn entry_address(canonical: &[u8]) -> Result<Multihash, multi_hash::Error> {
+    #[cfg(feature = "fips")]
+    {
+        let mut builder = MultihashBuilder::new(Codec::Sha2512)?;
+        builder.update(canonical);
+        builder.try_build()
+    }
+    #[cfg(not(feature = "fips"))]
+    {
+        let mut builder = MultihashBuilder::new(Codec::Blake3)?;
+        builder.update(canonical);
+        builder.output_len(ENTRY_ADDRESS_DIGEST_LEN);
+        builder.try_build()
     }
 }
 
-impl Default for Entry {
-    fn default() -> Self {
-        Builder::default()
-            .with_vlad(&Vlad::default())
-            .with_seqno(SeqNo::FIRST)
-            .with_unlock(&Script::default())
-            .try_build(|_| Ok(BTreeMap::new()))
-            .expect("hardcoded default entry components are valid")
-    }
+/// the entry CID of one entry-address multihash
+///
+/// The one canonical constructor of the entry address form: one CID
+/// version one whose target codec is the provenance-log-entry codec and
+/// whose hash is the given multihash.
+///
+/// # Errors
+///
+/// Returns the CID rejection of the builder.
+pub fn entry_cid(multihash: &Multihash) -> Result<Cid, Error> {
+    multi_cid::cid::Builder::new(Codec::Cidv1)
+        .with_target_codec(Codec::ProvenanceLogEntry)
+        .with_hash(multihash)
+        .try_build()
+        .map_err(Error::from)
 }
 
-struct Iter<'a> {
-    iter: std::slice::Iter<'static, &'static str>,
-    entry: &'a Entry,
+/// the content address of canonical entry bytes
+///
+/// The digest covers every field of the entry, including the proofs. The
+/// verification of the log recomputes addresses of the links through this
+/// rule.
+///
+/// # Errors
+///
+/// Returns the multihash rejection of the builder, and the CID rejection
+/// of the address form.
+pub fn canonical_address(canonical: &[u8]) -> Result<Cid, Error> {
+    entry_cid(&entry_address(canonical)?)
 }
 
-impl Iterator for Iter<'_> {
-    type Item = (Key, Value);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self.iter.next() {
-            Some(k) => {
-                let key = match Key::try_from(*k) {
-                    Ok(key) => key,
-                    Err(_) => return None,
-                };
-                self.entry.get_value(&key).map(|value| (key, value))
-            }
-            None => None,
-        }
+/// the entry link form, or a rejection
+///
+/// A link is either the null CID, or one CID whose version codec is the
+/// version one, whose target codec is the provenance-log-entry codec,
+/// and whose digest carries [`ENTRY_ADDRESS_DIGEST_LEN`] octets. The
+/// null CID of a genesis entry passes first, and every other CID rejects
+/// with the error of the field it fails.
+///
+/// # Errors
+///
+/// Returns [`EntryError::InvalidLinkVersion`], [`EntryError::InvalidLinkTargetCodec`],
+/// or [`EntryError::InvalidLinkDigest`] for the CID field the check rejects.
+pub(crate) fn check_link(cid: &Cid) -> Result<(), EntryError> {
+    if cid.is_null() {
+        return Ok(());
     }
+    if cid.codec() != Codec::Cidv1 {
+        return Err(EntryError::InvalidLinkVersion(cid.codec()));
+    }
+    if cid.target_codec != Codec::ProvenanceLogEntry {
+        return Err(EntryError::InvalidLinkTargetCodec(cid.target_codec));
+    }
+    if cid.hash.as_ref().len() != ENTRY_ADDRESS_DIGEST_LEN {
+        return Err(EntryError::InvalidLinkDigest(cid.hash.as_ref().len()));
+    }
+    Ok(())
 }
 
 impl Entry {
-    /// get an iterator over the keys and values
-    pub fn iter(&self) -> impl Iterator<Item = (Key, Value)> + '_ {
-        Iter {
-            iter: ENTRY_FIELDS.iter(),
-            entry: self,
-        }
+    /// the complete canonical wire of the entry, including the proofs
+    ///
+    /// The entry address digests these bytes.
+    #[must_use]
+    pub fn encode_canonical(&self) -> Vec<u8> {
+        self.encode_into()
     }
 
-    /// get the Entry's values by Key
-    pub fn get_value(&self, key: &Key) -> Option<Value> {
-        match key.as_str() {
-            "/entry/" => {
-                let mut e = self.clone();
-                e.proofs = BTreeMap::new();
-                Some(Value::Data(e.into()))
-            }
-            "/entry/version" => Some(Value::Data(Varuint(self.version.as_u64()).into())),
-            "/entry/vlad" => Some(Value::Data(self.vlad.clone().into())),
-            "/entry/prev" => Some(Value::Data(self.prev.clone().into())),
-            "/entry/lipmaa" => Some(Value::Data(self.lipmaa.clone().into())),
-            "/entry/seqno" => Some(Value::Data(Varuint(self.seqno.as_u64()).into())),
-            "/entry/ops" => {
-                let mut v = Vec::new();
-                v.append(&mut Varuint(self.ops.len()).into());
-                self.ops
-                    .iter()
-                    .for_each(|op| v.append(&mut op.clone().into()));
-                Some(Value::Data(v))
-            }
-            // Deferred: make this accessible via an iterator
-            //"/entry/locks" => Some(Value::Data(self.locks.clone().into())),
-            "/entry/unlock" => Some(Value::Data(self.unlock.clone().into())),
-            key if key.starts_with("/proofs/") => {
-                let name = &key["/proofs/".len()..];
-                self.proofs.get(name).map(|v| Value::Data(v.clone()))
-            }
-            _ => None,
-        }
+    /// the canonical wire with one proof dropped from the proofs map
+    ///
+    /// The `/entry` value of the reserve names is this wire with the
+    /// [`ENTRY_PROOF_NAME`] name dropped, so the entry proof commits to
+    /// the other proofs without committing to itself.
+    #[must_use]
+    pub fn encode_without_proof(&self, exclude: Option<&ProofName>) -> Vec<u8> {
+        crate::serde::multiformats::entry::encode_without_proof(self, exclude)
     }
 
-    /// Get the cid of the previous entry if there is one
-    pub fn prev(&self) -> Cid {
-        self.prev.clone()
+    /// the body fields of the entry, as the active form carries them
+    ///
+    /// The `/ctx/entry/body` value is this wire. It carries the version,
+    /// the VLAD, the links, the sequence number, the operations, and the
+    /// lock bindings. The possession challenges derive from these bytes,
+    /// so the challenges hash the bytes of the form.
+    #[must_use]
+    pub fn encode_body(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        crate::serde::multiformats::entry::encode_body_into(self, &mut out);
+        out
     }
 
-    /// Get the version of the entry
-    pub fn version(&self) -> Version {
+    /// the version of the entry
+    #[must_use]
+    pub const fn version(&self) -> Version {
         self.version
     }
 
-    /// Get the sequence number of the entry
-    pub fn seqno(&self) -> SeqNo {
+    /// the sequence number of the entry
+    #[must_use]
+    pub const fn seqno(&self) -> SeqNo {
         self.seqno
     }
 
-    /// Get the vlad for the whole p.log
-    pub fn vlad(&self) -> Vlad {
-        self.vlad.clone()
+    /// the canonical byte form of the VLAD of the log
+    #[must_use]
+    pub fn vlad_bytes(&self) -> Vec<u8> {
+        self.vlad.encode_into()
     }
 
-    /// get an iterator over the operations in the entry
-    pub fn ops(&self) -> impl Iterator<Item = &Op> {
-        self.ops.iter()
+    /// the CID of the previous link
+    ///
+    /// The null CID names the genesis link absence.
+    #[must_use]
+    pub const fn prev(&self) -> &Cid {
+        &self.prev
     }
 
-    /// get an iterator over the lock scripts
-    pub fn locks(&self) -> impl Iterator<Item = &Script> {
-        self.locks.iter()
+    /// the CID of the lipmaa link
+    #[must_use]
+    pub const fn lipmaa(&self) -> &Cid {
+        &self.lipmaa
     }
 
-    /// get the unlock script that proves who authored this entry
-    pub fn unlock(&self) -> &Script {
-        &self.unlock
+    /// the operations of the entry, in entry order
+    #[must_use]
+    pub fn ops(&self) -> &[Op] {
+        &self.ops
     }
 
-    /// get the cid of this entry
-    pub fn cid(&self) -> Cid {
-        self.cached_cid
-            .get_or_init(|| {
-                let mut v = Vec::new();
-                self.encode_into_buffer(&mut v);
-                let mut hash_builder = mh::Builder::new(Codec::Blake3)
-                    .expect("Blake3 is a hashing codec, a builder for it should always be created");
-                hash_builder.update(v.as_slice());
-                // Blake3 is an extendable-output codec in multi-hash 2.0 and requires an
-                // explicit digest length. Every stored entry hashed Blake3 to 32 bytes
-                // under multi-hash 1.1, so pinning 32 keeps the Cid bytes of stored
-                // entries byte-for-byte stable across the builder shape change.
-                hash_builder.output_len(32);
-                cid::Builder::new(Codec::Cidv1)
-                    .with_target_codec(Codec::DagCbor)
-                    .with_hash(
-                        &hash_builder
-                            .try_build()
-                            .expect("a Blake3 multihash with a 32 byte digest should always build"),
-                    )
-                    .try_build()
-                    .expect("CID building should never fail with valid hash and codec")
-            })
-            .clone()
+    /// the lock bindings of the entry, in ascending path order
+    ///
+    /// The list is the full binding set of the log after the entry, so
+    /// every list carries the binding at the root.
+    #[must_use]
+    pub fn locks(&self) -> &[LockBinding] {
+        &self.locks
     }
 
-    /// get the longest common branch context from the ops
-    pub fn context(&self) -> Key {
-        if self.ops.is_empty() {
-            Key::default()
-        } else {
-            // get the first branch - safe because we checked is_empty() above
-            let mut ctx = self
-                .ops
-                .first()
-                .expect("ops vector should not be empty after is_empty() check")
-                .clone()
-                .path()
-                .branch();
+    /// the proof data of one named proof
+    #[must_use]
+    pub fn proof(&self, name: &ProofName) -> Option<&[u8]> {
+        self.proofs.get(name).map(Vec::as_slice)
+    }
 
-            // got through the rest looking for the shortest one
-            for k in self.ops.iter() {
-                ctx = k.path().branch().longest_common_branch(&ctx);
-            }
-            ctx
+    /// the named proofs of the entry, in ascending name order
+    pub fn proofs(&self) -> impl Iterator<Item = (&ProofName, &[u8])> {
+        self.proofs
+            .iter()
+            .map(|(name, bytes)| (name, bytes.as_slice()))
+    }
+
+    /// the proof names of the entry, in ascending name order
+    pub fn proof_names(&self) -> impl Iterator<Item = &ProofName> {
+        self.proofs.keys()
+    }
+
+    /// the entry address of the complete canonical wire
+    #[must_use]
+    pub const fn address(&self) -> &Cid {
+        &self.address
+    }
+
+    /// whether the entry is the genesis entry of its log
+    ///
+    /// The genesis entry carries no previous link and the first sequence
+    /// number, so the null comparison reads the null CID.
+    #[must_use]
+    pub fn is_genesis(&self) -> bool {
+        self.seqno == SeqNo::FIRST && self.prev.is_null()
+    }
+
+    /// one staged entry for the runs of the build
+    ///
+    /// The staged entry carries the empty proofs map until the build adds
+    /// them, and the build recomputes the address when the entry is
+    /// complete.
+    pub(crate) fn staged(
+        version: Version,
+        vlad: Vlad,
+        prev: Cid,
+        lipmaa: Cid,
+        seqno: SeqNo,
+        ops: Vec<Op>,
+        locks: Vec<LockBinding>,
+    ) -> Self {
+        Self {
+            version,
+            vlad,
+            prev,
+            lipmaa,
+            seqno,
+            ops,
+            locks,
+            proofs: BTreeMap::new(),
+            address: Cid::null(),
         }
     }
 
-    /// go through the lock script from the previous entry and sort them in order of execution for
-    /// validating this Entry. This goes through the mutation operations in this Event, looking at
-    /// at the path for each op and building the valid set of lock scripts that govern all of teh
-    /// branches and leaves that are modified in the set of mutation operations.
-    pub fn sort_locks(&self, locks: &[Script]) -> Result<Vec<Script>, Error> {
-        let locks_in = locks.to_owned();
-        let mut locks_set: HashSet<Script> = HashSet::new();
+    /// add one named proof to a staged entry
+    pub(crate) fn insert_proof(&mut self, name: ProofName, proof_bytes: Vec<u8>) {
+        self.proofs.insert(name, proof_bytes);
+    }
 
-        let mut ops = match self.ops.len() {
-            0 => vec![Op::Noop(Key::try_from("/")?)],
-            _ => self.ops.clone(),
-        };
+    /// take the fields of a staged entry and seal it with the address
+    ///
+    /// The address digests the complete canonical wire, including the
+    /// proofs.
+    pub(crate) fn seal(mut self) -> Result<Self, Error> {
+        let canonical = self.encode_canonical();
+        self.address = canonical_address(&canonical)?;
+        Ok(self)
+    }
+}
 
-        if locks_in != self.locks {
-            ops.push(Op::Noop(Key::try_from("/")?));
-        }
+/// the canonical build inputs of one entry
+///
+/// The build runs, in order: the possession proof of every key-writing
+/// op, the runs of the governing bindings over the op and binding
+/// targets, and the authorization run of the binding at `/` over the
+/// entry, with the proof `entry`. The caller stages the operations first
+/// and computes the proposed state with those operations applied, because
+/// a run resolves the written keys against the proposed state.
+#[derive(Clone)]
+pub struct BuildInputs {
+    /// the new binding set: the full binding set of the log after the
+    /// entry, whose canonical form sorts by path and rejects one path
+    /// twice
+    pub bindings: Vec<LockBinding>,
+    /// the governing binding set: the `locks` list of the previous
+    /// entry, which every run of the entry reads
+    ///
+    /// A genesis entry passes an empty list, because the genesis lock of
+    /// the VLAD plays the binding role at `/` through
+    /// `authorization_lock`.
+    pub governing: Vec<LockBinding>,
+    /// the key handles of the key-writing ops, indexed by op position
+    ///
+    /// One handle per op position, with `None` for every op that writes
+    /// no key. A missing handle on a key-writing op rejects the build.
+    pub op_signers: Vec<Option<Vec<u8>>>,
+    /// the key handles of the governing binding holders, indexed by the
+    /// binding position of the governing list
+    ///
+    /// The run of governing binding `j` over one target signs with this
+    /// handle. A run whose handle is missing rejects the build.
+    pub change_signers: BTreeMap<usize, Vec<u8>>,
+    /// the authorization lock of the entry
+    ///
+    /// The lock of the binding at `/` of the governing list, or the
+    /// genesis lock of the VLAD on a genesis entry. The prover transcript
+    /// of the lock produces the entry proof.
+    pub authorization_lock: Multiproof,
+    /// the key handle the authorization prover signs with
+    ///
+    /// The handle binds the relative name `signer` of the prover
+    /// transcript.
+    pub authorization_signer: Vec<u8>,
+    /// whether the authorization is the genesis lock of the VLAD
+    pub genesis: bool,
+}
 
-        // Build set of applicable locks (O(ops × locks) instead of O(ops × locks × tmp))
-        for op in &ops {
-            for lock in &locks_in {
-                if lock.path().parent_of(&op.path()) {
-                    locks_set.insert(lock.clone());
-                }
-            }
-        }
-
-        // Preserve original order while filtering
-        let mut locks_out: Vec<Script> = locks_in
-            .into_iter()
-            .filter(|lock| locks_set.contains(lock))
-            .collect();
-
-        locks_out.sort();
-        Ok(locks_out)
+impl fmt::Debug for BuildInputs {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("BuildInputs")
+            .field("bindings", &self.bindings.len())
+            .field("governing", &self.governing.len())
+            .field("op_signers", &self.op_signers.len())
+            .field("change_signers", &self.change_signers.len())
+            .field("authorization_carried", &!self.genesis)
+            .field("genesis", &self.genesis)
+            .finish_non_exhaustive()
     }
 }
 
 /// Builder for Entry objects
 ///
-/// The `Builder` pattern ensures all required fields are present before constructing an `Entry`.
-/// It also handles the proof generation process, allowing you to sign or otherwise prove the
-/// entry's contents.
-///
-/// # Required Fields
-///
-/// - **vlad**: The log's VLAD identifier (set via `with_vlad`)
-/// - **unlock**: The unlock script (set via `with_unlock`)
-/// - **seqno**: Sequence number (optional, defaults to 0)
-///
-/// # Proof Generation
-///
-/// The `try_build` method takes a closure that receives a mutable reference to the entry
-/// (with all fields except `proof` populated) and must return a `Vec<u8>` containing the
-/// proof data:
-///
-/// ```rust,no_run
-/// # use provenance_log::{entry, SeqNo, Script};
-/// # use multi_vlad::Vlad;
-/// # use multi_key::Multikey;
-/// let vlad = Vlad::default();
-/// let signing_key = Multikey::default(); // Your signing key
-///
-/// let entry = entry::Builder::default()
-///     .with_vlad(&vlad)
-///     .with_seqno(SeqNo::FIRST)
-///     .with_unlock(&Script::default())
-///     .try_build(|entry| {
-///         // Serialize the entry
-///         let entry_bytes: Vec<u8> = entry.clone().into();
-///
-///         // Sign it and return named proofs
-///         // let signature = signing_key.sign(&entry_bytes)?;
-///         Ok(std::collections::BTreeMap::new()) // Return named proofs
-///     })
-///     .unwrap();
-/// ```
-///
-/// # Chaining Entries
-///
-/// To build a subsequent entry, use `Builder::from(&previous_entry)`:
-///
-/// ```rust,no_run
-/// # use provenance_log::{Entry, entry, Script};
-/// # let previous_entry = Entry::default();
-/// let next_entry = entry::Builder::from(&previous_entry)
-///     .with_unlock(&Script::default())
-///     .try_build(|_| Ok(std::collections::BTreeMap::new()))
-///     .unwrap();
-/// ```
-#[derive(Clone)]
+/// The builder carries the body fields of the entry. The build order runs
+/// in `Builder::try_build`: the possession proofs, the op and binding
+/// proof runs, and the entry-authorization run over the entry that
+/// carries every other proof.
+#[derive(Debug, Default)]
 pub struct Builder {
-    version: Version,
+    version: Option<Version>,
     vlad: Option<Vlad>,
     prev: Option<Cid>,
     lipmaa: Option<Cid>,
     seqno: Option<SeqNo>,
     ops: Vec<Op>,
-    locks: Vec<Script>,
-    unlock: Option<Script>,
-}
-
-impl Default for Builder {
-    fn default() -> Self {
-        Self {
-            version: Version::CURRENT,
-            vlad: None,
-            prev: None,
-            lipmaa: None,
-            seqno: None,
-            ops: Vec::default(),
-            locks: Vec::default(),
-            unlock: None,
-        }
-    }
-}
-
-// this initializes a builder for the next entry after this one
-impl From<&Entry> for Builder {
-    fn from(entry: &Entry) -> Self {
-        Self {
-            version: Version::CURRENT,
-            vlad: Some(entry.vlad()),
-            prev: Some(entry.cid()),
-            lipmaa: None,
-            seqno: Some(entry.seqno().next()),
-            ops: Vec::default(),
-            locks: entry.locks.clone(),
-            unlock: None,
-        }
-    }
 }
 
 impl Builder {
-    /// Set the version
+    /// Start a builder with the default staged fields
     ///
-    /// The version demands the script kind the entry carries: version 2
-    /// (`Version::CURRENT`) demands WASM components and version 1
-    /// (`Version::LEGACY`) demands core modules. [`Self::try_build`] rejects
-    /// unsupported versions and detectable script-kind mismatches.
+    /// The VLAD stays required through `Builder::try_build`, every other
+    /// field keeps its default: the current version, the null links, the
+    /// first sequence number, and no operations.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the wire version of the entry
+    #[must_use]
     pub fn with_version(mut self, version: Version) -> Self {
-        self.version = version;
+        self.version = Some(version);
         self
     }
 
-    /// Set the Vlad
+    /// Set the VLAD of the log
+    #[must_use]
     pub fn with_vlad(mut self, vlad: &Vlad) -> Self {
         self.vlad = Some(vlad.clone());
         self
     }
 
-    /// Set the prev Cid
-    pub fn with_prev(mut self, cid: &Cid) -> Self {
-        self.prev = Some(cid.clone());
+    /// Set the previous link
+    #[must_use]
+    pub fn with_prev(mut self, prev: &Cid) -> Self {
+        self.prev = Some(prev.clone());
         self
     }
 
-    /// Set the sequence number
-    pub fn with_seqno(mut self, seqno: SeqNo) -> Self {
-        self.seqno = Some(seqno);
-        self
-    }
-
-    /// Set the lipmaa Cid
+    /// Set the lipmaa link
+    #[must_use]
     pub fn with_lipmaa(mut self, lipmaa: &Cid) -> Self {
         self.lipmaa = Some(lipmaa.clone());
         self
     }
 
-    /// Set the ops
-    pub fn with_ops(mut self, ops: &[Op]) -> Self {
-        ops.clone_into(&mut self.ops);
+    /// Set the sequence number
+    #[must_use]
+    pub fn with_seqno(mut self, seqno: &SeqNo) -> Self {
+        self.seqno = Some(*seqno);
         self
     }
 
-    /// Add an op
-    pub fn add_op(mut self, op: &Op) -> Self {
+    /// Append one operation, in entry order
+    #[must_use]
+    pub fn with_op(mut self, op: &Op) -> Self {
         self.ops.push(op.clone());
         self
     }
 
-    /// Set the lock scripts
-    pub fn with_locks(mut self, locks: &[Script]) -> Self {
-        locks.clone_into(&mut self.locks);
+    /// Set the operations, in entry order
+    #[must_use]
+    pub fn with_ops(mut self, ops: &[Op]) -> Self {
+        self.ops = ops.to_vec();
         self
     }
 
-    /// Set the lock script
-    pub fn add_lock(mut self, script: &Script) -> Self {
-        self.locks.push(script.clone());
-        self
-    }
-
-    /// Set the unlock script
-    pub fn with_unlock(mut self, unlock: &Script) -> Self {
-        self.unlock = Some(unlock.clone());
-        self
-    }
-
-    /// Build the Entry from the provided data and then call the `gen_proofs`
-    /// closure to generate named proofs (signatures, ZK proofs, etc.)
-    pub fn try_build<F>(&self, mut gen_proofs: F) -> Result<Entry, Error>
+    /// Build the entry in the canonical build order
+    ///
+    /// The build stages the body, runs the possession proof of every
+    /// key-writing op, runs the governing bindings over the op and
+    /// binding targets, and runs the authorization prover last over the
+    /// entry that carries every other proof, so the entry proof commits
+    /// to every other proof. The build then seals the complete entry with
+    /// its address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EntryError::MissingVlad`] when no VLAD is staged, the
+    /// entry cap errors when a staged section exceeds its cap, the
+    /// canonical binding list errors, the keys-rule rejections of the
+    /// staged operations, and the evaluation errors of the prover runs
+    /// through [`Error::Eval`].
+    pub fn try_build<C>(
+        self,
+        committed: &Kvp,
+        proposed: &Kvp,
+        provider: &C,
+        inputs: &BuildInputs,
+    ) -> Result<Entry, Error>
     where
-        F: FnMut(&mut Entry) -> Result<BTreeMap<String, Vec<u8>>, Error>,
+        C: CryptoProvider,
+        C::Check: PassDetailled,
     {
-        let version = self.version;
+        // resolve the staged body fields
+        let version = self.version.unwrap_or(Version::CURRENT);
         if !version.is_supported() {
             return Err(EntryError::InvalidVersion(version.as_u64() as usize).into());
         }
-        let vlad = self.vlad.clone().ok_or(EntryError::MissingVlad)?;
-        let prev = self.prev.clone().unwrap_or_else(Cid::null);
+        let vlad = self.vlad.ok_or(EntryError::MissingVlad)?;
         let seqno = self.seqno.unwrap_or(SeqNo::FIRST);
-        let lipmaa = if seqno.is_lipmaa() {
-            self.lipmaa.clone().ok_or(EntryError::MissingLipmaaLink)?
-        } else {
-            Cid::null()
-        };
-        let unlock = self.unlock.clone().ok_or(EntryError::MissingUnlockScript)?;
-
-        // first construct an entry with every field except the proofs
-        let mut entry = Entry {
-            version,
-            vlad,
-            prev,
-            seqno,
-            lipmaa,
-            ops: self.ops.clone(),
-            locks: self.locks.clone(),
-            unlock,
-            proofs: BTreeMap::new(),
-            cached_cid: OnceCell::new(),
-        };
-
-        // an entry carries the script kind its version demands: reject the
-        // unlock script and every lock script whose detected kind mismatches;
-        // undetectable payloads pass and fail later, exactly as today
-        let mut scripts = std::iter::once(&entry.unlock).chain(entry.locks.iter());
-        if let Some((expected, actual)) =
-            scripts.find_map(|script| carried_script_violation(version, script))
-        {
-            return Err(EntryError::WrongScriptKind { expected, actual }.into());
+        let prev = self.prev.unwrap_or_else(Cid::null);
+        let lipmaa = self.lipmaa.unwrap_or_else(Cid::null);
+        if self.ops.len() > MAX_OPS_PER_ENTRY {
+            return Err(EntryError::TooManyOps(self.ops.len(), MAX_OPS_PER_ENTRY).into());
         }
+        if inputs.bindings.len() > MAX_LOCKS_PER_ENTRY {
+            return Err(
+                EntryError::TooManyLocks(inputs.bindings.len(), MAX_LOCKS_PER_ENTRY).into(),
+            );
+        }
+        // the keys rule holds over the staged operations
+        let ops = self.ops;
+        proposal::check_keys_rule(&ops)?;
+        // the canonical binding list: one binding per path, ascending
+        let bindings = LockBinding::canonical(inputs.bindings.clone())?;
+        // stage the body, with the empty proofs map
+        let mut staged = Entry::staged(version, vlad, prev, lipmaa, seqno, ops.clone(), bindings);
+        // the body the possession challenges derive from never changes
+        // after the staging, because the body carries no proof
+        let body = staged.encode_body();
+        // every run starts from the empty stack the run owns: the
+        // interpreter replaces the caller stack with an empty one
+        let mut stack = Stack::new();
+        // run the possession proof of every key publication, in op order
+        for (index, op) in ops.iter().enumerate() {
+            if proposal::key_publication(op).is_none() {
+                continue;
+            }
+            let Some(handle) = inputs.op_signers.get(index).and_then(Option::as_ref) else {
+                return Err(crate::context::EvalError::UnresolvedReference {
+                    name: String::from("signer"),
+                }
+                .into());
+            };
+            let challenge = provider::possession_challenge(&body, index)?;
+            let proof_bytes = provider
+                .prove_possession(provider::POSSESSION_CONTEXT, &challenge, handle)
+                .map_err(|error| crate::context::EvalError::Provider {
+                    source: Box::new(error),
+                })?;
+            staged.insert_proof(ProofName::op_possession(index), proof_bytes);
+        }
+        // run the governing bindings over the op and binding targets
+        for run in proposal::required_runs(staged.ops(), &inputs.governing, staged.locks()) {
+            let signer = inputs.change_signers.get(&run.binding).cloned();
+            let op = run.op.and_then(|index| staged.ops().get(index));
+            let context = crate::context::BindingContext::new(
+                &mut stack,
+                committed,
+                proposed,
+                &staged,
+                inputs.governing[run.binding].lock(),
+                run.name.clone(),
+                op,
+                provider,
+                multi_transcript::TranscriptRole::Prover,
+                signer,
+            )?;
+            let proof_bytes = proof_of(context)?;
+            staged.insert_proof(run.name, proof_bytes);
+        }
+        // run the authorization prover last, over the entry that carries
+        // every other proof
+        let signer = Some(inputs.authorization_signer.clone());
+        let outcome = if inputs.genesis {
+            let vlad_multisig = proposal::vlad_multisig_bytes(&staged.vlad_bytes())?;
+            crate::context::GenesisContext::new(
+                &mut stack,
+                committed,
+                proposed,
+                &staged,
+                &inputs.authorization_lock,
+                vlad_multisig,
+                provider,
+                multi_transcript::TranscriptRole::Prover,
+                signer,
+            )?
+            .evaluate()
+        } else {
+            crate::context::EntryContext::new(
+                &mut stack,
+                committed,
+                proposed,
+                &staged,
+                &inputs.authorization_lock,
+                provider,
+                multi_transcript::TranscriptRole::Prover,
+                signer,
+            )?
+            .evaluate()
+        };
+        let proof_bytes = proof_bytes_of(outcome)?;
+        staged.insert_proof(ProofName::entry(), proof_bytes);
+        // seal the complete entry with its address
+        staged.seal()
+    }
+}
 
-        // call the gen_proofs closure to create and store the proof data
-        entry.proofs = gen_proofs(&mut entry)?;
+/// the proof byte string of one prover run outcome
+fn proof_bytes_of(
+    outcome: Result<crate::context::EvalOutcome, crate::context::EvalError>,
+) -> Result<Vec<u8>, Error> {
+    match outcome? {
+        crate::context::EvalOutcome::Proof(bytes) => Ok(bytes),
+        crate::context::EvalOutcome::Verified(_) => {
+            Err(crate::context::EvalError::ProofData.into())
+        }
+    }
+}
 
-        Ok(entry)
+/// run one context of the engine to its proof byte string
+fn proof_of<X>(mut context: X) -> Result<Vec<u8>, crate::context::EvalError>
+where
+    X: Context<crate::engine::PlogEngine, Name = String, Value = Vec<u8>>,
+{
+    match context.evaluate()? {
+        crate::context::EvalOutcome::Proof(bytes) => Ok(bytes),
+        crate::context::EvalOutcome::Verified(_) => Err(crate::context::EvalError::ProofData),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{script, Value};
-    use multi_key::EncodedMultikey;
-    use multi_vlad::vlad;
+    use super::wire_count;
+    use super::{
+        BuildInputs, Builder, ENTRY_ADDRESS_DIGEST_LEN, ENTRY_PROOF_NAME, Entry, canonical_address,
+        check_link,
+    };
+    use crate::error::{EntryError, Error};
+    use crate::key::Key;
+    use crate::lock::{LockBinding, ProofName};
+    use crate::pairs::Kvp;
+    use crate::proof::{Family, Multiproof, Purpose};
+    use crate::transcripts::ENTRY_AUTHORIZATION_LOCK;
+    use crate::types::{SeqNo, Version};
+    use core::fmt;
+    use multi_cid::Cid;
+    use multi_codec::Codec;
+    use multi_hash::Builder as MultihashBuilder;
+    use multi_proof::{CryptoProvider, MpcithInputs, PublicValue, Verdict};
+    use multi_trait::Null as _;
+    use multi_trait::TryDecodeFrom;
+    use multi_trait::{EncodeInto, EncodeIntoBuffer};
+    use multi_util::CodecInfo as _;
+    use multi_vlad::Vlad;
 
-    #[test]
-    fn test_builder() {
-        let vlad = Vlad::default();
-        let script = Script::default();
-        let op = Op::default();
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&script)
-            .add_op(&op)
-            .add_op(&op)
-            .add_op(&op)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
+    /// the error of the null provider
+    #[derive(Debug)]
+    struct NullError;
 
-        assert_eq!(entry.seqno(), SeqNo::FIRST);
-        for op in entry.ops() {
-            assert_eq!(Op::default(), op.clone());
-        }
-        assert_eq!(format!("{}", entry.context()), "/".to_string());
-    }
-
-    #[test]
-    fn test_builder_next() {
-        let vlad = Vlad::default();
-        let script = Script::default();
-        let op = Op::default();
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&script)
-            .add_op(&op)
-            .add_op(&op)
-            .add_op(&op)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        assert_eq!(entry.seqno(), SeqNo::FIRST);
-        for op in entry.ops() {
-            assert_eq!(Op::default(), op.clone());
-        }
-        assert_eq!(format!("{}", entry.context()), "/".to_string());
-
-        let entry2 = Builder::from(&entry)
-            .with_unlock(&script)
-            .add_op(&op)
-            .add_op(&op)
-            .add_op(&op)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-        assert_eq!(entry2.seqno(), SeqNo::new(1));
-        for op in entry2.ops() {
-            assert_eq!(Op::default(), op.clone());
-        }
-        assert_eq!(format!("{}", entry2.context()), "/".to_string());
-    }
-
-    #[test]
-    fn test_entry_iter() {
-        let vlad = Vlad::default();
-        let script = Script::default();
-        let op = Op::default();
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&script)
-            .add_op(&op)
-            .add_op(&op)
-            .add_op(&op)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        assert_eq!(entry.seqno(), SeqNo::FIRST);
-        for op in entry.ops() {
-            assert_eq!(Op::default(), op.clone());
-        }
-        assert_eq!(format!("{}", entry.context()), "/".to_string());
-
-        for (key, _value) in entry.iter() {
-            assert!(ENTRY_FIELDS.contains(&key.as_str()));
+    impl fmt::Display for NullError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "the null provider does no work")
         }
     }
 
-    #[test]
-    fn test_sort_locks_change_lock_order() {
-        let vlad = Vlad::default();
-        let script = Script::default();
-        let mut hash_builder = mh::Builder::new(Codec::Sha2256)
-            .expect("SHA2-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"for great justice");
-        let cid1 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let mut hash_builder = mh::Builder::new(Codec::Sha3256)
-            .expect("SHA3-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"move every zig");
-        let cid2 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let locks_in1: Vec<Script> = vec![
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid2)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/foo").unwrap())
-                .try_build()
-                .unwrap(),
-        ];
+    impl std::error::Error for NullError {}
 
-        // these are the same as above just in a different order which is significant
-        let locks_in2: Vec<Script> = vec![
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid2)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/foo").unwrap())
-                .try_build()
-                .unwrap(),
-        ];
+    /// the check verdict of the null provider, always failed
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct NullVerdict;
 
-        let ops: Vec<Op> = vec![
-            Op::Noop(Key::try_from("/foo").unwrap()),
-            Op::Update(Key::try_from("/bar/baz").unwrap(), Value::default()),
-            Op::Delete(Key::try_from("/bob/babe/boo").unwrap()),
-        ];
-
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&script)
-            .with_locks(&locks_in2) // same locks, different order
-            .with_ops(&ops)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        // sorting/filtering the locks from the previous event. in this case they are the same
-        // locks but in a different order.
-        let locks_out = entry.sort_locks(&locks_in1).unwrap();
-        assert_eq!(
-            locks_out[0],
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn test_sort_locks_no_ops() {
-        let vlad = Vlad::default();
-        let script = Script::default();
-        let mut hash_builder = mh::Builder::new(Codec::Sha2256)
-            .expect("SHA2-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"for great justice");
-        let cid1 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let mut hash_builder = mh::Builder::new(Codec::Sha3256)
-            .expect("SHA3-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"move every zig");
-        let cid2 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let locks_in: Vec<Script> = vec![
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid2)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/foo").unwrap())
-                .try_build()
-                .unwrap(),
-        ];
-
-        let ops: Vec<Op> = vec![];
-
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&script)
-            .with_ops(&ops)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        let locks_out = entry.sort_locks(&locks_in).unwrap();
-        assert_eq!(
-            locks_out,
-            vec![script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),]
-        );
-    }
-
-    #[test]
-    fn test_sort_locks() {
-        let vlad = Vlad::default();
-        let script = Script::default();
-        let mut hash_builder = mh::Builder::new(Codec::Sha2256)
-            .expect("SHA2-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"for great justice");
-        let cid1 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let mut hash_builder = mh::Builder::new(Codec::Sha3256)
-            .expect("SHA3-256 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"move every zig");
-        let cid2 = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-        let locks_in: Vec<Script> = vec![
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid2)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/foo").unwrap())
-                .try_build()
-                .unwrap(),
-        ];
-
-        let ops: Vec<Op> = vec![
-            Op::Noop(Key::try_from("/foo").unwrap()),
-            Op::Update(Key::try_from("/bar/baz").unwrap(), Value::default()),
-            Op::Delete(Key::try_from("/bob/babe/boo").unwrap()),
-        ];
-
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .with_unlock(&script)
-            .with_ops(&ops)
-            .try_build(|_| Ok(BTreeMap::new()))
-            .unwrap();
-
-        let locks_out = entry.sort_locks(&locks_in).unwrap();
-        assert_eq!(
-            locks_out[0],
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::default())
-                .try_build()
-                .unwrap(),
-        );
-        assert_eq!(
-            locks_out[1],
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap()
-        );
-        assert_eq!(
-            locks_out[2],
-            script::Builder::from_code_cid(&cid2)
-                .with_path(&Key::try_from("/bar/").unwrap())
-                .try_build()
-                .unwrap(),
-        );
-
-        assert_eq!(
-            locks_out[3],
-            script::Builder::from_code_cid(&cid1)
-                .with_path(&Key::try_from("/foo").unwrap())
-                .try_build()
-                .unwrap(),
-        );
-    }
-    #[test]
-    fn test_preimage() {
-        // Create a signing key for the VLAD
-        let signing_key = EncodedMultikey::try_from(
-            "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-        ).unwrap().to_inner();
-        let wasm_bytes: Vec<u8> = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-
-        let vlad = vlad::Builder::default()
-            .with_signing_key(&signing_key)
-            .with_message(&wasm_bytes)
-            .try_build()
-            .unwrap();
-
-        // build a cid for Script::Cid
-        let mut hash_builder = mh::Builder::new(Codec::Sha3512)
-            .expect("SHA3-512 is a hashing codec, a builder for it should always be created");
-        hash_builder.update(b"for great justice, move every zig!");
-        let cid = cid::Builder::new(Codec::Cidv1)
-            .with_target_codec(Codec::DagCbor)
-            .with_hash(&hash_builder.try_build().unwrap())
-            .try_build()
-            .unwrap();
-
-        let script = Script::Cid(Key::default(), cid);
-        let op = Op::Update("/move".try_into().unwrap(), Value::Str("zig!".into()));
-        let entry = Builder::default()
-            .with_vlad(&vlad)
-            .add_lock(&script)
-            .with_unlock(&script)
-            .add_op(&op)
-            .try_build(|e| {
-                let vlad_bytes: Vec<u8> = e.vlad.clone().into();
-                let mut proofs = BTreeMap::new();
-                proofs.insert("primary".to_string(), vlad_bytes);
-                Ok(proofs)
-            })
-            .unwrap();
-
-        assert_eq!(entry.seqno(), SeqNo::FIRST);
-        for op in entry.ops() {
-            assert_eq!(
-                Op::Update("/move".try_into().unwrap(), Value::Str("zig!".into())),
-                op.clone()
-            );
+    impl Verdict for NullVerdict {
+        fn passed(&self) -> bool {
+            false
         }
-        // The proof is the VLAD bytes (used as preimage for Script::Cid verification)
-        let vlad_bytes: Vec<u8> = vlad.clone().into();
-        assert_eq!(entry.proofs.get("primary").unwrap(), &vlad_bytes);
-        assert_eq!(format!("{}", entry.context()), "/".to_string());
+    }
+
+    impl crate::provider::PassDetailled for NullVerdict {
+        fn pass_detail(&self) -> Option<&crate::provider::PassDetail> {
+            None
+        }
+    }
+
+    /// the provider that does no work
+    ///
+    /// The provider of the build only signs, so the null provider returns
+    /// one fixed byte string from `sign` and fails every check.
+    #[derive(Default)]
+    struct NullProvider;
+
+    impl CryptoProvider for NullProvider {
+        type Check = NullVerdict;
+        type Error = NullError;
+
+        fn hash(&self, data: &[u8], _codec: &[u8]) -> Result<Vec<u8>, Self::Error> {
+            Ok(data.to_vec())
+        }
+
+        fn sign(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok([0xaa, 0xbb].to_vec())
+        }
+
+        fn encapsulate(
+            &self,
+            _plaintext: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok(Vec::new())
+        }
+
+        fn check_decapsulate(
+            &self,
+            _sealed: &[u8],
+            _expected: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NullVerdict)
+        }
+
+        fn check_combined_signature(
+            &self,
+            _signature: &[u8],
+            _expected_msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NullVerdict)
+        }
+
+        fn check_detached_signature(
+            &self,
+            _context: &[u8],
+            _signature: &[u8],
+            _msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NullVerdict)
+        }
+
+        fn check_preimage(
+            &self,
+            _preimage: &[u8],
+            _digest: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NullVerdict)
+        }
+
+        fn check_mpcith(&self, _inputs: &MpcithInputs) -> Result<Self::Check, Self::Error> {
+            Ok(NullVerdict)
+        }
+
+        fn prove_possession(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Err(NullError)
+        }
+
+        fn check_possession(
+            &self,
+            _context: &[u8],
+            _proof: &[u8],
+            _message: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Err(NullError)
+        }
+    }
+
+    /// the container of one plain test lock, for the binding tests
+    fn test_lock() -> Multiproof {
+        multi_proof::Builder::<Purpose, Family, crate::engine::PlogEngine>::engine(
+            Purpose::EventAuthorization,
+            Family::Signature,
+        )
+        .public_values(vec![
+            PublicValue::Bytes(b"one".to_vec()),
+            PublicValue::Bytes(b"two".to_vec()),
+        ])
+        .verifier(vec![
+            crate::engine::LockInstruction::Push(multi_transcript::ValueIndex::new(0)),
+            crate::engine::LockInstruction::Push(multi_transcript::ValueIndex::new(1)),
+            crate::engine::LockInstruction::CheckEqVerify,
+        ])
+        .try_build()
+        .expect("the test lock compiles")
+    }
+
+    /// one entry built under the null provider, with no ops and the
+    /// bindings the test stages
+    fn test_entry(bindings: Vec<LockBinding>) -> Result<Entry, Error> {
+        Builder::default()
+            .with_vlad(&Vlad::default())
+            .with_seqno(&SeqNo::FIRST)
+            .try_build(
+                &Kvp::new(),
+                &Kvp::new(),
+                &NullProvider,
+                &BuildInputs {
+                    bindings,
+                    governing: Vec::new(),
+                    op_signers: Vec::new(),
+                    change_signers: std::collections::BTreeMap::new(),
+                    authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+                    authorization_signer: vec![7u8; 8],
+                    genesis: false,
+                },
+            )
+    }
+
+    /// the wire of one entry the test hand-builds, with the binding
+    /// and proof sections the test names
+    fn hand_wire(
+        version: u64,
+        bindings: &[(&str, Multiproof)],
+        proofs: &[(&str, &[u8])],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        // the sigil and the version
+        u64::from(Codec::ProvenanceLogEntry).encode_into_buffer(&mut out);
+        version.encode_into_buffer(&mut out);
+        // the vlad and the null links
+        out.extend(Vlad::default().encode_into());
+        let null: Vec<u8> = Cid::null().encode_into();
+        out.extend_from_slice(&null);
+        out.extend_from_slice(&null);
+        // the seqno and the empty ops
+        SeqNo::FIRST.as_u64().encode_into_buffer(&mut out);
+        wire_count(0).encode_into_buffer(&mut out);
+        // the bindings, in the order the test carries
+        wire_count(bindings.len()).encode_into_buffer(&mut out);
+        for (path, lock) in bindings {
+            let path = Key::try_from(*path).expect("the test path builds");
+            path.encode_into_buffer(&mut out);
+            let container = lock.encode();
+            wire_count(container.len()).encode_into_buffer(&mut out);
+            out.extend_from_slice(&container);
+        }
+        // the proofs, in the order the test carries
+        wire_count(proofs.len()).encode_into_buffer(&mut out);
+        for (name, proof_bytes) in proofs {
+            wire_count(name.len()).encode_into_buffer(&mut out);
+            out.extend_from_slice(name.as_bytes());
+            wire_count(proof_bytes.len()).encode_into_buffer(&mut out);
+            out.extend_from_slice(proof_bytes);
+        }
+        out
+    }
+
+    /// a built entry carries the entry proof and the address of its
+    /// complete canonical wire
+    #[test]
+    fn test_build_carries_the_locks_and_the_address() {
+        let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
+        assert_eq!(entry.locks().len(), 0);
+        assert_eq!(entry.proof(&ProofName::entry()), Some(&[0xaa, 0xbb][..]));
+        assert_eq!(entry.ops().len(), 0);
+        assert!(entry.proof(&ProofName::op_possession(0)).is_none());
+        // the entry address covers every field, including the proofs
+        let address = canonical_address(&entry.encode_canonical())
+            .expect("the address of a built entry digests");
+        assert_eq!(*entry.address(), address);
+    }
+
+    /// a built entry carries the binding list in ascending path order,
+    /// and the wire form frames the path and the container
+    #[test]
+    fn test_build_carries_the_binding_list() {
+        let binding = LockBinding::new(
+            Key::try_from("/keys/").expect("the path builds"),
+            test_lock(),
+        )
+        .expect("the binding builds");
+        let entry = test_entry(vec![
+            LockBinding::new(Key::default(), (*ENTRY_AUTHORIZATION_LOCK).clone())
+                .expect("the root binding builds"),
+            binding,
+        ])
+        .expect("the build stages the binding list");
+        assert_eq!(entry.locks().len(), 2);
+        assert_eq!(entry.locks()[0].path(), &Key::default());
+        assert_eq!(
+            entry.locks()[1].path(),
+            &Key::try_from("/keys/").expect("the keys folder builds")
+        );
+        // the canonical wire decodes back to the same entry
+        let wire = entry.encode_canonical();
+        let (decoded, rest) = Entry::try_decode_from(&wire).expect("the wire decodes");
+        assert_eq!(rest.len(), 0);
+        assert_eq!(decoded, entry);
+    }
+
+    /// the composable encodings of one entry compose
+    /// the body is a prefix of the canonical wire, and the proofs
+    /// section of the /entry value holds no entry proof
+    #[test]
+    fn test_composable_encodings() {
+        let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
+        let canonical = entry.encode_canonical();
+        let without = entry.encode_without_proof(Some(&ProofName::entry()));
+        let body = entry.encode_body();
+        // the body is a prefix of both, and the proofs section of the
+        // /entry value holds no entry proof
+        assert_eq!(&canonical[..body.len()], &body[..]);
+        assert_eq!(&without[..body.len()], &body[..]);
+        // the entry proof contributes the count varuint, the name
+        // varuint, the name, the data varuint, and the data
+        assert_eq!(canonical.len(), body.len() + 10);
+        assert_eq!(without.len(), body.len() + 1);
+    }
+
+    /// one entry round-trips through the wire
+    #[test]
+    fn test_wire_round_trip() {
+        let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
+        let wire = entry.encode_canonical();
+        let (decoded, rest) = Entry::try_decode_from(&wire).expect("the wire decodes");
+        assert_eq!(rest.len(), 0);
+        assert_eq!(decoded, entry);
+        assert_eq!(decoded.encode_canonical(), wire);
+    }
+
+    /// the proofs map encodes in ascending name order for any insert
+    /// order
+    #[test]
+    fn test_sorted_proofs_encodings() {
+        // one staged entry builds its proofs in one insert order...
+        let mut entry = Entry::staged(
+            Version::CURRENT,
+            Vlad::default(),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::FIRST,
+            Vec::new(),
+            Vec::new(),
+        );
+        entry.insert_proof(ProofName::entry(), Vec::new());
+        entry.insert_proof(ProofName::op_possession(0), Vec::new());
+        entry.insert_proof(ProofName::op_lock(0, 1), Vec::new());
+        let one = entry.seal().expect("the sealed entry digests");
+        // ...and its double builds them in the reverse order
+        let mut double = Entry::staged(
+            Version::CURRENT,
+            Vlad::default(),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::FIRST,
+            Vec::new(),
+            Vec::new(),
+        );
+        double.insert_proof(ProofName::op_lock(0, 1), Vec::new());
+        double.insert_proof(ProofName::op_possession(0), Vec::new());
+        double.insert_proof(ProofName::entry(), Vec::new());
+        let double = double.seal().expect("the sealed entry digests");
+        // both encode the same canonical bytes in ascending name order
+        assert_eq!(one.encode_canonical(), double.encode_canonical());
+        let names: Vec<String> = one
+            .proof_names()
+            .map(|name| String::from(name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ProofName::entry().to_string(),
+                ProofName::op_lock(0, 1).to_string(),
+                ProofName::op_possession(0).to_string(),
+            ]
+        );
+        assert_eq!(
+            one.proofs()
+                .map(|(name, _)| String::from(name.as_str()))
+                .collect::<Vec<String>>(),
+            names
+        );
+    }
+
+    /// the wire of the current version model rejects an earlier version
+    /// the version 4 wire rejects
+    #[test]
+    fn test_version_4_wire_rejects() {
+        let wire = hand_wire(4, &[], &[]);
+        let why = Entry::try_from(&wire[..]).expect_err("the version 4 wire rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::InvalidVersion(4))),
+            "the version 4 wire rejects: {why:?}"
+        );
+    }
+
+    /// the binding list of the wire rejects a descent and a duplicate
+    /// path
+    /// the binding list of the wire rejects a descent and a duplicate
+    /// path
+    #[test]
+    fn test_unsorted_and_duplicate_bindings_reject() {
+        let lock = test_lock();
+        // one descent, which the ascending order rejects
+        let wire = hand_wire(
+            6,
+            &[("/keys/b", lock.clone()), ("/keys/a", lock.clone())],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the descending list rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::UnsortedBindings)),
+            "the descending list rejects: {why:?}"
+        );
+        // one repeated path, which the same order check rejects
+        let wire = hand_wire(
+            6,
+            &[("/keys/a", lock.clone()), ("/keys/a", lock.clone())],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the repeated path rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::UnsortedBindings)),
+            "the repeated path rejects: {why:?}"
+        );
+    }
+
+    /// the binding list of the wire rejects a binding on a reserved path
+    /// the binding list of the wire rejects a binding on a reserved path
+    #[test]
+    fn test_reserved_binding_path_rejects() {
+        let lock = test_lock();
+        for path in ["/version/one", "/ctx/one", "/ops/0"] {
+            let wire = hand_wire(6, &[(path, lock.clone())], &[]);
+            let why = Entry::try_from(&wire[..]).expect_err("the reserved path rejects");
+            let Error::Entry(EntryError::ReservedBindingPath { path: reserved }) = why else {
+                panic!("the reserved path rejects with its own error: {why:?}");
+            };
+            assert_eq!(reserved, *path);
+        }
+    }
+
+    /// the proof names of the wire reject a name outside the proof-name
+    /// forms, and an index outside the entry
+    #[test]
+    fn test_proof_name_forms_and_ranges_reject() {
+        let lock = test_lock();
+        // a leading zero names no form
+        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("bind/01/lock/0", b"")]);
+        let why = Entry::try_from(&wire[..]).expect_err("the leading zero rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::InvalidProofName)),
+            "the leading zero rejects: {why:?}"
+        );
+        // an unknown form rejects
+        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("keys/primary", b"")]);
+        let why = Entry::try_from(&wire[..]).expect_err("the unknown form rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::InvalidProofName)),
+            "the unknown form rejects: {why:?}"
+        );
+        // a possession name of an op outside the entry rejects
+        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("op/7/possession", b"")]);
+        let why = Entry::try_from(&wire[..]).expect_err("the op index rejects");
+        let Error::Entry(EntryError::ProofIndexOutOfRange { name }) = why else {
+            panic!("the op index rejects with its own error: {why:?}");
+        };
+        assert_eq!(name, "op/7/possession");
+        // a bind index outside the bindings rejects
+        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("bind/1/lock/0", b"")]);
+        let why = Entry::try_from(&wire[..]).expect_err("the bind index rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::ProofIndexOutOfRange { .. })),
+            "the bind index rejects: {why:?}"
+        );
+    }
+
+    /// the proofs map of the wire rejects a descent and a repeat in the
+    /// name order
+    #[test]
+    fn test_unordered_proofs_reject() {
+        let lock = test_lock();
+        // one descent: entry names sort before the bind names
+        let wire = hand_wire(
+            6,
+            &[("/keys/", lock.clone())],
+            &[
+                (ProofName::entry().as_str(), b""),
+                (ProofName::bind_lock(0, 0).as_str(), b""),
+            ],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the descending names reject");
+        assert!(
+            matches!(why, Error::Entry(EntryError::UnorderedProofs)),
+            "the descending names reject: {why:?}"
+        );
+        // one repeated name rejects on the same order rule
+        let wire = hand_wire(
+            6,
+            &[("/keys/", lock.clone())],
+            &[
+                (ProofName::entry().as_str(), b""),
+                (ProofName::entry().as_str(), b""),
+            ],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the repeated name rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::UnorderedProofs)),
+            "the repeated name rejects: {why:?}"
+        );
+    }
+
+    /// the address form carries the two prefix octets and the digest
+    /// the address of a built entry is one provenance-log-entry CID
+    #[test]
+    fn test_address_form() {
+        let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
+        let address = entry.address();
+        // the address targets the provenance-log-entry codec, whose
+        // multihash carries the 64-octet digest
+        assert_eq!(address.codec(), Codec::Cidv1);
+        assert_eq!(address.target_codec, Codec::ProvenanceLogEntry);
+        assert_eq!(address.hash.as_ref().len(), ENTRY_ADDRESS_DIGEST_LEN);
+    }
+
+    /// every entry link is the null CID or one address-form CID, and
+    /// each gate rejects on the field it fails
+    #[test]
+    fn test_entry_link_gates() {
+        // the null CID of a genesis entry passes
+        assert!(check_link(&Cid::null()).is_ok());
+        // one address-form CID passes
+        let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
+        assert!(check_link(entry.address()).is_ok());
+
+        // one address multihash the test builds
+        let multihash_of = |len: usize| {
+            let mut builder =
+                MultihashBuilder::new(Codec::Blake3).expect("blake3 is a hashing codec");
+            builder.update([7u8; 32]);
+            builder.output_len(len);
+            builder.try_build().expect("the blake3 multihash builds")
+        };
+        // and one address-form CID over it
+        let address = crate::entry::entry_cid(&multihash_of(ENTRY_ADDRESS_DIGEST_LEN))
+            .expect("the address CID builds");
+
+        // one non-CID multihash form decodes as the CIDv0 form, whose
+        // version codec is not the version one
+        let address_bytes = Vec::<u8>::from(&multihash_of(ENTRY_ADDRESS_DIGEST_LEN));
+        let (cidv0, rest) =
+            Cid::try_decode_from(&address_bytes).expect("the multihash frame decodes");
+        assert_eq!(rest, [], "the multihash frame ends the wire");
+        assert!(
+            matches!(check_link(&cidv0), Err(EntryError::InvalidLinkVersion(_))),
+            "the CIDv0 link rejects"
+        );
+
+        // one target codec outside the provenance-log-entry codec
+        // rejects
+        let other = multi_cid::cid::Builder::new(Codec::Cidv1)
+            .with_target_codec(Codec::DagCbor)
+            .with_hash(&multihash_of(ENTRY_ADDRESS_DIGEST_LEN))
+            .try_build()
+            .expect("the other-target CID builds");
+        assert!(
+            matches!(
+                check_link(&other),
+                Err(EntryError::InvalidLinkTargetCodec(_))
+            ),
+            "the other-target link rejects"
+        );
+
+        // one digest outside the 64-octet address digest rejects
+        let short = crate::entry::entry_cid(&multihash_of(32)).expect("the short CID builds");
+        assert!(
+            matches!(check_link(&short), Err(EntryError::InvalidLinkDigest(32))),
+            "the short digest rejects"
+        );
+        assert!(check_link(&address).is_ok());
+    }
+
+    /// the proof names parse in the five name forms
+    #[test]
+    fn test_proof_name_forms_parse() {
+        assert_eq!(ProofName::entry().as_str(), ENTRY_PROOF_NAME);
+        assert_eq!(ProofName::op_lock(2, 3).as_str(), "op/2/lock/3");
+        assert_eq!(ProofName::op_possession(2).as_str(), "op/2/possession");
+        assert_eq!(ProofName::bind_lock(1, 3).as_str(), "bind/1/lock/3");
+        assert_eq!(ProofName::unbind_lock(4, 0).as_str(), "unbind/4/lock/0");
+        // the parse accepts the canonical forms and rejects the rest
+        for name in [
+            "entry",
+            "op/2/lock/3",
+            "op/2/possession",
+            "bind/1/lock/3",
+            "unbind/4/lock/0",
+        ] {
+            ProofName::parse(name).expect("the canonical form parses");
+        }
+        assert!(ProofName::parse("op/0/lock").is_err());
+        assert!(ProofName::parse("entry/x").is_err());
+        assert!(ProofName::parse("op/00/lock/0").is_err());
     }
 }
-
-/*
-in wild's embrace, hearts find their rest,
-nature's gifts, for the loving, are best.
-in every leaf, in each bird's song,
-the wilderness, where souls belong.
-*/

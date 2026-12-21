@@ -1,524 +1,161 @@
-#![allow(
-    clippy::needless_collect,
-    clippy::unnecessary_wraps,
-    clippy::too_many_lines,
-    clippy::match_same_arms
-)]
 // SPDX-License-Identifier: Apache-2.0
-//! Integration tests for concurrency safety
+
+//! Integration tests for concurrent access and type-safety contracts
 //!
-//! This test suite covers:
-//! - Concurrent log reads with Arc
-//! - Send + Sync trait bounds (compile-time)
-//! - Thread-safe data structures
+//! The suite covers the Send and Sync contracts of the log's types, the
+//! concurrent reads and iteration of one shared log, the clone and Arc
+//! sharing semantics of the entries, and the determinism of concurrent
+//! verification.
 
-use multi_key::{EncodedMultikey, Multikey, ViewBuilder};
-use multi_trait::Null;
-use multi_vlad::{vlad, Vlad};
-use provenance_log::{entry, log, Entry, Key, Log, Op, Script, SeqNo, Value, Version};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::thread;
+mod common;
 
-/// Helper function to load a WAST script from the examples directory
-fn load_script(path: &Key, file_name: &str) -> Script {
-    let mut pb = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    pb.push("examples/provenance-log/wast");
-    pb.push(file_name);
-    provenance_log::script::Builder::from_code_file(&pb)
-        .with_path(path)
-        .try_build()
-        .unwrap()
-}
+use common::Site;
+use multi_trait::EncodeInto as _;
+use provenance_log::{Entry, Kvp, Log, OneTimePairs};
+use std::sync::{Arc, Barrier};
 
-/// Helper function to create a test multikey
-fn create_test_key(_hint: &str) -> Multikey {
-    EncodedMultikey::try_from(
-        "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
-    )
-    .unwrap()
-    .to_inner()
-}
-
-/// Helper function to create a test VLAD
-fn create_test_vlad(key: &Multikey) -> Vlad {
-    let wasm_bytes: Vec<u8> = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    vlad::Builder::default()
-        .with_signing_key(key)
-        .with_message(&wasm_bytes)
-        .try_build()
-        .unwrap()
-}
-
-/// Helper function to create an update op with a public key
-fn get_key_update_op(k: &str, key: &Multikey) -> Op {
-    let kcv = ViewBuilder::new(key).conv().build().unwrap();
-    let pk = kcv.to_public_key().unwrap();
-    Op::Update(k.try_into().unwrap(), Value::Data(pk.into()))
+/// static Send and Sync assertions for the log's types
+fn statics() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Entry>();
+    assert_send_sync::<Log>();
+    assert_send_sync::<Kvp>();
+    assert_send_sync::<OneTimePairs>();
 }
 
 #[test]
-fn test_entry_is_send() {
-    // Compile-time test that Entry implements Send
-    fn assert_send<T: Send>() {}
-    assert_send::<Entry>();
+fn the_log_types_are_send_and_sync() {
+    statics();
 }
 
 #[test]
-fn test_entry_is_sync() {
-    // Compile-time test that Entry implements Sync
-    fn assert_sync<T: Sync>() {}
-    assert_sync::<Entry>();
-}
-
-#[test]
-fn test_log_is_send() {
-    // Compile-time test that Log implements Send
-    fn assert_send<T: Send>() {}
-    assert_send::<Log>();
-}
-
-#[test]
-fn test_log_is_sync() {
-    // Compile-time test that Log implements Sync
-    fn assert_sync<T: Sync>() {}
-    assert_sync::<Log>();
-}
-
-#[test]
-fn test_concurrent_log_reads() {
-    let key = create_test_key("concurrent");
-    let vlad = create_test_vlad(&key);
-
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    // Create a log with multiple entries
-    let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &key))
-        .add_op(&get_key_update_op("/keys/primary", &key))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
+fn the_shared_log_reads_concurrently() {
+    let site = Site::new();
+    let shared = Arc::new(site.log);
+    let head = shared.head.clone();
+    let expected = head.encode_into();
+    let barrier = Arc::new(Barrier::new(4));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let log = Arc::clone(&shared);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                // every reader walks the same chain in the same order and
+                // reads the same links and entry bytes
+                let addresses: Vec<Vec<u8>> = log
+                    .iter()
+                    .map(|entry| entry.address().encode_into())
+                    .collect();
+                (addresses, log.encode_into())
+            })
         })
-        .unwrap();
+        .collect();
+    for reader in readers {
+        let (addresses, wired) = reader.join().expect("the reader joins");
+        assert_eq!(
+            addresses,
+            Vec::from([expected.clone()]),
+            "the chain reads in order",
+        );
+        assert!(
+            Log::try_from(wired.as_slice())
+                .expect("the wire decodes")
+                .head
+                == head,
+            "the encoded head rides to every reader",
+        );
+    }
+    assert_eq!(shared.iter().count(), 1, "the shared log keeps its entries");
+}
 
-    let e2 = entry::Builder::from(&e1)
-        .with_version(Version::LEGACY)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Update(
-            "/data".try_into().unwrap(),
-            Value::Str("test".to_string()),
-        ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
+#[test]
+fn the_cloned_and_shared_entries_match_across_threads() {
+    let site = Site::new();
+    let genesis_entry = site.log.entries[&site.log.foot].clone();
+    // the clone and the Arc share read the same address and the same
+    // canonical wire bytes
+    let shared = Arc::new(genesis_entry.clone());
+    let wired = genesis_entry.encode_canonical();
+    let barrier = Arc::new(Barrier::new(4));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let shared = Arc::clone(&shared);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                (shared.address().clone(), shared.encode_canonical())
+            })
         })
-        .unwrap();
-
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&e1)
-        .append_entry(&e2)
-        .try_build()
-        .unwrap();
-
-    // Share log across threads using Arc
-    let log = Arc::new(log);
-    let mut handles = vec![];
-
-    // Spawn multiple threads that read the log concurrently
-    for thread_id in 0..10 {
-        let log_clone = Arc::clone(&log);
-        let handle = thread::spawn(move || {
-            // Read log entries
-            let entry_count = log_clone.iter().count();
-            assert_eq!(entry_count, 2, "Thread {thread_id} should see 2 entries");
-
-            // Access log fields
-            assert!(!log_clone.head.is_null());
-            assert!(!log_clone.foot.is_null());
-            assert_eq!(log_clone.entries.len(), 2);
-
-            thread_id
-        });
-        handles.push(handle);
-    }
-
-    // Wait for all threads to complete
-    let mut results = vec![];
-    for handle in handles {
-        let result = handle.join().unwrap();
-        results.push(result);
-    }
-
-    // Verify all threads completed successfully
-    assert_eq!(results.len(), 10);
-}
-
-#[test]
-fn test_concurrent_entry_cid_computation() {
-    let vlad = Vlad::default();
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .add_op(&Op::Update(
-            "/test".try_into().unwrap(),
-            Value::Str("data".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Share entry across threads
-    let entry = Arc::new(entry);
-    let mut handles = vec![];
-
-    // Spawn threads that compute CID concurrently
-    for _ in 0..10 {
-        let entry_clone = Arc::clone(&entry);
-        let handle = thread::spawn(move || entry_clone.cid());
-        handles.push(handle);
-    }
-
-    // Collect all CIDs
-    let mut cids = vec![];
-    for handle in handles {
-        let cid = handle.join().unwrap();
-        cids.push(cid);
-    }
-
-    // All CIDs should be identical (OnceCell ensures thread-safe lazy init)
-    for cid in &cids[1..] {
-        assert_eq!(cids[0], *cid);
+        .collect();
+    for reader in readers {
+        let (address, bytes) = reader.join().expect("the reader joins");
+        assert_eq!(&address, genesis_entry.address(), "the address shares");
+        assert_eq!(bytes, wired, "the wire bytes share");
     }
 }
 
 #[test]
-fn test_concurrent_log_iteration() {
-    let key = create_test_key("iter_concurrent");
-    let vlad = create_test_vlad(&key);
-
-    // Create a log
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &key))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
+fn the_concurrent_verification_of_one_log_is_deterministic() {
+    let site = Site::new();
+    let shared = Arc::new(site.log);
+    let barrier = Arc::new(Barrier::new(4));
+    let verifiers: Vec<_> = (0..4)
+        .map(|_| {
+            let log = Arc::clone(&shared);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let counts: Vec<u32> = log
+                    .verify()
+                    .map(|item| item.expect("the log verifies").count.as_u32())
+                    .collect();
+                let record = counts;
+                let replayed: Vec<u32> = log
+                    .verify()
+                    .map(|item| item.expect("the log verifies").count.as_u32())
+                    .collect();
+                (record, replayed)
+            })
         })
-        .unwrap();
-
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&e1)
-        .try_build()
-        .unwrap();
-
-    let log = Arc::new(log);
-    let mut handles = vec![];
-
-    // Multiple threads iterate over the log
-    for thread_id in 0..5 {
-        let log_clone = Arc::clone(&log);
-        let handle = thread::spawn(move || {
-            let mut count = 0;
-            for entry in log_clone.iter() {
-                assert_eq!(entry.seqno(), SeqNo::FIRST);
-                count += 1;
-            }
-            assert_eq!(count, 1, "Thread {thread_id} should iterate over 1 entry");
-        });
-        handles.push(handle);
-    }
-
-    for handle in handles {
-        handle.join().unwrap();
+        .collect();
+    for verifier in verifiers {
+        let (once, twice) = verifier.join().expect("the verifier joins");
+        assert_eq!(once, twice, "the two passes agree");
+        assert_eq!(once, Vec::from([0_u32]), "the genesis counts zero");
     }
 }
 
 #[test]
-fn test_entry_clone_is_safe() {
-    let vlad = Vlad::default();
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Clone entry multiple times
-    let entries: Vec<Entry> = (0..10).map(|_| entry.clone()).collect();
-
-    // All clones should be equal
-    for cloned in &entries {
-        assert_eq!(entry.seqno(), cloned.seqno());
-        assert_eq!(entry.cid(), cloned.cid());
-    }
-}
-
-#[test]
-fn test_log_clone_is_safe() {
-    let vlad = Vlad::default();
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&Script::default())
-        .append_entry(&entry)
-        .try_build()
-        .unwrap();
-
-    // Clone log multiple times
-    let logs: Vec<Log> = (0..10).map(|_| log.clone()).collect();
-
-    // All clones should be equal
-    for cloned in &logs {
-        assert_eq!(log.head, cloned.head);
-        assert_eq!(log.foot, cloned.foot);
-        assert_eq!(log.entries.len(), cloned.entries.len());
-    }
-}
-
-#[test]
-fn test_arc_entry_sharing() {
-    let vlad = Vlad::default();
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .add_op(&Op::Update(
-            "/shared".try_into().unwrap(),
-            Value::Str("data".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    let entry = Arc::new(entry);
-    let mut handles = vec![];
-
-    // Share entry reference across threads
-    for _ in 0..5 {
-        let entry_ref = Arc::clone(&entry);
-        let handle = thread::spawn(move || {
-            // Read entry data
-            let seqno = entry_ref.seqno();
-            let cid = entry_ref.cid();
-            let ops: Vec<&Op> = entry_ref.ops().collect();
-
-            assert_eq!(seqno, SeqNo::FIRST);
-            assert!(!cid.is_null());
-            assert_eq!(ops.len(), 1);
-        });
-        handles.push(handle);
-    }
-
-    for handle in handles {
-        handle.join().unwrap();
-    }
-
-    // Original entry still accessible
-    assert_eq!(entry.seqno(), SeqNo::FIRST);
-}
-
-#[test]
-fn test_kvp_is_send() {
-    // Compile-time test that Kvp implements Send
-    fn assert_send<T: Send>() {}
-    assert_send::<provenance_log::Kvp>();
-}
-
-#[test]
-fn test_concurrent_serialization() {
-    let vlad = Vlad::default();
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    let entry = Arc::new(entry);
-    let mut handles = vec![];
-
-    // Multiple threads serialize the same entry
-    for _ in 0..5 {
-        let entry_clone = Arc::clone(&entry);
-        let handle = thread::spawn(move || {
-            let serialized: Vec<u8> = (*entry_clone).clone().into();
-            serialized
-        });
-        handles.push(handle);
-    }
-
-    // All serializations should be identical
-    let mut serializations = vec![];
-    for handle in handles {
-        let serialized = handle.join().unwrap();
-        serializations.push(serialized);
-    }
-
-    for serialized in &serializations[1..] {
-        assert_eq!(serializations[0], *serialized);
-    }
-}
-
-#[test]
-fn test_key_is_send_sync() {
-    // Compile-time test
-    fn assert_send<T: Send>() {}
-    fn assert_sync<T: Sync>() {}
-    assert_send::<Key>();
-    assert_sync::<Key>();
-}
-
-#[test]
-fn test_script_is_send_sync() {
-    // Compile-time test
-    fn assert_send<T: Send>() {}
-    fn assert_sync<T: Sync>() {}
-    assert_send::<Script>();
-    assert_sync::<Script>();
-}
-
-#[test]
-fn test_op_is_send_sync() {
-    // Compile-time test
-    fn assert_send<T: Send>() {}
-    fn assert_sync<T: Sync>() {}
-    assert_send::<Op>();
-    assert_sync::<Op>();
-}
-
-#[test]
-fn test_value_is_send_sync() {
-    // Compile-time test
-    fn assert_send<T: Send>() {}
-    fn assert_sync<T: Sync>() {}
-    assert_send::<Value>();
-    assert_sync::<Value>();
-}
-
-#[test]
-fn test_thread_local_storage_safety() {
-    // Test that entries can be stored in thread-local storage
-    let vlad = Vlad::default();
-
-    thread_local! {
-        static ENTRY: std::cell::RefCell<Option<Entry>> = const { std::cell::RefCell::new(None) };
-    }
-
-    let handle = thread::spawn(move || {
-        let entry = entry::Builder::default()
-            .with_vlad(&vlad)
-            .with_seqno(SeqNo::FIRST)
-            .with_unlock(&Script::default())
-            .try_build(|_| Ok(std::collections::BTreeMap::new()))
-            .unwrap();
-
-        ENTRY.with(|e| {
-            *e.borrow_mut() = Some(entry.clone());
-        });
-
-        ENTRY.with(|e| {
-            let borrowed = e.borrow();
-            assert!(borrowed.is_some());
-            borrowed.as_ref().unwrap().seqno()
+fn the_store_reads_of_one_state_race_safely() {
+    let site = Site::new();
+    let committed = Arc::new(site.committed);
+    let paths: Arc<Vec<&'static str>> = Arc::new(Vec::from(["/keys/primary", "/keys/recovery"]));
+    let barrier = Arc::new(Barrier::new(4));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let committed = Arc::clone(&committed);
+            let paths = Arc::clone(&paths);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut locks = 0;
+                for path in paths.as_ref() {
+                    let key: provenance_log::Key =
+                        (*path).try_into().expect("the store path parses");
+                    if committed.get_value(&key).is_some() {
+                        locks += 1;
+                    }
+                }
+                locks
+            })
         })
-    });
-
-    let seqno = handle.join().unwrap();
-    assert_eq!(seqno, SeqNo::FIRST);
-}
-
-#[test]
-fn test_btreemap_concurrent_reads() {
-    // Test that BTreeMap in Log is safe for concurrent reads
-    let vlad = Vlad::default();
-    let e1 = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    let e2 = entry::Builder::from(&e1)
-        .with_unlock(&Script::default())
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    let log = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&Script::default())
-        .append_entry(&e1)
-        .append_entry(&e2)
-        .try_build()
-        .unwrap();
-
-    let log = Arc::new(log);
-    let mut handles = vec![];
-
-    // Multiple threads read from the BTreeMap
-    for _ in 0..5 {
-        let log_clone = Arc::clone(&log);
-        let handle = thread::spawn(move || {
-            let count = log_clone.entries.len();
-            let keys: Vec<_> = log_clone.entries.keys().collect();
-            (count, keys.len())
-        });
-        handles.push(handle);
-    }
-
-    for handle in handles {
-        let (count, keys_len) = handle.join().unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(keys_len, 2);
+        .collect();
+    for reader in readers {
+        assert_eq!(
+            reader.join().expect("the reader joins"),
+            2,
+            "every store reader sees every node",
+        );
     }
 }

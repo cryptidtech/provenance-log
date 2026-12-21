@@ -11,8 +11,74 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  msrv:
+    name: Verify MSRV (1.99.1)
+    runs-on: [self-hosted, linux, x64]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Check
+        run: cargo check --all-features
+
+  build_linux:
+    needs: msrv
+    name: Build Linux
+    strategy:
+      fail-fast: false # force all builds to run even if one fails
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            rust: stable
+            run-tests: true
+    runs-on: [self-hosted, linux, x64]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        if: matrix.run-tests
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check Code Format
+        if: matrix.run-tests
+        run: cargo fmt --all -- --check
+
+      - name: Code Lint
+        if: matrix.run-tests
+        run: cargo +${{ matrix.rust }} clippy --all-targets --all-features --target ${{ matrix.target }} -- -D warnings
+
+      - name: Build
+        run: cargo +${{ matrix.rust }} build --verbose --all-features --all-targets --target ${{ matrix.target }}
+
+      - name: Run tests
+        if: matrix.run-tests
+        # The test jobs run the default feature set: the suites gated behind
+        # fips, compat, and slow-tests stay outside the jobs' budgets. Code
+        # Lint above keeps --all-features, so the gated code stays
+        # lint-checked.
+        run: |
+          cargo +${{ matrix.rust }} test --verbose --target ${{ matrix.target }}
+
+  build_macos:
+    needs: msrv
+    name: Build macOS
+    strategy:
+      fail-fast: false # force all builds to run even if one fails
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            rust: stable
+            run-tests: true
+          - target: x86_64-apple-darwin
+            rust: stable
+            run-tests: true
+    runs-on: [self-hosted, macos, arm64]
 
     steps:
       - uses: actions/checkout@v4
@@ -20,51 +86,42 @@ jobs:
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: ${{ matrix.target }}
           components: rustfmt, clippy
-          targets: wasm32-wasip2
-
-      - name: Pin pkcs1 to 0.8.0-rc.4
-        # sad-rsa 0.2.3 (pulled in through multi-key) fails to compile against
-        # pkcs1 0.8.0-rc.5, which added a type parameter to RsaPublicKey.
-        # Pin the last working pkcs1 pre-release until sad-rsa ships a release
-        # compatible with it, then remove this step.
-        run: cargo update -p pkcs1 --precise 0.8.0-rc.4
 
       - name: Check Code Format
+        if: matrix.run-tests
         run: cargo fmt --all -- --check
 
       - name: Code Lint
-        run: cargo clippy --all-targets -- -D warnings
+        if: matrix.run-tests
+        run: cargo +${{ matrix.rust }} clippy --all-targets --all-features --target ${{ matrix.target }} -- -D warnings
 
       - name: Build
-        run: cargo build --verbose
-
-      - name: Build Script Fixtures
-        # Builds the example guest components that tests/component_scripts.rs
-        # loads.
-        run: make -C examples/provenance-log/scripts guests
+        run: cargo +${{ matrix.rust }} build --verbose --all-features --all-targets --target ${{ matrix.target }}
 
       - name: Run tests
-        run: cargo test --verbose
+        if: matrix.run-tests
+        # The test jobs run the default feature set: the suites gated behind
+        # fips, compat, and slow-tests stay outside the jobs' budgets. Code
+        # Lint above keeps --all-features, so the gated code stays
+        # lint-checked.
+        run: |
+          cargo +${{ matrix.rust }} test --verbose --target ${{ matrix.target }}
 
-      - name: Documentation
-        run: cargo doc --no-deps
-
-  msrv:
-    name: Verify MSRV (1.99)
-    runs-on: ubuntu-latest
+  audit:
+    needs: [build_linux, build_macos]
+    name: Security Audit
+    runs-on: [self-hosted, linux, x64]
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust Toolchain (1.99)
-        uses: dtolnay/rust-toolchain@1.99.0
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Pin pkcs1 to 0.8.0-rc.4
-        # Same mitigation as in the build job: sad-rsa 0.2.3 fails to compile
-        # against pkcs1 0.8.0-rc.5. Remove this step when sad-rsa ships a
-        # compatible release.
-        run: cargo update -p pkcs1 --precise 0.8.0-rc.4
+      - name: Install cargo-audit
+        run: command -v cargo-audit >/dev/null 2>&1 || cargo install cargo-audit
 
-      - name: Check
-        run: cargo check
+      - name: Run cargo audit
+        run: cargo audit

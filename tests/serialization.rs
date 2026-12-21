@@ -1,563 +1,445 @@
-#![allow(
-    clippy::needless_collect,
-    clippy::unnecessary_wraps,
-    clippy::too_many_lines,
-    clippy::match_same_arms
-)]
 // SPDX-License-Identifier: Apache-2.0
-//! Integration tests for serialization roundtrips
+
+//! Integration tests for entry and log serialization
 //!
-//! This test suite covers:
-//! - Entry serialization/deserialization
-//! - Log serialization/deserialization
-//! - DAG-CBOR feature (if enabled)
-//! - All value types (Nil, Str, Data)
+//! The suite covers the entry and log wire round trips, the address
+//! determinism and uniqueness, the canonical body and proof-slice
+//! encodings, the sigil and encoding constants, the store replay of one
+//! entry's ops, the one-time record export, the varuint frames of
+//! the sequence numbers, the decode of a lock whose container version is
+//! not the version of this release, and the decode of an entry that
+//! carries a lock with an out-of-set instruction.
 
-use multi_cid::cid;
+mod common;
+
+use common::{Site, append_site_entry, build_entry, data_op, next_seqno, push, value_op};
 use multi_codec::Codec;
-use multi_hash::mh;
-use multi_key::{EncodedMultikey, Multikey, ViewBuilder};
-#[cfg(feature = "dag_cbor")]
-use multi_trait::Null;
-use multi_trait::TryDecodeFrom;
-use multi_vlad::{vlad, Vlad};
-use provenance_log::{entry, log, Entry, Key, Log, Op, Script, SeqNo, Value, Version};
-use std::path::PathBuf;
+use multi_proof::{Builder, FullSet, PublicValue};
+use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _};
+use multi_transcript::{Instruction, ValueIndex};
+use multi_util::{CodecInfo as _, EncodingInfo as _};
+use provenance_log::Key;
+use provenance_log::engine::LockInstruction;
+use provenance_log::entry::{ENTRY_ADDRESS_DIGEST_LEN, canonical_address};
+use provenance_log::error::{Error, LogError};
+use provenance_log::lock::ProofName;
+use provenance_log::proof::{Family, Multiproof, Purpose};
+use provenance_log::types::{SeqNo, Version};
+use provenance_log::value::Value;
+use provenance_log::{Entry, Log, OneTimePairs, PlogEngine};
+use std::collections::BTreeSet;
 
-/// Helper function to load a WAST script from the examples directory
-fn load_script(path: &Key, file_name: &str) -> Script {
-    let mut pb = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    pb.push("examples/provenance-log/wast");
-    pb.push(file_name);
-    provenance_log::script::Builder::from_code_file(&pb)
-        .with_path(path)
-        .try_build()
-        .unwrap()
+#[test]
+fn the_entry_wire_round_trips_through_the_codec() {
+    let mut site = Site::new();
+    let bindings = vec![site.root_binding.clone()];
+    let entry = append_site_entry(
+        &mut site,
+        &[value_op("/notes", Value::Str(String::from("note")))],
+        bindings,
+        Vec::new(),
+    );
+    let wired = entry.encode_canonical();
+    let replayed = Entry::try_from(wired.as_slice()).expect("the entry wire decodes");
+    assert_eq!(replayed, entry, "the wire round trip holds");
+    // the codec identity is the entry sigil, and the encoding is lower
+    // base sixteen
+    assert_eq!(Entry::preferred_codec(), provenance_log::entry::SIGIL);
+    assert_eq!(Entry::preferred_encoding(), multi_base::Base::Base16Lower);
 }
 
-/// Helper function to create a test multikey
-fn create_test_key(_hint: &str) -> Multikey {
-    EncodedMultikey::try_from(
-        "fba2480260874657374206b6579010120cbd87095dc5863fcec46a66a1d4040a73cb329f92615e165096bd50541ee71c0"
+#[test]
+fn the_entry_address_digests_its_canonical_bytes() {
+    let site = Site::new();
+    let genesis_entry = site.log.entries[&site.log.foot].clone();
+    let wired = genesis_entry.encode_canonical();
+    let address = canonical_address(&wired).expect("the address digests");
+    assert_eq!(
+        address,
+        *genesis_entry.address(),
+        "the address digests the wire"
+    );
+    // the address CID carries the Cidv1 version codec, the
+    // provenance-log-entry target codec, and the fixed entry digest
+    // length
+    assert_eq!(address.codec(), Codec::Cidv1);
+    assert_eq!(address.target_codec, Codec::ProvenanceLogEntry);
+    assert_eq!(
+        address.hash.as_ref().len(),
+        ENTRY_ADDRESS_DIGEST_LEN,
+        "the address rides its digest form",
+    );
+    // the same wire digests stably, and a different entry digests
+    // differently
+    let once = canonical_address(&wired).expect("the digest is deterministic");
+    assert_eq!(once, address, "the digest is deterministic");
+    let other_site = Site::new();
+    let other = other_site.log.entries[&other_site.log.foot].clone();
+    assert_ne!(
+        genesis_entry.address(),
+        other.address(),
+        "the second entry digests differently",
+    );
+}
+
+#[test]
+fn the_canonical_wire_starts_its_body_bytes() {
+    let site = Site::new();
+    let genesis_entry = &site.log.entries[&site.log.foot];
+    let body = genesis_entry.encode_body();
+    let wired = genesis_entry.encode_canonical();
+    assert!(wired.starts_with(&body), "the body prefixes the wire");
+    assert!(body.len() < wired.len(), "the proofs ride past the body");
+    // the slice encoding keeps the same body form
+    let sliced = genesis_entry.encode_without_proof(None);
+    assert_eq!(sliced, wired, "the no-exclusion slice is canonical");
+    // the named exclusion drops exactly the named proof
+    let without_entry = genesis_entry.encode_without_proof(Some(&ProofName::entry()));
+    let decoded = Entry::try_from(without_entry.as_slice()).expect("the slice decodes");
+    let names: Vec<&str> = decoded.proof_names().map(ProofName::as_str).collect();
+    assert_eq!(
+        names,
+        genesis_entry
+            .proof_names()
+            .filter(|name| *name != &ProofName::entry())
+            .map(ProofName::as_str)
+            .collect::<Vec<&str>>(),
+        "the exclusion drops the named proof alone",
+    );
+}
+
+#[test]
+fn the_log_wire_round_trips_through_the_codec() {
+    let mut site = Site::new();
+    let bindings = vec![site.root_binding.clone()];
+    let _appended = append_site_entry(
+        &mut site,
+        &[
+            value_op("/notes", Value::Str(String::from("note"))),
+            value_op("/notes/one", Value::Str(String::from("one"))),
+        ],
+        bindings,
+        Vec::new(),
+    );
+    let log = site.log;
+    let wired = log.encode_into();
+    let replayed = Log::try_from(wired.as_slice()).expect("the log wire decodes");
+    assert_eq!(replayed, log, "the log wire round trip holds");
+    assert_eq!(replayed.head, log.head, "the head rides the wire");
+    assert_eq!(replayed.foot, log.foot, "the foot rides the wire");
+}
+
+#[test]
+fn the_wire_rejects_a_patched_version_and_a_truncation() {
+    let site = Site::new();
+    // the version byte sits behind the two-byte sigil varuint
+    let mut patched = site.log.entries[&site.log.foot].encode_canonical();
+    patched[2] = 1;
+    let rejected = Entry::try_from(patched.as_slice());
+    assert!(rejected.is_err(), "the unsupported version rejects");
+    // a truncated wire rejects its framing
+    let wire = site.log.entries[&site.log.foot].encode_canonical();
+    let truncated = &wire[..wire.len() - 1];
+    let rejected = Entry::try_from(truncated);
+    assert!(rejected.is_err(), "the truncated wire rejects");
+}
+
+#[test]
+fn the_prev_link_frame_recovers_the_multihash() {
+    let mut site = Site::new();
+    let genesis_entry = site.log.entries[&site.log.foot].clone();
+    let seqno = next_seqno(&site.log);
+    let links = common::links_of(&site.log, seqno);
+    let governing = vec![site.root_binding.clone()];
+    let inputs = common::standing_inputs(&site.signer, governing.clone(), governing);
+    let (entry, _proposed) = build_entry(
+        &site.vlad,
+        &site.committed.clone(),
+        seqno,
+        &links.0,
+        &links.1,
+        &[value_op("/notes", Value::Str(String::from("note")))],
+        &inputs,
+        &mut site.signer,
+    );
+    // the CID prev link of an appended entry names the genesis
+    // address, and the CID decode recovers it
+    assert_eq!(
+        entry.prev(),
+        genesis_entry.address(),
+        "the prev link names the genesis"
+    );
+}
+
+#[test]
+fn the_ops_of_one_entry_replay_the_store() {
+    let mut site = Site::new();
+    let bindings = vec![site.root_binding.clone()];
+    let _entry = append_site_entry(
+        &mut site,
+        &[
+            value_op("/store", Value::Str(String::from("folder"))),
+            data_op("/store/leaf", &[7_u8; 8]),
+        ],
+        bindings,
+        Vec::new(),
+    );
+    let committed = site.committed.clone();
+    // one replay of every entry's ops over a fresh store reproduces the
+    // exact committed node set, so the op wire form is the pair-store
+    // carrier
+    let mut replayed = provenance_log::Kvp::new();
+    for entry in site.log.iter() {
+        replayed
+            .apply_entry_ops(entry)
+            .expect("the entry ops replay");
+    }
+    let left: Vec<(String, Value)> = replayed
+        .iter()
+        .map(|(path, value)| (path.to_string(), value.clone()))
+        .collect();
+    let right: Vec<(String, Value)> = committed
+        .iter()
+        .map(|(path, value)| (path.to_string(), value.clone()))
+        .collect();
+    assert_eq!(left, right, "the op replay reproduces the store");
+    // the pair map of the store covers every applied op
+    let committed_value = committed
+        .get_value(&"/store/leaf".try_into().expect("the path parses"))
+        .expect("the applied op rides the store");
+    let replayed_value = replayed
+        .get_value(&"/store/leaf".try_into().expect("the path parses"))
+        .expect("the replay holds the applied op");
+    match (committed_value, replayed_value) {
+        (Value::Data(committed_bytes), Value::Data(replayed_bytes)) => {
+            assert_eq!(replayed_bytes, committed_bytes, "the leaf bytes replay");
+            assert_eq!(replayed_bytes.len(), 8, "the leaf rides its bytes");
+        }
+        _ => panic!("the leaf rides its data"),
+    }
+}
+
+#[test]
+fn the_one_time_record_export_round_trips() {
+    let mut record = OneTimePairs::new();
+    record.insert(b"keys/primary", 1);
+    record.insert(b"keys/primary", 4);
+    record.insert(b"keys/recovery", 2);
+    let export = record.export();
+    let replayed = OneTimePairs::parse(&export).expect("the record export parses");
+    assert_eq!(replayed, record, "the record round trip holds");
+    // the imported record holds the same keys and positions
+    assert_eq!(
+        replayed.latest(b"keys/primary"),
+        Some(4),
+        "the highest position carries",
+    );
+    assert_eq!(
+        replayed.positions(b"keys/recovery"),
+        Some(&BTreeSet::from([2_u64])),
+        "the position set carries",
+    );
+    assert_eq!(
+        replayed.latest(b"keys/absent"),
+        None,
+        "the absent key reads none"
+    );
+    // a malformed record rejects its framing
+    let broken = &export[..export.len() - 1];
+    assert!(
+        OneTimePairs::parse(broken).is_err(),
+        "the broken record rejects",
+    );
+}
+
+#[test]
+fn the_seqno_frame_encodes_varuint() {
+    // the sequence-number byte form is a plain unsigned varuint, so the
+    // small counts stay one byte
+    let first = SeqNo::FIRST;
+    assert_eq!(first.as_u64().encode_into(), Vec::from([0x00_u8]));
+    let second = SeqNo::new(1);
+    assert_eq!(second.as_u64().encode_into(), Vec::from([0x01_u8]));
+    let fourth = SeqNo::new(3);
+    assert_eq!(fourth.as_u64().encode_into(), Vec::from([0x03_u8]));
+}
+
+#[test]
+fn the_body_build_rides_no_proofs_at_all() {
+    let mut site = Site::new();
+    let seqno = next_seqno(&site.log);
+    let links = common::links_of(&site.log, seqno);
+    let governing = vec![site.root_binding.clone()];
+    let inputs = common::standing_inputs(&site.signer, governing.clone(), governing);
+    let (entry, _proposed) = build_entry(
+        &site.vlad,
+        &site.committed.clone(),
+        seqno,
+        &links.0,
+        &links.1,
+        &[],
+        &inputs,
+        &mut site.signer,
+    );
+    // the body form of a built entry is the body prefix of its own
+    // canonical wire
+    let body = entry.encode_body();
+    assert!(entry.encode_canonical().starts_with(&body));
+    assert!(body.len() < entry.encode_canonical().len());
+}
+
+/// a lock of container version 65 does not decode: it fails with
+/// `multi_proof::Error::UnknownContainerVersion(65)`
+///
+/// The container decode accepts only the version of this release, and
+/// the version rides one varuint byte behind the container sigil, so
+/// the one patched byte rejects the decode.
+#[test]
+fn a_lock_of_container_version_65_does_not_decode() {
+    // the standing shape of one lock of the log: three byte values and
+    // one detached check in the verifier transcript
+    let lock = Builder::<Purpose, Family, PlogEngine>::engine(
+        Purpose::EventAuthorization,
+        Family::Signature,
     )
-    .unwrap()
-    .to_inner()
+    .public_values(vec![
+        PublicValue::Bytes(b"proof".to_vec()),
+        PublicValue::Bytes(b"message".to_vec()),
+        PublicValue::Bytes(b"public-key".to_vec()),
+    ])
+    .verifier(vec![
+        push(1),
+        push(2),
+        push(3),
+        LockInstruction::CheckDetachedSignature,
+    ])
+    .try_build()
+    .expect("the lock builds");
+    let mut wire = lock.encode();
+    // the container version rides one varuint byte behind the sigil of
+    // the container type
+    let version_at = Vec::<u8>::from(Codec::MultiproofEvidence).len();
+    assert_eq!(wire[version_at], 66, "the container version byte");
+    wire[version_at] = 65;
+    let decoded = Multiproof::try_decode_from(&wire);
+    assert!(
+        matches!(
+            decoded,
+            Err(multi_proof::Error::UnknownContainerVersion(65))
+        ),
+        "the patched container version rejects the decode: {decoded:?}",
+    );
 }
 
-/// Helper function to create a test VLAD
-fn create_test_vlad(key: &Multikey) -> Vlad {
-    let wasm_bytes: Vec<u8> = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    vlad::Builder::default()
-        .with_signing_key(key)
-        .with_message(&wasm_bytes)
-        .try_build()
-        .unwrap()
-}
-
-/// Helper function to create an update op with a public key
-fn get_key_update_op(k: &str, key: &Multikey) -> Op {
-    let kcv = ViewBuilder::new(key).conv().build().unwrap();
-    let pk = kcv.to_public_key().unwrap();
-    Op::Update(k.try_into().unwrap(), Value::Data(pk.into()))
+/// an entry that carries a lock with an out-of-set instruction does not
+/// decode
+///
+/// Each carried container rides the entry wire as one length-framed
+/// slice, and the entry decode decodes each slice under the lock engine
+/// of the log: the verifier `check_ne_verify` guard of tag 21 that the
+/// full-table builder accepts at build rejects the container decode, so
+/// the whole-entry decode rejects with
+/// `Error::Multiproof(..InstructionNotInSet { tag: 21 }..)` through the
+/// composition of the container rule and the entry framing.
+#[test]
+fn an_entry_carrying_an_out_of_set_lock_does_not_decode() {
+    let site = Site::new();
+    let entry = &site.log.entries[&site.log.foot];
+    // the carried container rides the committed body at one frame that
+    // opens with its own length: the committed body carries the binding
+    // frames, so the search stays inside the body bytes
+    let old_container = entry.locks()[0].lock().encode();
+    assert_eq!(entry.locks().len(), 1, "the carried container count");
+    let wire = entry.encode_canonical();
+    // the committed frame of the binding: the count byte, the root
+    // path, and the length prefix ride the container in the locks
+    // section, so the anchor lands that frame and no other region (the
+    // VLAD carries the same container bytes as its message)
+    let mut root_anchor = u64::try_from(entry.locks().len())
+        .expect("the count fits")
+        .encode_into();
+    Key::default().encode_into_buffer(&mut root_anchor);
+    let anchor = root_anchor
+        .iter()
+        .copied()
+        .chain(
+            u64::try_from(old_container.len())
+                .expect("the byte length fits")
+                .encode_into(),
+        )
+        .collect::<Vec<u8>>();
+    let at = wire
+        .windows(anchor.len())
+        .position(|window| window == anchor.as_slice())
+        .expect("the committed container frame rides the wire")
+        + anchor.len();
+    let old_prefix = u64::try_from(old_container.len())
+        .expect("the byte length fits")
+        .encode_into();
+    assert_eq!(
+        &wire[at - old_prefix.len()..at],
+        old_prefix.as_slice(),
+        "the frame opens with the length of the container",
+    );
+    // the replacement carries the out-of-set verifier guard of tag 21:
+    // the full-table engine accepts it at build, and the lock engine
+    // that the entry decode applies to the slice rejects it
+    let bad_lock =
+        Builder::<Purpose, Family, FullSet>::new(Purpose::EventAuthorization, Family::Signature)
+            .public_values(vec![
+                PublicValue::Bytes(b"one".to_vec()),
+                PublicValue::Bytes(b"two".to_vec()),
+            ])
+            .verifier(vec![
+                Instruction::Push(ValueIndex::new(1)),
+                Instruction::Push(ValueIndex::new(2)),
+                Instruction::CheckNeVerify,
+            ])
+            .try_build()
+            .expect("the full-table container builds");
+    let bad_container = bad_lock.encode();
+    let mut frame = u64::try_from(bad_container.len())
+        .expect("the byte length fits")
+        .encode_into();
+    frame.extend_from_slice(&bad_container);
+    let mut patched = Vec::new();
+    patched.extend_from_slice(&wire[..at - old_prefix.len()]);
+    patched.extend_from_slice(&frame);
+    patched.extend_from_slice(&wire[at + old_container.len()..]);
+    let decoded = Entry::try_from(patched.as_slice());
+    assert!(
+        matches!(
+            &decoded,
+            Err(Error::Multiproof(multi_proof::Error::Transcript(
+                multi_transcript::Error::InstructionNotInSet { tag: 21 }
+            )))
+        ),
+        "the carried out-of-set lock rejects the entry decode: {decoded:?}",
+    );
 }
 
 #[test]
-fn test_entry_serialization_roundtrip() {
-    let key = create_test_key("serialize");
-    let vlad = create_test_vlad(&key);
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    // Create entry
-    let original = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/keys/primary", &key))
-        .add_op(&Op::Update(
-            "/foo".try_into().unwrap(),
-            Value::Str("bar".to_string()),
-        ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Serialize
-    let serialized: Vec<u8> = original.clone().into();
-    assert_ne!(serialized, Vec::<u8>::new());
-
-    // Deserialize
-    let (deserialized, remaining) = Entry::try_decode_from(&serialized).unwrap();
-    assert!(remaining.is_empty(), "Should consume all bytes");
-
-    // Verify equality
-    assert_eq!(original.seqno(), deserialized.seqno());
-    assert_eq!(original.vlad(), deserialized.vlad());
-    assert_eq!(original.prev(), deserialized.prev());
-    assert_eq!(original.cid(), deserialized.cid());
-
-    // Verify operations match
-    let orig_ops: Vec<&Op> = original.ops().collect();
-    let deser_ops: Vec<&Op> = deserialized.ops().collect();
-    assert_eq!(orig_ops.len(), deser_ops.len());
-}
-
-#[test]
-fn test_entry_serialization_with_all_value_types() {
-    let key = create_test_key("all_types");
-    let vlad = create_test_vlad(&key);
-
-    // Create entry with all value types
-    let original = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .add_op(&Op::Update(
-            "/str".try_into().unwrap(),
-            Value::Str("string value".to_string()),
-        ))
-        .add_op(&Op::Update(
-            "/data".try_into().unwrap(),
-            Value::Data(vec![0x01, 0x02, 0x03, 0x04]),
-        ))
-        .add_op(&Op::Update("/nil".try_into().unwrap(), Value::Nil))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Serialize and deserialize
-    let serialized: Vec<u8> = original.clone().into();
-    let (deserialized, _) = Entry::try_decode_from(&serialized).unwrap();
-
-    // Verify value types are preserved
-    let orig_ops: Vec<&Op> = original.ops().collect();
-    let deser_ops: Vec<&Op> = deserialized.ops().collect();
-    assert_eq!(orig_ops.len(), 3);
-    assert_eq!(deser_ops.len(), 3);
-}
-
-#[test]
-fn test_log_serialization_roundtrip() {
-    let key = create_test_key("log_ser");
-    let vlad = create_test_vlad(&key);
-
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    // Create entry
-    let entry = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &key))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create log
-    let original = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&entry)
-        .try_build()
-        .unwrap();
-
-    // Serialize
-    let serialized: Vec<u8> = original.clone().into();
-    assert_ne!(serialized, Vec::<u8>::new());
-
-    // Deserialize
-    let (deserialized, remaining) = Log::try_decode_from(&serialized).unwrap();
-    assert!(remaining.is_empty(), "Should consume all bytes");
-
-    // Verify equality
-    assert_eq!(original.vlad, deserialized.vlad);
-    assert_eq!(original.head, deserialized.head);
-    assert_eq!(original.foot, deserialized.foot);
-    assert_eq!(original.entries.len(), deserialized.entries.len());
-    assert_eq!(original.entries.len(), 1);
-}
-
-#[test]
-fn test_log_serialization_with_multiple_entries() {
-    let key1 = create_test_key("multi1");
-    let key2 = create_test_key("multi2");
-    let vlad = create_test_vlad(&key1);
-
-    // Load scripts
-    let first_lock = load_script(&Key::default(), "first.wast");
-    let lock = load_script(&Key::default(), "lock.wast");
-    let unlock = load_script(&Key::default(), "unlock.wast");
-
-    // Create entries
-    let e1 = entry::Builder::default()
-        .with_version(Version::LEGACY)
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/vlad/key", &key1))
-        .add_op(&get_key_update_op("/keys/primary", &key1))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key1).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    let e2 = entry::Builder::from(&e1)
-        .with_version(Version::LEGACY)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&get_key_update_op("/keys/primary", &key2))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key1).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    let e3 = entry::Builder::from(&e2)
-        .with_version(Version::LEGACY)
-        .add_lock(&lock)
-        .with_unlock(&unlock)
-        .add_op(&Op::Update(
-            "/data".try_into().unwrap(),
-            Value::Str("test".to_string()),
-        ))
-        .try_build(|e| {
-            let ev: Vec<u8> = e.clone().into();
-            let sv = ViewBuilder::new(&key2).sign().build().unwrap();
-            let ms = sv.sign(&ev, false, None).unwrap();
-            {
-                let sig: Vec<u8> = ms.into();
-                Ok(std::collections::BTreeMap::from([(
-                    "primary".to_string(),
-                    sig,
-                )]))
-            }
-        })
-        .unwrap();
-
-    // Create log
-    let original = log::Builder::new()
-        .with_vlad(&vlad)
-        .with_first_lock(&first_lock)
-        .append_entry(&e1)
-        .append_entry(&e2)
-        .append_entry(&e3)
-        .try_build()
-        .unwrap();
-
-    // Serialize and deserialize
-    let serialized: Vec<u8> = original.clone().into();
-    let (deserialized, _) = Log::try_decode_from(&serialized).unwrap();
-
-    // Verify structure
-    assert_eq!(original.entries.len(), 3);
-    assert_eq!(deserialized.entries.len(), 3);
-    assert_eq!(original.foot, deserialized.foot);
-    assert_eq!(original.head, deserialized.head);
-
-    // Verify all entries are present
-    for (cid, entry) in &original.entries {
-        assert!(deserialized.entries.contains_key(cid));
-        let deser_entry = &deserialized.entries[cid];
-        assert_eq!(entry.seqno(), deser_entry.seqno());
+fn the_wire_rejects_a_duplicate_entry_cid() {
+    let site = Site::new();
+    let log = &site.log;
+    let entry_wire = log.entries[&log.foot].encode_canonical();
+    // one hand-framed log wire that carries the genesis entry under one
+    // link twice: the map of the log carries one entry per CID, so the
+    // duplicate link rejects at decode
+    let mut wire = Vec::new();
+    u64::from(Codec::ProvenanceLogEntry).encode_into_buffer(&mut wire);
+    Version::CURRENT.as_u64().encode_into_buffer(&mut wire);
+    wire.extend_from_slice(&log.vlad.encode_into());
+    log.foot.encode_into_buffer(&mut wire);
+    log.head.encode_into_buffer(&mut wire);
+    2_u64.encode_into_buffer(&mut wire);
+    for _ in 0..2 {
+        log.foot.encode_into_buffer(&mut wire);
+        wire.extend_from_slice(&entry_wire);
     }
-}
-
-#[test]
-fn test_entry_cid_determinism() {
-    let key = create_test_key("determinism");
-    let vlad = create_test_vlad(&key);
-
-    // Create two identical entries
-    let e1 = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .add_op(&Op::Update(
-            "/foo".try_into().unwrap(),
-            Value::Str("bar".to_string()),
-        ))
-        .try_build(|_| {
-            Ok(std::collections::BTreeMap::from([(
-                "primary".to_string(),
-                vec![0x01, 0x02, 0x03],
-            )]))
-        })
-        .unwrap();
-
-    let e2 = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .add_op(&Op::Update(
-            "/foo".try_into().unwrap(),
-            Value::Str("bar".to_string()),
-        ))
-        .try_build(|_| {
-            Ok(std::collections::BTreeMap::from([(
-                "primary".to_string(),
-                vec![0x01, 0x02, 0x03],
-            )]))
-        })
-        .unwrap();
-
-    // CIDs should be identical for identical entries
-    assert_eq!(e1.cid(), e2.cid());
-
-    // Serialized form should also be identical
-    let s1: Vec<u8> = e1.into();
-    let s2: Vec<u8> = e2.into();
-    assert_eq!(s1, s2);
-}
-
-#[test]
-fn test_entry_cid_uniqueness() {
-    let key = create_test_key("uniqueness");
-    let vlad = create_test_vlad(&key);
-
-    // Create different entries
-    let e1 = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .add_op(&Op::Update(
-            "/foo".try_into().unwrap(),
-            Value::Str("bar".to_string()),
-        ))
-        .try_build(|_| {
-            Ok(std::collections::BTreeMap::from([(
-                "primary".to_string(),
-                vec![0x01],
-            )]))
-        })
-        .unwrap();
-
-    let e2 = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .add_op(&Op::Update(
-            "/foo".try_into().unwrap(),
-            Value::Str("baz".to_string()),
-        )) // Different value
-        .try_build(|_| {
-            Ok(std::collections::BTreeMap::from([(
-                "primary".to_string(),
-                vec![0x01],
-            )]))
-        })
-        .unwrap();
-
-    // CIDs should be different
-    assert_ne!(e1.cid(), e2.cid());
-}
-
-#[test]
-fn test_script_serialization() {
-    // Test binary script
-    let bin_script = Script::Bin(Key::default(), vec![0x00, 0x61, 0x73, 0x6d]); // WASM magic
-    let serialized: Vec<u8> = bin_script.clone().into();
-    let (deserialized, _) = Script::try_decode_from(&serialized).unwrap();
-    assert_eq!(bin_script, deserialized);
-
-    // Test CID script
-    let mut hash_builder = mh::Builder::new(Codec::Sha3512)
-        .expect("SHA3-512 is a hashing codec, a builder for it should always be created");
-    hash_builder.update(b"test script");
-    let cid = cid::Builder::new(Codec::Cidv1)
-        .with_target_codec(Codec::DagCbor)
-        .with_hash(&hash_builder.try_build().unwrap())
-        .try_build()
-        .unwrap();
-
-    let cid_script = Script::Cid(Key::default(), cid);
-    let serialized: Vec<u8> = cid_script.clone().into();
-    let (deserialized, _) = Script::try_decode_from(&serialized).unwrap();
-    assert_eq!(cid_script, deserialized);
-}
-
-#[test]
-fn test_key_serialization() {
-    // Test root key
-    let root = Key::default();
-    let serialized: Vec<u8> = root.clone().into();
-    let (deserialized, _) = Key::try_decode_from(&serialized).unwrap();
-    assert_eq!(root, deserialized);
-
-    // Test branch key
-    let branch = Key::try_from("/foo/bar/baz/").unwrap();
-    let serialized: Vec<u8> = branch.clone().into();
-    let (deserialized, _) = Key::try_decode_from(&serialized).unwrap();
-    assert_eq!(branch, deserialized);
-
-    // Test leaf key
-    let leaf = Key::try_from("/foo/bar/baz").unwrap();
-    let serialized: Vec<u8> = leaf.clone().into();
-    let (deserialized, _) = Key::try_decode_from(&serialized).unwrap();
-    assert_eq!(leaf, deserialized);
-}
-
-#[test]
-fn test_op_serialization() {
-    // Test Update
-    let update = Op::Update("/foo".try_into().unwrap(), Value::Str("bar".to_string()));
-    let serialized: Vec<u8> = update.clone().into();
-    let (deserialized, _) = Op::try_decode_from(&serialized).unwrap();
-    assert_eq!(update, deserialized);
-
-    // Test Delete
-    let delete = Op::Delete("/foo".try_into().unwrap());
-    let serialized: Vec<u8> = delete.clone().into();
-    let (deserialized, _) = Op::try_decode_from(&serialized).unwrap();
-    assert_eq!(delete, deserialized);
-
-    // Test Noop
-    let noop = Op::Noop("/foo".try_into().unwrap());
-    let serialized: Vec<u8> = noop.clone().into();
-    let (deserialized, _) = Op::try_decode_from(&serialized).unwrap();
-    assert_eq!(noop, deserialized);
-}
-
-#[test]
-fn test_value_serialization() {
-    // Test Nil
-    let nil = Value::Nil;
-    let serialized: Vec<u8> = nil.clone().into();
-    let (deserialized, _) = Value::try_decode_from(&serialized).unwrap();
-    assert_eq!(nil, deserialized);
-
-    // Test Str
-    let str_val = Value::Str("test string".to_string());
-    let serialized: Vec<u8> = str_val.clone().into();
-    let (deserialized, _) = Value::try_decode_from(&serialized).unwrap();
-    assert_eq!(str_val, deserialized);
-
-    // Test Data
-    let data_val = Value::Data(vec![0xDE, 0xAD, 0xBE, 0xEF]);
-    let serialized: Vec<u8> = data_val.clone().into();
-    let (deserialized, _) = Value::try_decode_from(&serialized).unwrap();
-    assert_eq!(data_val, deserialized);
-}
-
-#[test]
-fn test_large_entry_serialization() {
-    let key = create_test_key("large");
-    let vlad = create_test_vlad(&key);
-
-    // Create entry with many operations
-    let mut builder = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default());
-
-    // Add 100 operations
-    for i in 0..100 {
-        builder = builder.add_op(&Op::Update(
-            format!("/key{i}").try_into().unwrap(),
-            Value::Str(format!("value{i}")),
-        ));
-    }
-
-    let original = builder
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Serialize and deserialize
-    let serialized: Vec<u8> = original.clone().into();
-    let (deserialized, _) = Entry::try_decode_from(&serialized).unwrap();
-
-    // Verify all operations preserved
-    let orig_ops: Vec<&Op> = original.ops().collect();
-    let deser_ops: Vec<&Op> = deserialized.ops().collect();
-    assert_eq!(orig_ops.len(), 100);
-    assert_eq!(deser_ops.len(), 100);
-}
-
-#[test]
-fn test_empty_operations_serialization() {
-    let vlad = Vlad::default();
-
-    // Entry with no operations
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // Serialize and deserialize
-    let serialized: Vec<u8> = entry.clone().into();
-    let (deserialized, _) = Entry::try_decode_from(&serialized).unwrap();
-
-    // Verify empty operations preserved
-    assert_eq!(entry.ops().count(), 0);
-    assert_eq!(deserialized.ops().count(), 0);
-}
-
-#[cfg(feature = "dag_cbor")]
-#[test]
-fn test_dag_cbor_feature() {
-    // This test verifies the dag_cbor feature is enabled
-    // The actual DAG-CBOR serialization is handled by the underlying libraries
-    let key = create_test_key("cbor");
-    let vlad = create_test_vlad(&key);
-
-    let entry = entry::Builder::default()
-        .with_vlad(&vlad)
-        .with_seqno(SeqNo::FIRST)
-        .with_unlock(&Script::default())
-        .add_op(&Op::Update(
-            "/test".try_into().unwrap(),
-            Value::Str("cbor".to_string()),
-        ))
-        .try_build(|_| Ok(std::collections::BTreeMap::new()))
-        .unwrap();
-
-    // The entry CID should use DAG-CBOR codec
-    let cid = entry.cid();
-    // Verify CID is valid (detailed codec checking is done by bs-multicid)
-    assert!(!cid.is_null());
+    let rejected = Log::try_from(wire.as_slice());
+    assert!(
+        matches!(rejected, Err(Error::Log(LogError::DuplicateEntry(_)))),
+        "the duplicate entry CID rejects: {rejected:?}",
+    );
 }

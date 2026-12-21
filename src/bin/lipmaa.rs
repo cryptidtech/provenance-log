@@ -4,7 +4,7 @@
     clippy::too_many_lines,
     clippy::match_same_arms
 )]
-// SPDX-License-Identifier: FSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 use provenance_log::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -1,0 +1,691 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Integration tests for the fork-resolution edges of the log
+//!
+//! The suite covers the rejection edges of `resolve_fork` and
+//! `try_replace` over real fixtures: the empty competition, the
+//! candidate disagreement, the unverifiable fork, the drop of a
+//! leaf-reusing candidate, the stable winner over a second call, the
+//! full tie that keeps the first candidate, the ladder rungs over the
+//! public ladder API, the losing and winning replacements, the genesis
+//! and open-position bans, the re-entry ban of a discarded leaf, and
+//! the non-grant lock that binds no root.
+//!
+//! The leaf fixtures of the suite ride a stateful site key, so every
+//! signature consumes the next one-time leaf of the key, the site
+//! signer carries the state the last entry consumed, and the candidate
+//! leaf rungs take their material from the signer states of the site.
+
+#[path = "common/mod.rs"]
+mod common;
+
+use common::{
+    Signer, append_entry_over, data_op, ml_dsa_key, next_seqno, public_bytes, record_of, site_lock,
+};
+use multi_cid::Cid;
+use multi_codec::Codec;
+use multi_key::Multikey;
+use multi_trait::Null as _;
+use multi_vlad::{Builder as VladBuilder, Vlad};
+use provenance_log::Key;
+use provenance_log::engine::LockInstruction;
+use provenance_log::entry::BuildInputs;
+use provenance_log::error::{Error, LogError, ProposalError};
+use provenance_log::ladder::{Candidate, LadderError, select_winner};
+use provenance_log::lock::LockBinding;
+use provenance_log::pairs::{Kvp, OneTimePairs};
+use provenance_log::provider::registry::SchemeClass;
+use provenance_log::types::{CheckCount, SeqNo};
+use provenance_log::{Entry, Log, Op};
+use std::collections::BTreeMap;
+
+/// the stateful leaf site: the ephemeral key the VLAD commit signs, the
+/// stateful primary key the entry publishes, and the root lock over the
+/// ephemeral key
+///
+/// The genesis entry consumes the possession leaf of the primary, the
+/// possession leaf of the recovery, and the genesis proof's leaf of the
+/// ephemeral key, and every appended entry signs the standing lock with
+/// the next one-time leaf the site signer carries, so the candidate
+/// states ride the one-time ledger of the site.
+struct LeafSite {
+    /// the genesis VLAD the site minted
+    vlad: Vlad,
+    /// the assembled log
+    log: Log,
+    /// the state the genesis entry's ops leave
+    committed: Kvp,
+    /// the site signer over the primary key
+    signer: Signer,
+    /// the public of the standing key the lock checks
+    lock_public: Vec<u8>,
+    /// the root binding the site binds
+    root_binding: LockBinding,
+    /// the standing root lock
+    root_lock: provenance_log::proof::Multiproof,
+}
+
+/// the previous link of one competitor at `seqno`, the address of the
+/// entry before the fork position
+fn prev_at(log: &Log, seqno: u64) -> Cid {
+    log.entries
+        .values()
+        .find(|entry| entry.seqno().as_u64() + 1 == seqno)
+        .map_or_else(Cid::null, |entry| entry.address().clone())
+}
+
+/// the lipmaa link of one competitor at `seqno`
+fn fork_lipmaa(log: &Log, seqno: SeqNo) -> Cid {
+    if seqno.is_lipmaa() {
+        let target = seqno.lipmaa().as_u64();
+        log.entries
+            .values()
+            .find(|entry| entry.seqno().as_u64() == target)
+            .map_or_else(Cid::null, |entry| entry.address().clone())
+    } else {
+        Cid::null()
+    }
+}
+
+/// the signer whose keys carry the next unconsumed leaf of the site
+#[must_use]
+fn next_signer(site: &LeafSite) -> Signer {
+    let mut next = site.signer.clone();
+    next.absorb();
+    next
+}
+
+/// mints one depth-three merkle-Lamport key of the ceremony suite,
+/// whose tree carries the leaves the suite's runs consume
+#[must_use]
+fn leaf_key() -> Multikey {
+    multi_key::Builder::new_from_random_bytes_with_depth(
+        Codec::LamportMerkleBlake3256Priv,
+        3,
+        &mut rand_010::rng(),
+    )
+    .expect("the leaf key builder stages")
+    .try_build()
+    .expect("the leaf key mints")
+}
+
+#[must_use]
+fn leaf_site() -> LeafSite {
+    let ephemeral = leaf_key();
+    let primary = leaf_key();
+    let recovery = ml_dsa_key();
+    let primary_public = public_bytes(&primary);
+    let recovery_public = public_bytes(&recovery);
+    let lock_public = public_bytes(&ephemeral);
+    let root_lock = site_lock(&lock_public);
+    // leaf 0 of the ephemeral signs the combined lock bytes, and the
+    // advanced ephemeral state returns for the genesis proof's leaf
+    let (vlad, leaf_one) = VladBuilder::default()
+        .with_signing_key(&ephemeral)
+        .with_message(&root_lock.encode())
+        .try_build_advance()
+        .expect("the leaf site VLAD builds");
+    let ops = vec![
+        data_op("/keys/primary", &primary_public),
+        data_op("/keys/recovery", &recovery_public),
+    ];
+    let root_binding = LockBinding::new(Key::default(), root_lock.clone()).expect("the root binds");
+    let mut proposed = Kvp::new();
+    for op in &ops {
+        proposed
+            .apply_op(op)
+            .expect("the leaf site genesis state applies");
+    }
+    let mut signer = Signer::with_keys(vec![primary, recovery, leaf_one]);
+    let provider = signer.provider(provenance_log::proof::Purpose::EventAuthorization);
+    let input = BuildInputs {
+        bindings: vec![root_binding.clone()],
+        governing: Vec::new(),
+        op_signers: vec![Some(primary_public), Some(recovery_public)],
+        change_signers: BTreeMap::new(),
+        authorization_lock: root_lock.clone(),
+        authorization_signer: lock_public.clone(),
+        genesis: true,
+    };
+    let genesis_entry = provenance_log::entry::Builder::new()
+        .with_vlad(&vlad)
+        .with_seqno(&provenance_log::types::SeqNo::FIRST)
+        .with_ops(&ops)
+        .try_build(&Kvp::new(), &proposed, &provider, &input)
+        .expect("the leaf site genesis entry builds");
+    drop(provider);
+    signer.absorb();
+    let mut log = provenance_log::log::Builder::new()
+        .with_vlad(&vlad)
+        .append_entry(&genesis_entry)
+        .try_build()
+        .expect("the leaf site log builds");
+    let mut consumed = OneTimePairs::new();
+    for item in log.verify() {
+        consumed.merge(&item.expect("the leaf site log replays").consumed);
+    }
+    log.consumed_one_time = consumed.export();
+    LeafSite {
+        vlad,
+        log,
+        committed: proposed,
+        signer,
+        lock_public,
+        root_binding,
+        root_lock,
+    }
+}
+
+/// the standing build inputs of the leaf site
+#[must_use]
+fn leaf_inputs(site: &LeafSite, bindings: Vec<LockBinding>) -> BuildInputs {
+    BuildInputs {
+        authorization_lock: site.root_lock.clone(),
+        authorization_signer: site.lock_public.clone(),
+        bindings,
+        governing: vec![site.root_binding.clone()],
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
+        genesis: false,
+    }
+}
+
+/// commits one leaf entry that re-declares the standing root binding,
+/// and the site signer carries the state the entry consumed
+#[must_use]
+fn append_leaf(site: &mut LeafSite, ops: &[Op]) -> Entry {
+    let bindings = vec![site.root_binding.clone()];
+    let inputs = leaf_inputs(site, bindings);
+    let mut signer = next_signer(site);
+    let entry = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        ops,
+        &inputs,
+        &mut signer,
+    );
+    site.signer = signer;
+    entry
+}
+
+/// stages one leaf candidate at the open position over one signer
+#[must_use]
+fn stage_leaf(site: &LeafSite, ops: &[Op], signer: &mut Signer) -> Entry {
+    let bindings = vec![site.root_binding.clone()];
+    let inputs = leaf_inputs(site, bindings);
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = common::links_of(&site.log, seqno);
+    let (entry, _proposed) = common::build_entry(
+        &site.vlad,
+        &site.committed,
+        seqno,
+        &prev,
+        &lipmaa,
+        ops,
+        &inputs,
+        signer,
+    );
+    entry
+}
+
+#[test]
+fn an_empty_competition_reports_no_competitor() {
+    let site = leaf_site();
+    let rejected = site.log.resolve_fork(&[]);
+    assert!(
+        matches!(rejected, Err(Error::Ladder(LadderError::NoCompetitor))),
+        "the empty candidate list rejects with no competitor: {rejected:?}",
+    );
+    let record = OneTimePairs::new();
+    let rejected = select_winner(&[], &record);
+    assert!(
+        matches!(rejected, Err(LadderError::NoCompetitor)),
+        "the empty ladder rejects with no competitor: {rejected:?}",
+    );
+}
+
+#[test]
+fn disagreeing_candidates_reject_the_call() {
+    let mut site = leaf_site();
+    let _first = append_leaf(&mut site, &[data_op("/fork/branch", b"first")]);
+    let _second = append_leaf(&mut site, &[data_op("/fork/branch", b"second")]);
+    let seqno = next_seqno(&site.log);
+    let (_prev, lipmaa) = common::links_of(&site.log, seqno);
+    // the valid candidate at the open position, and a candidate whose
+    // previous link names the genesis entry
+    let mut first = site.signer.clone();
+    let valid = stage_leaf(&site, &[data_op("/fork/branch", b"valid")], &mut first);
+    let bindings = vec![site.root_binding.clone()];
+    let inputs = leaf_inputs(&site, bindings);
+    let (disagreeing, _proposed) = common::build_entry(
+        &site.vlad,
+        &site.committed,
+        seqno,
+        &site.log.foot,
+        &lipmaa,
+        &[],
+        &inputs,
+        &mut site.signer.clone(),
+    );
+    let rejected = site.log.resolve_fork(&[valid, disagreeing]);
+    assert!(
+        matches!(
+            rejected,
+            Err(Error::Log(LogError::ForkCandidatesDisagree { .. }))
+        ),
+        "the disagreeing candidates reject the call: {rejected:?}",
+    );
+}
+
+#[test]
+fn a_fork_of_unverifiable_candidates_rejects_unresolvable() {
+    let mut site = leaf_site();
+    let _first = append_leaf(&mut site, &[]);
+    // both candidates sign over the wrong key: the build consults its
+    // own signer ring, and the committed lock checks the site key, so
+    // both candidates leave the verification and the fork rejects
+    let outsider = ml_dsa_key();
+    let outsider_public = public_bytes(&outsider);
+    let mut ring = Signer::with_keys(Vec::from([outsider]));
+    let mut first = ring.clone();
+    let bindings = vec![site.root_binding.clone()];
+    let inputs = BuildInputs {
+        authorization_lock: site.root_lock.clone(),
+        authorization_signer: outsider_public,
+        bindings,
+        governing: vec![site.root_binding.clone()],
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
+        genesis: false,
+    };
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = common::links_of(&site.log, seqno);
+    let (wrong_one, _first_proposed) = common::build_entry(
+        &site.vlad,
+        &site.committed,
+        seqno,
+        &prev,
+        &lipmaa,
+        &[data_op("/fork/leaf", b"one")],
+        &inputs,
+        &mut first,
+    );
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = common::links_of(&site.log, seqno);
+    let (wrong_two, _second_proposed) = common::build_entry(
+        &site.vlad,
+        &site.committed,
+        seqno,
+        &prev,
+        &lipmaa,
+        &[data_op("/fork/leaf", b"two")],
+        &inputs,
+        &mut ring,
+    );
+    let rejected = site.log.resolve_fork(&[wrong_one, wrong_two]);
+    assert!(
+        matches!(rejected, Err(Error::Log(LogError::ForkUnresolvable { .. }))),
+        "the unverifiable candidates reject unresolvable: {rejected:?}",
+    );
+}
+
+#[test]
+fn a_leaf_reuse_drops_one_candidate_and_the_call_continues() {
+    let mut site = leaf_site();
+    // the signer state before the append is the state the appended
+    // entry consumes, so a clone of it reuses one recorded position and
+    // the ledger of the fork position rejects the candidate at the check
+    let mut reusing = site.signer.clone();
+    let _first = append_leaf(&mut site, &[]);
+    let reusing_entry = stage_leaf(&site, &[data_op("/fork/leaf", b"reusing")], &mut reusing);
+    // the signer state after the append carries the next leaf, which
+    // stays fresh over the fork's seed
+    let mut fresh = next_signer(&site);
+    let fresh_entry = stage_leaf(&site, &[data_op("/fork/leaf", b"valid")], &mut fresh);
+    let winner = site.log.resolve_fork(&[reusing_entry, fresh_entry]);
+    assert_eq!(winner.expect("the fresh candidate wins"), 1);
+}
+
+#[test]
+fn a_second_resolve_call_reports_the_same_winner() {
+    let mut site = leaf_site();
+    let _first = append_leaf(&mut site, &[]);
+    let mut fresh = next_signer(&site);
+    let candidate = stage_leaf(&site, &[data_op("/fork/leaf", b"candidate")], &mut fresh);
+    let once = site.log.resolve_fork(std::slice::from_ref(&candidate));
+    let again = site.log.resolve_fork(&[candidate]);
+    assert_eq!(once.expect("the first call resolves"), 0);
+    assert_eq!(again.expect("the second call resolves"), 0);
+}
+
+#[test]
+fn a_full_fork_tie_keeps_the_first_candidate() {
+    let mut site = leaf_site();
+    let _first = append_leaf(&mut site, &[]);
+    // both candidates sign the same next leaf: the clones share the
+    // signer state the site carries, and the rungs find no difference,
+    // so the first candidate stays in its position
+    let base = next_signer(&site);
+    let mut one = base.clone();
+    let first = stage_leaf(&site, &[data_op("/fork/leaf", b"first")], &mut one);
+    let mut two = base;
+    let second = stage_leaf(&site, &[data_op("/fork/leaf", b"second")], &mut two);
+    let winner = site.log.resolve_fork(&[first.clone(), second.clone()]);
+    assert_eq!(winner.expect("the tie keeps the first"), 0);
+    let winner = site.log.resolve_fork(&[second, first]);
+    assert_eq!(winner.expect("the tie keeps the first"), 0);
+}
+
+#[test]
+fn a_losing_replacement_leaves_the_log_unchanged() {
+    let mut site = leaf_site();
+    // the state before the append is the state the appended entry
+    // consumes, so a clone of it carries the same leaf as the log's own
+    // entry, and the full tie keeps the own entry
+    let mut tied = site.signer.clone();
+    let first = append_leaf(&mut site, &[data_op("/fork/leaf", b"one")]);
+    let bindings = vec![site.root_binding.clone()];
+    let inputs = leaf_inputs(&site, bindings);
+    let seqno = SeqNo::new(1);
+    let prev = prev_at(&site.log, 1);
+    let lipmaa = fork_lipmaa(&site.log, seqno);
+    let (competitor, _proposed) = common::build_entry(
+        &site.vlad,
+        &site.committed,
+        seqno,
+        &prev,
+        &lipmaa,
+        &[data_op("/fork/leaf", b"tied")],
+        &inputs,
+        &mut tied,
+    );
+    let before = site.log.clone();
+    let record_before = site.log.consumed_one_time.clone();
+    let replaced = site
+        .log
+        .try_replace(&competitor)
+        .expect("the replace call of a valid tie succeeds");
+    assert!(
+        !replaced,
+        "the log's own entry wins the tie and keeps the log",
+    );
+    assert_eq!(site.log.head, before.head, "the head of the log stays");
+    assert_eq!(
+        site.log.entries.len(),
+        before.entries.len(),
+        "the entries of the log stay",
+    );
+    assert_eq!(
+        site.log.consumed_one_time, record_before,
+        "the committed record stays",
+    );
+    assert_eq!(
+        first.seqno().as_u64(),
+        1,
+        "the fixture rides the first position after the genesis entry",
+    );
+}
+
+#[test]
+fn a_winning_replacement_discards_the_later_entries() {
+    let mut site = leaf_site();
+    let _first = append_leaf(&mut site, &[data_op("/fork/leaf", b"one")]);
+    let _second = append_leaf(&mut site, &[data_op("/fork/leaf", b"two")]);
+    // the competitor at seqno one carries a later leaf: the absorbed
+    // signer state rides the leaves of the two appended entries and one
+    // more, so its leaf outranks the leaf of the own entry at the fork
+    let mut fresh = next_signer(&site);
+    let bindings = vec![site.root_binding.clone()];
+    let inputs = leaf_inputs(&site, bindings);
+    let seqno = SeqNo::new(1);
+    let prev = prev_at(&site.log, 1);
+    let lipmaa = fork_lipmaa(&site.log, seqno);
+    let (competitor, _proposed) = common::build_entry(
+        &site.vlad,
+        &site.committed,
+        seqno,
+        &prev,
+        &lipmaa,
+        &[data_op("/fork/leaf", b"winner")],
+        &inputs,
+        &mut fresh,
+    );
+    let replaced = site
+        .log
+        .try_replace(&competitor)
+        .expect("the replace call of the later leaf succeeds");
+    assert!(replaced, "the later leaf wins the leaf rung");
+    let mut seqnos: Vec<u64> = site
+        .log
+        .entries
+        .values()
+        .map(|entry| entry.seqno().as_u64())
+        .collect();
+    seqnos.sort_unstable();
+    assert_eq!(
+        seqnos,
+        vec![0, 1],
+        "the log keeps the genesis entry and the winner",
+    );
+    assert_eq!(
+        site.log.head,
+        competitor.address().clone(),
+        "the head links the winner",
+    );
+    // the leaf of every discarded entry stays in the record, so one
+    // more entry over the discarded leaf position does not re-enter
+    let mut stale = site.signer.clone();
+    let bindings = vec![site.root_binding.clone()];
+    let inputs = leaf_inputs(&site, bindings);
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = common::links_of(&site.log, seqno);
+    let (reentry, _proposed) = common::build_entry(
+        &site.vlad,
+        &site.committed,
+        seqno,
+        &prev,
+        &lipmaa,
+        &[data_op("/fork/leaf", b"reentry")],
+        &inputs,
+        &mut stale,
+    );
+    let rejected = site.log.try_append(&reentry);
+    assert!(
+        rejected.is_err(),
+        "the discarded leaf position does not re-enter: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), 2);
+    assert_eq!(site.log.head, competitor.address().clone());
+}
+
+#[test]
+fn a_genesis_replacement_rejects() {
+    let mut site = leaf_site();
+    let genesis = site.log.entries[&site.log.foot].clone();
+    let rejected = site.log.try_replace(&genesis);
+    assert!(
+        matches!(rejected, Err(Error::Log(LogError::GenesisReplacement))),
+        "the genesis position does not trade away: {rejected:?}",
+    );
+}
+
+#[test]
+fn a_replace_at_an_open_position_rejects() {
+    let mut site = leaf_site();
+    let _first = append_leaf(&mut site, &[]);
+    let mut fresh = next_signer(&site);
+    let open = stage_leaf(&site, &[data_op("/fork/leaf", b"open")], &mut fresh);
+    let rejected = site.log.try_replace(&open);
+    assert!(
+        matches!(rejected, Err(Error::Log(LogError::InvalidSeqno))),
+        "the position no entry of the log carries rejects: {rejected:?}",
+    );
+}
+
+#[test]
+fn a_non_grant_lock_rejects_the_root_binding() {
+    let mut site = leaf_site();
+    // the binding whose lock authorizes by no signature, threshold, or
+    // possession check: the pure stack check carries no grant, so the
+    // acceptance gate of the entry rejects the rebinding
+    let stack_lock = common::custom_lock(
+        provenance_log::proof::Purpose::EventAuthorization,
+        Vec::from([common::bytes_value(b"same"), common::bytes_value(b"same")]),
+        Vec::from([
+            common::push(1),
+            common::push(2),
+            LockInstruction::CheckEqVerify,
+        ]),
+        Vec::new(),
+    );
+    let binding = LockBinding::new(Key::default(), stack_lock).expect("the root binds");
+    let mut stale = site.signer.clone();
+    let inputs = leaf_inputs(&site, Vec::from([binding]));
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = common::links_of(&site.log, seqno);
+    let (change, _proposed) = common::build_entry(
+        &site.vlad,
+        &site.committed,
+        seqno,
+        &prev,
+        &lipmaa,
+        &[],
+        &inputs,
+        &mut stale,
+    );
+    let rejected = site.log.try_append(&change);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Proposal(
+                ProposalError::RootBindingNotGrant
+                    | ProposalError::RootBindingNotEventAuthorization,
+            ))
+        ),
+        "the lock with no grant check binds no root: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), 1, "the rebinding left the log");
+}
+
+#[test]
+fn a_recovery_class_outranks_the_single_signer_at_the_same_count() {
+    let record = OneTimePairs::new();
+    let single = Candidate {
+        check_count: CheckCount::new(1),
+        scheme_class: SchemeClass::SingleSigner,
+        declared_key: Vec::from([0xAA_u8, 0xEE, 0x04]),
+        state_position: None,
+    };
+    let threshold = Candidate {
+        check_count: CheckCount::new(1),
+        scheme_class: SchemeClass::Threshold,
+        declared_key: Vec::from([0x11_u8, 0x42, 0x08]),
+        state_position: None,
+    };
+    let later = select_winner(&[single.clone(), threshold.clone()], &record);
+    assert_eq!(later.expect("the threshold class wins"), 1);
+    let earlier = select_winner(&[threshold, single], &record);
+    assert_eq!(earlier.expect("the threshold class wins as first"), 0);
+}
+
+#[test]
+fn a_lower_declared_key_outranks_at_the_key_rung() {
+    let record = OneTimePairs::new();
+    let high = Candidate {
+        check_count: CheckCount::new(1),
+        scheme_class: SchemeClass::SingleSigner,
+        declared_key: Vec::from([0xF0_u8, 0x0D, 0x00]),
+        state_position: None,
+    };
+    let low = Candidate {
+        check_count: CheckCount::new(1),
+        scheme_class: SchemeClass::SingleSigner,
+        declared_key: Vec::from([0x0F_u8, 0x0D, 0x00]),
+        state_position: None,
+    };
+    let later = select_winner(&[high.clone(), low.clone()], &record);
+    assert_eq!(later.expect("the lower declared key wins at index one"), 1);
+    let earlier = select_winner(&[low, high], &record);
+    assert_eq!(earlier.expect("the lower declared key wins as first"), 0);
+}
+
+#[test]
+fn a_later_leaf_outranks_at_the_leaf_rung() {
+    let record = OneTimePairs::new();
+    let earlier_leaf = Candidate {
+        check_count: CheckCount::new(1),
+        scheme_class: SchemeClass::SingleSigner,
+        declared_key: Vec::from([0xBE_u8, 0xEF, 0x05]),
+        state_position: Some(1),
+    };
+    let later_leaf = Candidate {
+        check_count: CheckCount::new(1),
+        scheme_class: SchemeClass::SingleSigner,
+        declared_key: Vec::from([0xBE_u8, 0xEF, 0x05]),
+        state_position: Some(2),
+    };
+    let later = select_winner(&[earlier_leaf.clone(), later_leaf.clone()], &record);
+    assert_eq!(later.expect("the later leaf wins at index one"), 1);
+    let earlier = select_winner(&[later_leaf, earlier_leaf], &record);
+    assert_eq!(earlier.expect("the later leaf wins as first"), 0);
+}
+
+#[test]
+fn a_lowest_check_count_outranks_at_the_count_rung() {
+    let record = OneTimePairs::new();
+    let low = Candidate {
+        check_count: CheckCount::new(1),
+        scheme_class: SchemeClass::SingleSigner,
+        declared_key: Vec::from([0x01_u8, 0x02, 0x03]),
+        state_position: None,
+    };
+    let high = Candidate {
+        check_count: CheckCount::new(3),
+        scheme_class: SchemeClass::SingleSigner,
+        declared_key: Vec::from([0x01_u8, 0x02, 0x03]),
+        state_position: None,
+    };
+    let later = select_winner(&[high.clone(), low.clone()], &record);
+    assert_eq!(later.expect("the lower check count wins at index one"), 1);
+    let earlier = select_winner(&[low, high], &record);
+    assert_eq!(earlier.expect("the lower check count wins as first"), 0);
+}
+
+#[test]
+fn a_leaf_position_the_record_holds_rejects_the_ladder() {
+    let key = Vec::from(b"one-time-key");
+    let record = record_of(&key, 5);
+    let reuse = Candidate {
+        check_count: CheckCount::new(1),
+        scheme_class: SchemeClass::SingleSigner,
+        declared_key: key.clone(),
+        state_position: Some(5),
+    };
+    let fresh = Candidate {
+        check_count: CheckCount::new(1),
+        scheme_class: SchemeClass::SingleSigner,
+        declared_key: key,
+        state_position: Some(6),
+    };
+    let rejected = select_winner(&[fresh.clone(), reuse.clone()], &record);
+    assert!(
+        matches!(
+            rejected,
+            Err(LadderError::LeafReuse { index, position })
+                if index == 1 && position == 5,
+        ),
+        "the reused position rejects the call: {rejected:?}",
+    );
+    // a second call with the reused candidate first reports the same
+    // index: the rejection names the call order
+    let rejected = select_winner(&[reuse, fresh], &record);
+    assert!(
+        matches!(
+            rejected,
+            Err(LadderError::LeafReuse { index, position })
+                if index == 0 && position == 5,
+        ),
+        "the reused position rejects the call at its index: {rejected:?}",
+    );
+}
