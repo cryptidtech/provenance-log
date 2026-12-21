@@ -17,8 +17,9 @@ use multi_hash::{Builder as MultihashBuilder, Multihash};
 use multi_key::{Multikey, ViewBuilder};
 use multi_proof::CryptoProvider;
 use multi_proof::{Builder as ContainerBuilder, PublicValue};
-use multi_transcript::{Instruction, ValueIndex};
+use multi_transcript::ValueIndex;
 use multi_vlad::Vlad;
+use provenance_log::engine::LockInstruction;
 use provenance_log::entry::{BuildInputs, Publication};
 use provenance_log::genesis::{self, Genesis};
 use provenance_log::node::{LockAddress, NodeKind, NodeUpdate};
@@ -713,7 +714,7 @@ pub fn kv_entry(ops: &[Op]) -> Entry {
 pub fn custom_verifier(
     purpose: Purpose,
     values: Vec<PublicValue>,
-    instructions: Vec<Instruction>,
+    instructions: Vec<LockInstruction>,
 ) -> Multiproof {
     ContainerBuilder::engine(purpose, provenance_log::proof::Family::Signature)
         .public_values(values)
@@ -738,8 +739,8 @@ pub fn custom_verifier(
 pub fn custom_lock(
     purpose: Purpose,
     values: Vec<PublicValue>,
-    verifier: Vec<Instruction>,
-    prover: Vec<Instruction>,
+    verifier: Vec<LockInstruction>,
+    prover: Vec<LockInstruction>,
 ) -> Multiproof {
     ContainerBuilder::engine(purpose, provenance_log::proof::Family::Signature)
         .public_values(values)
@@ -765,8 +766,8 @@ pub fn reference(name: &str) -> PublicValue {
 
 /// one `push` of a public value
 #[must_use]
-pub fn push(index: u32) -> Instruction {
-    Instruction::Push(ValueIndex::new(index))
+pub fn push(index: u32) -> LockInstruction {
+    LockInstruction::Push(ValueIndex::new(index))
 }
 
 /// the standing-shaped entry-authorization verifier over one state path
@@ -791,16 +792,16 @@ pub fn ea_verifier_over(path: &str) -> Multiproof {
             push(1),
             push(2),
             push(3),
-            Instruction::Absorb,
+            LockInstruction::Absorb,
             push(4),
-            Instruction::Squeeze,
-            Instruction::Over,
-            Instruction::Over,
+            LockInstruction::Squeeze,
+            LockInstruction::Over,
+            LockInstruction::Over,
             push(5),
-            Instruction::CheckDetachedSignature,
-            Instruction::Pop,
+            LockInstruction::CheckDetachedSignature,
+            LockInstruction::Pop,
             push(6),
-            Instruction::CheckDetachedSignature,
+            LockInstruction::CheckDetachedSignature,
         ],
     )
 }
@@ -829,25 +830,25 @@ pub fn ea_lock_over(path: &str) -> Multiproof {
             push(1),
             push(2),
             push(3),
-            Instruction::Absorb,
+            LockInstruction::Absorb,
             push(4),
-            Instruction::Squeeze,
-            Instruction::Over,
-            Instruction::Over,
+            LockInstruction::Squeeze,
+            LockInstruction::Over,
+            LockInstruction::Over,
             push(5),
-            Instruction::CheckDetachedSignature,
-            Instruction::Pop,
+            LockInstruction::CheckDetachedSignature,
+            LockInstruction::Pop,
             push(6),
-            Instruction::CheckDetachedSignature,
+            LockInstruction::CheckDetachedSignature,
         ],
         vec![
             push(2),
             push(3),
-            Instruction::Absorb,
+            LockInstruction::Absorb,
             push(4),
-            Instruction::Squeeze,
+            LockInstruction::Squeeze,
             push(7),
-            Instruction::Sign,
+            LockInstruction::Sign,
         ],
     )
 }

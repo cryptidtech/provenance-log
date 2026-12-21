@@ -44,6 +44,7 @@ use crate::proof::Multiproof;
 use crate::provider::{PassDetail, PassDetailled};
 use crate::types::{CheckCount, Pass, StackValue};
 use crate::value::Value;
+use multi_codec::Codec;
 use multi_proof::{
     Context, CryptoProvider, Engine, MpcithInputs, PublicValue, Stack, StackError, Verdict,
 };
@@ -507,16 +508,21 @@ impl<'a, C> RunCore<'a, C> {
             Some(PublicValue::Bytes(bytes)) => bytes.clone(),
             _ => return Err(EvalError::UnsupportedHash { code: 0 }),
         };
-        let (code, rest) = u64::try_decode_from(&sigil_bytes)
+        let (codec, rest) = Codec::try_decode_from(&sigil_bytes)
             .map_err(|_| EvalError::UnsupportedHash { code: 0 })?;
         if !rest.is_empty() {
             return Err(EvalError::UnsupportedHash { code: 0 });
         }
-        if cfg!(feature = "fips") && code != SHA2_512_SIGIL {
-            return Err(EvalError::UnsupportedHash { code });
+        if cfg!(feature = "fips") && codec != SHA2_512_SIGIL {
+            return Err(EvalError::UnsupportedHash {
+                code: u64::from(codec),
+            });
         }
-        let transcript = AnyTranscript::from_sigil(code, SPONGE_DOMAIN)
-            .map_err(|_| EvalError::UnsupportedHash { code })?;
+        let transcript = AnyTranscript::from_codec(codec, SPONGE_DOMAIN).map_err(|_| {
+            EvalError::UnsupportedHash {
+                code: u64::from(codec),
+            }
+        })?;
         Ok(Self {
             stack: std::mem::replace(stack, Stack::new()),
             committed,

@@ -24,8 +24,9 @@ use common::{
 use multi_hash::Multihash;
 use multi_proof::{Builder, Context as _, FullSet, PublicValue, Stack};
 use multi_trait::EncodeInto as _;
-use multi_transcript::{Instruction, TranscriptRole};
+use multi_transcript::{Instruction, TranscriptRole, ValueIndex};
 use provenance_log::context::{EntryContext, EvalError};
+use provenance_log::engine::LockInstruction;
 use provenance_log::entry::canonical_address;
 use provenance_log::entry::{BuildInputs, Publication};
 use provenance_log::error::{EntryError, ProposalError};
@@ -436,23 +437,23 @@ fn the_two_signer_paths_rule_rejects_a_thin_authorization_lock() {
             push(1),
             push(2),
             push(3),
-            Instruction::Absorb,
+            LockInstruction::Absorb,
             push(4),
-            Instruction::Squeeze,
-            Instruction::Over,
-            Instruction::Over,
+            LockInstruction::Squeeze,
+            LockInstruction::Over,
+            LockInstruction::Over,
             push(5),
-            Instruction::CheckDetachedSignature,
-            Instruction::Pop,
+            LockInstruction::CheckDetachedSignature,
+            LockInstruction::Pop,
         ],
         vec![
             push(2),
             push(3),
-            Instruction::Absorb,
+            LockInstruction::Absorb,
             push(4),
-            Instruction::Squeeze,
+            LockInstruction::Squeeze,
             push(6),
-            Instruction::Sign,
+            LockInstruction::Sign,
         ],
     );
     let mut committed = Kvp::new();
@@ -919,11 +920,11 @@ mod passing {
 
     /// the provider whose every check passes
     #[derive(Debug)]
-    pub(super) struct PassProvider;
+    pub struct PassProvider;
 
     /// the error of the passing provider, which no method raises
     #[derive(Debug)]
-    pub(super) struct PassError;
+    pub struct PassError;
 
     impl core::fmt::Display for PassError {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -935,7 +936,7 @@ mod passing {
 
     /// the check verdict of the passing provider, always passed
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) struct PassVerdict;
+    pub struct PassVerdict;
 
     impl Verdict for PassVerdict {
         fn passed(&self) -> bool {
@@ -1050,12 +1051,12 @@ fn sha3_sigil_lock() -> Multiproof {
             PublicValue::Bytes(b"message-bytes".to_vec()),
             PublicValue::Bytes(b"public-key-bytes".to_vec()),
         ])
-        .hash(0x14)
+        .hash(multi_codec::Codec::Sha3512)
         .verifier(vec![
             push(1),
             push(2),
             push(3),
-            Instruction::CheckDetachedSignature,
+            LockInstruction::CheckDetachedSignature,
         ])
         .try_build()
         .expect("the SHA3-512 lock builds")
@@ -1144,16 +1145,16 @@ fn a_prover_run_without_a_signer_binding_rejects() {
             push(1),
             push(2),
             push(3),
-            Instruction::CheckDetachedSignature,
+            LockInstruction::CheckDetachedSignature,
         ],
         vec![
             push(1),
             push(2),
-            Instruction::Absorb,
+            LockInstruction::Absorb,
             push(3),
-            Instruction::Squeeze,
+            LockInstruction::Squeeze,
             push(4),
-            Instruction::Sign,
+            LockInstruction::Sign,
         ],
     );
     // the run start passes for the empty stack and the SHA2-512 sigil,
@@ -1195,7 +1196,11 @@ fn a_full_set_container_with_an_out_of_set_instruction_fails_the_rebind() {
                 PublicValue::Bytes(b"one".to_vec()),
                 PublicValue::Bytes(b"two".to_vec()),
             ])
-            .verifier(vec![push(1), push(2), Instruction::CheckNeVerify])
+            .verifier(vec![
+                Instruction::Push(ValueIndex::new(1)),
+                Instruction::Push(ValueIndex::new(2)),
+                Instruction::CheckNeVerify,
+            ])
             .try_build()
             .expect("the full-table container builds");
     // the rebind of the container to the lock engine rejects the guard

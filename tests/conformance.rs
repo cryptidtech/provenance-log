@@ -17,9 +17,10 @@
 //! - two transcript-rejection vectors: the transcript constructor
 //!   rejects, and its `kind()` string compares with the expectation.
 //! - thirty-four set-rejection vectors: the instruction tags 21 to 25
-//!   and 28 to 30 stay outside the instruction set of the log, so the
-//!   container build rejects through the set conversion, and the decode
-//!   of the hand-assembled container wire rejects with the same
+//!   and 28 to 30 stay outside the instruction set of the log, so every
+//!   instruction of such a vector rejects the set conversion of the
+//!   lock-engine instruction list, and the decode of the
+//!   hand-assembled container wire rejects with the same
 //!   `InstructionNotInSet` error and the same tag. The decode is the
 //!   contract: a rejected wire enters no run.
 //!
@@ -100,11 +101,11 @@ use multi_proof::multiproof::CONTAINER_VERSION;
 use multi_proof::{Builder, CryptoProvider, Error, PublicValue, Reference, SIGIL, Verdict};
 use multi_trait::EncodeInto as _;
 use multi_transcript::{
-    ErrorKind, ExpectedOutcome, Instruction, ScriptedCheck, Transcript, TranscriptRole, ValueIndex,
-    Vector, VectorValue, vectors,
+    ErrorKind, ExpectedOutcome, Instruction, InstructionSet, ScriptedCheck, Transcript,
+    TranscriptRole, ValueIndex, Vector, VectorValue, vectors,
 };
 use provenance_log::context::EvalError;
-use provenance_log::engine::PlogEngine;
+use provenance_log::engine::{LockInstruction, PlogEngine};
 use provenance_log::node::LockAddress;
 use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::provider::{PassDetail, PassDetailled};
@@ -229,6 +230,19 @@ fn translated_instructions(vector: &Vector) -> Vec<Instruction> {
         .map(|instruction| match instruction {
             Instruction::Push(index) => Instruction::Push(ValueIndex::new(index.get() + 1)),
             other => *other,
+        })
+        .collect()
+}
+
+/// The typed instruction list of the log engine over one vector: the
+/// builder of the log carries the set of the engine as its list type,
+/// so every instruction of an in-set vector converts.
+fn lock_instructions(instructions: &[Instruction]) -> Vec<LockInstruction> {
+    instructions
+        .iter()
+        .map(|instruction| {
+            LockInstruction::from_instruction(*instruction)
+                .expect("every in-set vector instruction converts to the lock set")
         })
         .collect()
 }
@@ -502,10 +516,12 @@ fn vector_lock(vector: &Vector) -> Multiproof {
     )
     .public_values([translated_values(vector), filler_values(vector)].concat());
     let builder = match vector.role {
-        TranscriptRole::Verifier => builder.verifier(translated_instructions(vector)),
+        TranscriptRole::Verifier => {
+            builder.verifier(lock_instructions(&translated_instructions(vector)))
+        }
         TranscriptRole::Prover => builder
-            .verifier(filler_instructions(vector))
-            .prover(translated_instructions(vector)),
+            .verifier(lock_instructions(&filler_instructions(vector)))
+            .prover(lock_instructions(&translated_instructions(vector))),
     };
     builder
         .try_build()
@@ -582,8 +598,8 @@ fn container_wire(vector: &Vector) -> Vec<u8> {
     wire
 }
 
-/// The set rejection with the exact tag: the build and the decode of
-/// the wire must reject through `InstructionNotInSet`.
+/// The set rejection with the exact tag: the decode of the wire must
+/// reject through `InstructionNotInSet`.
 fn assert_not_in_set(vector: &Vector, error: &Error, tag: u64) {
     let Error::Transcript(reject) = &error else {
         panic!(
@@ -602,34 +618,24 @@ fn assert_not_in_set(vector: &Vector, error: &Error, tag: u64) {
     }
 }
 
-/// The rejection of one out-of-set vector: the build rejects through
-/// the set conversion, and the decode of the hand-assembled wire
-/// rejects with the same tag before any run.
+/// The rejection of one out-of-set vector: the instruction list of the
+/// log engine is the set type, so the set conversion runs in this suite
+/// and rejects at the first out-of-set instruction, and the decode of
+/// the hand-assembled wire rejects with the same tag before any run.
 fn proves_out_of_set(vector: &Vector, tag: u64) {
-    let build_error = match vector.role {
-        TranscriptRole::Verifier => Builder::<Purpose, Family, PlogEngine>::engine(
-            Purpose::EventAuthorization,
-            Family::Signature,
-        )
-        .public_values([translated_values(vector), filler_values(vector)].concat())
-        .verifier(translated_instructions(vector))
-        .try_build(),
-        TranscriptRole::Prover => Builder::<Purpose, Family, PlogEngine>::engine(
-            Purpose::EventAuthorization,
-            Family::Signature,
-        )
-        .public_values([translated_values(vector), filler_values(vector)].concat())
-        .verifier(filler_instructions(vector))
-        .prover(translated_instructions(vector))
-        .try_build(),
-    };
-    match build_error {
-        Err(error) => assert_not_in_set(vector, &error, tag),
-        Ok(_) => panic!(
-            "vector {} must reject at build: its tag {tag} sits outside the set",
-            vector.name,
-        ),
+    let mut rejected = None;
+    for instruction in translated_instructions(vector) {
+        if LockInstruction::from_instruction(instruction).is_none() {
+            rejected = Some(instruction.tag());
+            break;
+        }
     }
+    assert_eq!(
+        rejected,
+        Some(tag),
+        "vector {} rejects the set conversion at its tag",
+        vector.name,
+    );
 
     let wire = container_wire(vector);
     let error =

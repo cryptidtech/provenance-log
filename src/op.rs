@@ -3,12 +3,14 @@
 //! The ops of the name-path namespace
 //!
 //! An entry carries zero or more ops that mutate the node store: one
-//! [`Op::Update`] puts the optional field set of a [`NodeUpdate`] on a
+//! [`Op::Update`] puts the optional field set of a
+//! [`crate::node::NodeUpdate`] on a
 //! name path, and one [`Op::Delete`] removes the node at a name path.
 //! The update on an existing path changes only the fields it carries,
 //! and the update on a missing path creates the node there. A create
 //! must carry the lock, and it must carry the value of a file, so a
-//! bare create carries the [`NodeUpdate`] of the fields it names.
+//! bare create carries the [`crate::node::NodeUpdate`] of the fields it
+//! names.
 //!
 //! The wire form of one op is
 //!
@@ -20,7 +22,8 @@
 //! delete. The path rides one varbytes envelope, and the update frame
 //! follows only on the update op. A tag outside the set rejects the
 //! decode, and the trailing octets of one op frame stay exposed to the
-//! sequential parse behind [`TryDecodeFrom`], where the caller rejects
+//! sequential parse behind [`TryDecodeFrom`](multi_trait::TryDecodeFrom),
+//! where the caller rejects
 //! them on the entry level.
 
 use crate::error::OpError;

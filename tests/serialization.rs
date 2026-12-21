@@ -20,8 +20,9 @@ use multi_codec::Codec;
 use multi_hash::Multihash;
 use multi_proof::{Builder, FullSet, PublicValue};
 use multi_trait::EncodeInto as _;
-use multi_transcript::Instruction;
+use multi_transcript::{Instruction, ValueIndex};
 use multi_util::{CodecInfo as _, EncodingInfo as _};
+use provenance_log::engine::LockInstruction;
 use provenance_log::entry::{ENTRY_ADDRESS_LEN, ENTRY_PROOF_NAME, canonical_address};
 use provenance_log::genesis::Genesis;
 use provenance_log::node::NodeKind;
@@ -325,7 +326,7 @@ fn a_lock_of_container_version_65_does_not_decode() {
         push(1),
         push(2),
         push(3),
-        Instruction::CheckDetachedSignature,
+        LockInstruction::CheckDetachedSignature,
     ])
     .try_build()
     .expect("the lock builds");
@@ -388,7 +389,11 @@ fn an_entry_carrying_an_out_of_set_lock_does_not_decode() {
                 PublicValue::Bytes(b"one".to_vec()),
                 PublicValue::Bytes(b"two".to_vec()),
             ])
-            .verifier(vec![push(1), push(2), Instruction::CheckNeVerify])
+            .verifier(vec![
+                Instruction::Push(ValueIndex::new(1)),
+                Instruction::Push(ValueIndex::new(2)),
+                Instruction::CheckNeVerify,
+            ])
             .try_build()
             .expect("the full-table container builds");
     let bad_container = bad_lock.encode();

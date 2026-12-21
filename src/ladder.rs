@@ -7,7 +7,8 @@
 //! one of them becomes the next entry of the log, and the ladder of this
 //! module is the rule that picks the winner.
 //!
-//! One [`Candidate`] rides one competitor. The site that resolves the
+//! One [`crate::ladder::Candidate`] rides one competitor. The site that
+//! resolves the
 //! competition verifies every competitor against the same committed state
 //! first, and candidates that fail a step of the entry verification leave
 //! the ladder before any rung runs. Over the fully valid candidates:
@@ -34,7 +35,8 @@
 //! wins the full tie.
 //!
 //! A leaf reuse never reaches a rung: the entry verification rejects a
-//! reused one-time position, and [`select_winner`] re-checks the
+//! reused one-time position, and [`crate::ladder::select_winner`]
+//! re-checks the
 //! positions against the log's committed record before any rung runs.
 
 use crate::log::ReportedEntry;

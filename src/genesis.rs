@@ -14,7 +14,8 @@
 //!
 //! 1. Make the standing keys: the primary key pair, and the recovery
 //!    tier's depth-1 merkle-Lamport key that the split turns into its
-//!    `t`-of-`n` share set, both of the suite [`SUITE`] names.
+//!    `t`-of-`n` share set, both of the suite [`crate::genesis::SUITE`]
+//!    names.
 //! 2. Make the ephemeral depth-1 merkle-Lamport key. It has two leaves,
 //!    leaf 0 and leaf 1, and it signs exactly two signatures.
 //! 3. Make the genesis lock: the canonical genesis verifier over the

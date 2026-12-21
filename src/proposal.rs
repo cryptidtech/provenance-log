@@ -367,11 +367,11 @@ pub fn gate(entry: &Entry, committed: &Kvp) -> Result<(), crate::Error> {
 #[cfg(test)]
 mod tests {
     use super::check_authorization_form;
-    use crate::engine::PlogEngine;
+    use crate::engine::{LockInstruction, PlogEngine};
     use crate::error::ProposalError;
     use crate::proof::{Family, Multiproof, Purpose};
     use multi_proof::PublicValue;
-    use multi_transcript::{Instruction, ThresholdMinimum, ValueIndex};
+    use multi_transcript::{ThresholdMinimum, ValueIndex};
 
     /// the two byte values the verifier pushes of the test locks reach
     fn test_values() -> Vec<PublicValue> {
@@ -382,7 +382,7 @@ mod tests {
     }
 
     /// one event-authorization lock over one verifier transcript
-    fn authorization_lock(verifier: Vec<Instruction>) -> Multiproof {
+    fn authorization_lock(verifier: Vec<LockInstruction>) -> Multiproof {
         multi_proof::Builder::<Purpose, Family, PlogEngine>::engine(
             Purpose::EventAuthorization,
             Family::Signature,
@@ -398,13 +398,13 @@ mod tests {
     #[test]
     fn test_one_signature_check_and_one_eq_verify_fail_the_rule_of_two() {
         let lock = authorization_lock(vec![
-            Instruction::Push(ValueIndex::new(1)),
-            Instruction::Push(ValueIndex::new(1)),
-            Instruction::Push(ValueIndex::new(2)),
-            Instruction::CheckDetachedSignature,
-            Instruction::Push(ValueIndex::new(1)),
-            Instruction::Push(ValueIndex::new(2)),
-            Instruction::CheckEqVerify,
+            LockInstruction::Push(ValueIndex::new(1)),
+            LockInstruction::Push(ValueIndex::new(1)),
+            LockInstruction::Push(ValueIndex::new(2)),
+            LockInstruction::CheckDetachedSignature,
+            LockInstruction::Push(ValueIndex::new(1)),
+            LockInstruction::Push(ValueIndex::new(2)),
+            LockInstruction::CheckEqVerify,
         ]);
         let error = check_authorization_form(&lock).expect_err("the lock offers one path");
         assert!(
@@ -423,14 +423,14 @@ mod tests {
         let (minimum, signers) =
             ThresholdMinimum::pair(2, 3).expect("two of three obeys the threshold rule");
         let lock = authorization_lock(vec![
-            Instruction::Push(ValueIndex::new(1)),
-            Instruction::Push(ValueIndex::new(2)),
-            Instruction::Push(ValueIndex::new(1)),
-            Instruction::Push(ValueIndex::new(2)),
-            Instruction::Push(ValueIndex::new(1)),
-            Instruction::Push(ValueIndex::new(2)),
-            Instruction::Push(ValueIndex::new(1)),
-            Instruction::CheckThreshold(minimum, signers),
+            LockInstruction::Push(ValueIndex::new(1)),
+            LockInstruction::Push(ValueIndex::new(2)),
+            LockInstruction::Push(ValueIndex::new(1)),
+            LockInstruction::Push(ValueIndex::new(2)),
+            LockInstruction::Push(ValueIndex::new(1)),
+            LockInstruction::Push(ValueIndex::new(2)),
+            LockInstruction::Push(ValueIndex::new(1)),
+            LockInstruction::CheckThreshold(minimum, signers),
         ]);
         check_authorization_form(&lock).expect("the threshold offers two paths");
     }
@@ -445,10 +445,10 @@ mod tests {
         )
         .public_values(test_values())
         .verifier(vec![
-            Instruction::Push(ValueIndex::new(1)),
-            Instruction::Push(ValueIndex::new(1)),
-            Instruction::Push(ValueIndex::new(2)),
-            Instruction::CheckDetachedSignature,
+            LockInstruction::Push(ValueIndex::new(1)),
+            LockInstruction::Push(ValueIndex::new(1)),
+            LockInstruction::Push(ValueIndex::new(2)),
+            LockInstruction::CheckDetachedSignature,
         ])
         .try_build()
         .expect("the key-publication lock builds");

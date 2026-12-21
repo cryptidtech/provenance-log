@@ -13,7 +13,7 @@
 //!   proofs.
 //! - [`Entry::encode_without_proof`] drops one named proof from the
 //!   proofs map. The `/entry` value is this wire with
-//!   [`ENTRY_PROOF_NAME`] dropped.
+//!   [`crate::entry::ENTRY_PROOF_NAME`] dropped.
 //! - [`Entry::encode_body`] stops before the proofs section. The
 //!   `/ctx/entry/body` value is this wire.
 //!

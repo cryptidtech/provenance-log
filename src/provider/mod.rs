@@ -2,8 +2,9 @@
 
 //! The runtime crypto supplier of the log run
 //!
-//! [`PlogProvider`] implements the [`CryptoProvider`] trait of one run
-//! over the keyring it owns. The purpose of the run fixes at
+//! [`crate::provider::PlogProvider`] implements the
+//! [`CryptoProvider`](multi_proof::provider::CryptoProvider) trait of
+//! one run over the keyring it owns. The purpose of the run fixes at
 //! construction, and the codec allowlist of that purpose gates the
 //! signature methods, so one provider authorizes exactly one purpose.
 //!
@@ -50,10 +51,11 @@
 //!
 //! ## Error shape
 //!
-//! Every failure maps into [`ProviderError`], whose variant set stays
+//! Every failure maps into [`crate::provider::ProviderError`], whose
+//! variant set stays
 //! small and whose displays carry no key material. A method that cannot
 //! run reports an error, and a check that ran reports its cryptographic
-//! outcome in the [`Check`] result.
+//! outcome in the [`crate::provider::Check`] result.
 
 #[cfg(feature = "mpcith")]
 mod mpcith;

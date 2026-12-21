@@ -7,7 +7,7 @@
 //! scheme class the suite classifies into, the one-time property of the
 //! suite's codecs, the per-suite cap, and the activation status. The
 //! allowlists of [`super::allowlist`] and the signature pairing table of
-//! [`super::signature`] build on this table.
+//! `super::signature` build on this table.
 //!
 //! Suites the registry carries without implementing are
 //! [`SuiteStatus::GatePending`] and fail closed in the provider until

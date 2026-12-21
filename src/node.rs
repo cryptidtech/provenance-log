@@ -2,12 +2,14 @@
 
 //! The name-path nodes of the log namespace
 //!
-//! A name path ([`NamePath`]) is one slash-separated [`Key`], and every
-//! stored node ([`Node`]) carries a kind ([`NodeKind`]), the optional
-//! value of a file, and the optional lock address ([`LockAddress`]) of
-//! the verifier container that governs the node.
+//! A name path ([`crate::node::NamePath`]) is one slash-separated
+//! [`Key`], and every stored node ([`crate::node::Node`]) carries a kind
+//! ([`crate::node::NodeKind`]), the optional value of a file, and the
+//! optional lock address ([`crate::node::LockAddress`]) of the verifier
+//! container that governs the node.
 //!
-//! The [`NodeUpdate`] frame is the optional-field set of one update op.
+//! The [`crate::node::NodeUpdate`] frame is the optional-field set of
+//! one update op.
 //! Its wire form names each present field in ascending field id, so the
 //! frame carries no length of its own:
 //!
@@ -510,7 +512,7 @@ mod tests {
     use crate::error::OpError;
     use crate::proof::{Family, Purpose};
     use multi_proof::PublicValue;
-    use multi_transcript::{Instruction, InstructionSet};
+    use multi_transcript::ValueIndex;
 
     /// a small container of the log purpose, for the lock digest
     fn container() -> Multiproof {
@@ -522,10 +524,10 @@ mod tests {
                 PublicValue::Bytes(vec![0x07; 16]),
             ])
             .verifier(vec![
-                Instruction::Push(multi_transcript::ValueIndex::new(1)),
-                Instruction::Push(multi_transcript::ValueIndex::new(2)),
-                Instruction::Push(multi_transcript::ValueIndex::new(3)),
-                LockInstruction::CheckDetachedSignature.to_instruction(),
+                LockInstruction::Push(ValueIndex::new(1)),
+                LockInstruction::Push(ValueIndex::new(2)),
+                LockInstruction::Push(ValueIndex::new(3)),
+                LockInstruction::CheckDetachedSignature,
             ])
             .try_build()
             .unwrap()

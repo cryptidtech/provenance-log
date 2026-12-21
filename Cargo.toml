@@ -33,17 +33,17 @@ slow-tests = []
 
 [dependencies]
 multi-base = { version = "1.1", default-features = false }
-multi-codec = "2.0"
-multi-hash = "4.0"
-multi-key = "3.0"
-multi-proof = { path = "../multi-proof", version = "0.7" }
-multi-sig = "3.0"
-multi-sponge = "0.5"
-multi-transcript = { version = "0.4" }
+multi-codec = "4.1"
+multi-hash = "5.0"
+multi-key = "4.0"
+multi-proof = "0.9"
+multi-sig = "4.0"
+multi-sponge = "0.6"
+multi-transcript = "0.6"
 multi-trait = { version = "1.1", default-features = false }
-multi-util = "2.0"
-multi-vlad = { version = "0.7" }
-multi-mpcith = { version = "0.4", optional = true }
+multi-util = "3.0"
+multi-vlad = "0.8"
+multi-mpcith = { version = "0.5", optional = true }
 serde = { version = "1.0", default-features = false, features = [
     "alloc",
     "derive",
@@ -56,7 +56,7 @@ thiserror = "2.0"
 [dev-dependencies]
 criterion = "0.8"
 hex = "0.4"
-multi-transcript = { version = "0.4", features = ["conformance"] }
+multi-transcript = { version = "0.6", features = ["conformance"] }
 proptest = "1.11"
 rand_010 = { package = "rand", version = "0.10" }
 test-log = { version = "0.2", features = ["trace", "color"] }
@@ -95,19 +95,3 @@ pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 cargo = { level = "warn", priority = -1 }
 multiple_crate_versions = { level = "allow", priority = 1 }
-
-# Temporary path patch:
-#
-# - multi-proof: the 6.0.0 release rides the 0.7.0 multiproof core, which
-#   predates the crates.io release.
-# - multi-transcript, multi-sponge, multi-mpcith, multi-vlad: the local
-#   trees ride the multi-codec 2.0.0 graph; the workspace members are
-#   versioned 0.4.0 and 0.5.0, and multi-vlad is versioned 0.7.0, so the
-#   "0.4", "0.5", and "0.7" requirements above resolve through these
-#   patches until the crates.io releases of each catch up.
-[patch.crates-io]
-multi-proof = { path = "../multi-proof" }
-multi-transcript = { path = "../multi-proof/multi-transcript" }
-multi-sponge = { path = "../multi-proof/multi-sponge" }
-multi-mpcith = { path = "../multi-proof/multi-mpcith" }
-multi-vlad = { path = "../multi-vlad" }

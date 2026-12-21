@@ -6,7 +6,8 @@
 //! says what the container authorizes: an update event, or the publication
 //! of a new key. The family says what the proof material is: a signature
 //! over a derived challenge, or a framed MPC-in-the-head proof. Both types
-//! carry the generic bounds that the [`Multiproof`] container names, so
+//! carry the generic bounds that the [`crate::proof::Multiproof`]
+//! container names, so
 //! they ride its wire, its serde forms, and its multibase string form.
 
 use crate::engine::PlogEngine;
@@ -299,7 +300,7 @@ mod tests {
     use super::{Family, InvalidTypeError, Multiproof, Purpose};
     use crate::engine::{LockInstruction, PlogEngine};
     use multi_trait::{EncodeInto, TryDecodeFrom};
-    use multi_transcript::{Instruction, InstructionSet, ValueIndex};
+    use multi_transcript::ValueIndex;
 
     /// the wire bytes of one container of the log over a detached check
     fn container_wire() -> Vec<u8> {
@@ -313,10 +314,10 @@ mod tests {
             multi_proof::PublicValue::Bytes(b"c".to_vec()),
         ])
         .verifier(vec![
-            Instruction::Push(ValueIndex::new(1)),
-            Instruction::Push(ValueIndex::new(2)),
-            Instruction::Push(ValueIndex::new(3)),
-            LockInstruction::CheckDetachedSignature.to_instruction(),
+            LockInstruction::Push(ValueIndex::new(1)),
+            LockInstruction::Push(ValueIndex::new(2)),
+            LockInstruction::Push(ValueIndex::new(3)),
+            LockInstruction::CheckDetachedSignature,
         ])
         .try_build()
         .unwrap()

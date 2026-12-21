@@ -27,13 +27,14 @@
 //! tests of the module pin every table.
 
 use crate::context::{EntryContext, EvalError, EvalOutcome, GenesisContext, KeyPublicationContext};
+use crate::engine::{LockInstruction, PlogEngine};
 use crate::entry::Entry;
 use crate::pairs::Kvp;
 use crate::proof::{Family, Multiproof, Purpose};
 use crate::provider::PassDetailled;
 use crate::types::Pass;
 use multi_proof::{Builder, Context, CryptoProvider, PublicValue, Reference, Stack};
-use multi_transcript::{Instruction, TranscriptRole, ValueIndex};
+use multi_transcript::{TranscriptRole, ValueIndex};
 use std::sync::LazyLock;
 
 /// The standing entry-authorization lock of the log
@@ -154,53 +155,53 @@ fn reference(name: &str) -> PublicValue {
 }
 
 /// one `push` of a public value
-fn push(index: u32) -> Instruction {
-    Instruction::Push(ValueIndex::new(index))
+fn push(index: u32) -> LockInstruction {
+    LockInstruction::Push(ValueIndex::new(index))
 }
 
 /// one `absorb` of the stacked label and data
-fn absorb() -> Instruction {
-    Instruction::Absorb
+fn absorb() -> LockInstruction {
+    LockInstruction::Absorb
 }
 
 /// one 64-octet `squeeze` under the stacked label
-fn squeeze() -> Instruction {
-    Instruction::Squeeze
+fn squeeze() -> LockInstruction {
+    LockInstruction::Squeeze
 }
 
 /// one `over` copy of the second value to the top
-fn over() -> Instruction {
-    Instruction::Over
+fn over() -> LockInstruction {
+    LockInstruction::Over
 }
 
 /// one `pop`
-fn pop() -> Instruction {
-    Instruction::Pop
+fn pop() -> LockInstruction {
+    LockInstruction::Pop
 }
 
 /// one detached-signature check
-fn check_detached() -> Instruction {
-    Instruction::CheckDetachedSignature
+fn check_detached() -> LockInstruction {
+    LockInstruction::CheckDetachedSignature
 }
 
 /// one combined-signature verify form
-fn check_combined_verify() -> Instruction {
-    Instruction::CheckCombinedSignatureVerify
+fn check_combined_verify() -> LockInstruction {
+    LockInstruction::CheckCombinedSignatureVerify
 }
 
 /// one `sign` of the stacked challenge over the stacked handle
-fn sign() -> Instruction {
-    Instruction::Sign
+fn sign() -> LockInstruction {
+    LockInstruction::Sign
 }
 
 /// compile one canonical lock with its verifier and prover transcripts
 fn canonical(
     purpose: Purpose,
     values: Vec<PublicValue>,
-    verifier: Vec<Instruction>,
-    prover: Vec<Instruction>,
+    verifier: Vec<LockInstruction>,
+    prover: Vec<LockInstruction>,
 ) -> Multiproof {
-    Builder::engine(purpose, Family::Signature)
+    Builder::<Purpose, Family, PlogEngine>::engine(purpose, Family::Signature)
         .public_values(values)
         .verifier(verifier)
         .prover(prover)

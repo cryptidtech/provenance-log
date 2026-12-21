@@ -29,9 +29,9 @@ use multi_hash::{Builder as MultihashBuilder, Multihash};
 use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
 use multi_proof::{CryptoProvider, MpcithInputs};
 use multi_sig::{Builder as MultisigBuilder, Multisig, ViewBuilder as SigViewBuilder};
-use multi_transcript::Instruction;
 use multi_vlad::Vlad;
 use provenance_log::context::EvalError;
+use provenance_log::engine::LockInstruction;
 use provenance_log::entry::Builder as EntryBuilder;
 use provenance_log::error::LogError;
 use provenance_log::genesis::Genesis;
@@ -381,28 +381,28 @@ fn detail_less_lock() -> Multiproof {
             common::push(1),
             common::push(2),
             common::push(3),
-            Instruction::Absorb,
+            LockInstruction::Absorb,
             common::push(4),
-            Instruction::Squeeze,
-            Instruction::Over,
-            Instruction::Over,
+            LockInstruction::Squeeze,
+            LockInstruction::Over,
+            LockInstruction::Over,
             common::push(5),
             common::push(6),
-            Instruction::CheckPreimage,
+            LockInstruction::CheckPreimage,
             common::push(7),
-            Instruction::CheckDetachedSignature,
-            Instruction::Pop,
+            LockInstruction::CheckDetachedSignature,
+            LockInstruction::Pop,
             common::push(8),
-            Instruction::CheckDetachedSignature,
+            LockInstruction::CheckDetachedSignature,
         ],
         vec![
             common::push(2),
             common::push(3),
-            Instruction::Absorb,
+            LockInstruction::Absorb,
             common::push(4),
-            Instruction::Squeeze,
+            LockInstruction::Squeeze,
             common::push(9),
-            Instruction::Sign,
+            LockInstruction::Sign,
         ],
     )
 }

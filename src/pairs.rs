@@ -3,7 +3,8 @@
 //! The name-path node store of the log namespace
 //!
 //! The [`Kvp`] carries the name-path nodes of one log: one
-//! [`BTreeMap`] of the [`Key`] paths onto their [`Node`] content. The
+//! [`BTreeMap`](std::collections::BTreeMap) of the [`Key`] paths onto
+//! their [`crate::node::Node`] content. The
 //! ops of one entry ([`Op::Update`], [`Op::Delete`]) apply in order, and
 //! each applied op records one undo record on the undo stack of the
 //! store, so an entry rewinds to its exact prior state.
