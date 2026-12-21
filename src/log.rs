@@ -49,14 +49,17 @@
 use crate::entry::{Entry, SIGIL};
 use crate::error::{EntryError, LogError, ProposalError};
 use crate::ladder::{Candidate, LadderError, select_winner};
+use crate::lock::LockBinding;
 use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::Purpose;
 use crate::provider::PlogProvider;
-use crate::transcripts::{verify_genesis_lock, verify_lock};
 use crate::types::{CheckCount, Pass, Version};
 use multi_base::Base;
 use multi_codec::Codec;
 use multi_hash::Multihash;
+use multi_key::Multikey;
+use multi_proof::Context;
+use multi_proof::provider::CryptoProvider;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, Null, TryDecodeFrom};
 use multi_util::{BaseEncoded, CodecInfo as CodecInfoTrait, EncodingInfo, Varuint};
 use multi_vlad::Vlad;
@@ -315,6 +318,9 @@ struct VerifyIter<'a> {
     previous_link: Multihash,
     /// the replay state, the ops of every validated entry applied
     state: Kvp,
+    /// the governing binding list, the locks list of the last validated
+    /// entry, which the runs of the next entry read
+    governing: Vec<LockBinding>,
     /// the canonical VLAD bytes every entry of the pass identifies
     vlad_bytes: Vec<u8>,
     /// the committed record the appended entry seeds from in addition
@@ -437,7 +443,14 @@ impl<'a> VerifyIter<'a> {
         }
 
         // the runs, the rules of the locks, and the applied replay state
-        let run = Self::run_entry(entry, &committed, &proposed, &seed, &record_seed)?;
+        let run = Self::run_entry(
+            entry,
+            &committed,
+            &proposed,
+            &self.governing,
+            &seed,
+            &record_seed,
+        )?;
 
         // the replay state applies the ops of the validated entry, and
         // the pass advances over the entry
@@ -451,6 +464,7 @@ impl<'a> VerifyIter<'a> {
         self.record = run.record;
         self.previous = entry.seqno().as_u64();
         self.previous_link = entry.address().clone();
+        self.governing = entry.locks().to_vec();
         self.count += 1;
         Ok(ReportedEntry {
             count: run.pass.count,
@@ -463,21 +477,26 @@ impl<'a> VerifyIter<'a> {
 
     /// run the locks of one entry, in specification order
     ///
-    /// The entry-authorization run goes first, then one leaf run per
-    /// key-publishing op, then the locks rule over the carried container
-    /// list. One provider run serves one lock run, and the ledger
-    /// threads across them, so a leaf position one run consumed rejects
-    /// every later run of the same entry.
+    /// The entry-authorization run goes first, then the possession check
+    /// of every key-publishing op, then the op and binding runs of the
+    /// governing bindings, and the exact-proofs rule closes. One provider
+    /// run serves one run, and the ledger threads across them, so a leaf
+    /// position one run consumed rejects every later run of the same
+    /// entry. The entry-authorization pass carries the detail of the
+    /// check that passed; the other runs are count-only.
+    ///
+    /// The governing list is the locks list of the previous entry, and a
+    /// genesis entry runs over the genesis lock of its VLAD alone.
     fn run_entry(
         entry: &'a Entry,
         committed: &Kvp,
         proposed: &Kvp,
+        governing: &[LockBinding],
         seed: &OneTimePairs,
         record_seed: &OneTimePairs,
     ) -> Result<EntryRun, crate::Error> {
-        // the resolved runs of the entry, with the rules of the locks
-        // applied over them
-        let runs = crate::proposal::resolve_runs(entry, committed, proposed)?;
+        // the resolved runs of the entry over the governing list
+        let runs = crate::proposal::resolve_runs(entry, governing)?;
 
         // the ledger the runs thread, grown from the seed of the entry
         let mut ledger = seed.clone();
@@ -486,51 +505,160 @@ impl<'a> VerifyIter<'a> {
         // of the check that passed
         let pass = match &runs.authorization {
             crate::proposal::RunAuthority::Authorization(lock) => {
-                let provider = run_provider(Purpose::EventAuthorization, &ledger);
-                let pass = verify_lock(lock, committed, proposed, entry, &provider, None)?;
-                ledger = provider.consumed_snapshot();
-                pass
-            }
-            crate::proposal::RunAuthority::Genesis(lock, vlad_multisig) => {
-                let provider = run_provider(Purpose::EventAuthorization, &ledger);
-                let pass = verify_genesis_lock(
-                    lock,
-                    vlad_multisig,
+                let provider = run_provider(*lock.purpose(), &ledger);
+                let mut stack = multi_proof::Stack::new();
+                let outcome = crate::context::EntryContext::new(
+                    &mut stack,
                     committed,
                     proposed,
                     entry,
+                    lock,
                     &provider,
-                )?;
+                    multi_transcript::TranscriptRole::Verifier,
+                    None,
+                )
+                .map_err(run_failed(entry))?
+                .evaluate();
                 ledger = provider.consumed_snapshot();
-                pass
+                let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
+                authorization_pass(pass, entry)?
+            }
+            crate::proposal::RunAuthority::Genesis(lock, vlad_multisig) => {
+                let provider = run_provider(Purpose::EventAuthorization, &ledger);
+                let mut stack = multi_proof::Stack::new();
+                let outcome = crate::context::GenesisContext::new(
+                    &mut stack,
+                    committed,
+                    proposed,
+                    entry,
+                    lock,
+                    vlad_multisig.clone(),
+                    &provider,
+                    multi_transcript::TranscriptRole::Verifier,
+                    None,
+                )
+                .map_err(run_failed(entry))?
+                .evaluate();
+                ledger = provider.consumed_snapshot();
+                let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
+                authorization_pass(pass, entry)?
             }
         };
-        let pass = authorization_pass(pass, entry)?;
 
-        // one leaf run per key-publishing op, over the lock the proposed
-        // state binds at the path of the op
-        for leaf in &runs.leaves {
+        // the possession check of every key-publishing op, over the
+        // challenge the body and the op index derive. The check runs a
+        // provider of the key-publication purpose, like the publication
+        // proofs of the old wire ran
+        let body = entry.encode_body();
+        for index in &runs.possessions {
+            let name = crate::lock::ProofName::op_possession(*index);
+            let Some(proof) = entry.proof(&name) else {
+                return Err(LogError::VerifyFailed {
+                    msg: format!("the entry carries no possession proof {name}"),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                }
+                .into());
+            };
+            let Some(op) = entry.ops().get(*index) else {
+                return Err(LogError::VerifyFailed {
+                    msg: format!("the possession proof {name} names an op the entry carries not"),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                }
+                .into());
+            };
+            let public = match op {
+                crate::op::Op::Update(_, value) => {
+                    match value {
+                        crate::value::Value::Data(bytes) => bytes,
+                        other => {
+                            return Err(LogError::VerifyFailed {
+                            msg: format!("the possession proof {name} names an op whose value is {other:?}"),
+                            seqno: Some(entry.seqno().as_u64()),
+                            entry_link: Some(entry.address().clone()),
+                        }
+                        .into());
+                        }
+                    }
+                }
+                crate::op::Op::Delete(_) => {
+                    return Err(LogError::VerifyFailed {
+                        msg: format!("the possession proof {name} names one delete op"),
+                        seqno: Some(entry.seqno().as_u64()),
+                        entry_link: Some(entry.address().clone()),
+                    }
+                    .into());
+                }
+            };
+            let key =
+                Multikey::try_from(public.as_slice()).map_err(|_| LogError::VerifyFailed {
+                    msg: format!(
+                        "the possession proof {name} names an op whose key does not parse"
+                    ),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                })?;
+            let challenge = crate::provider::possession_challenge(&body, *index)?;
             let provider = run_provider(Purpose::KeyPublication, &ledger);
-            let counted = verify_lock(
-                &leaf.lock,
+            let check = provider
+                .check_possession(
+                    crate::provider::POSSESSION_CONTEXT,
+                    proof,
+                    &challenge,
+                    &Vec::from(&key),
+                )
+                .map_err(|error| LogError::VerifyFailed {
+                    msg: format!("the possession check of op {index} could not run: {error}"),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                })?;
+            ledger = provider.consumed_snapshot();
+            if !check.passed() {
+                return Err(LogError::VerifyFailed {
+                    msg: format!("the possession proof of op {index} rejected"),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                }
+                .into());
+            }
+        }
+
+        // the op and binding runs of the governing bindings, one run per
+        // target
+        for run in &runs.bindings {
+            let lock = governing[run.binding].lock();
+            let provider = run_provider(*lock.purpose(), &ledger);
+            let mut stack = multi_proof::Stack::new();
+            let op = run.op.and_then(|index| entry.ops().get(index));
+            let outcome = crate::context::BindingContext::new(
+                &mut stack,
                 committed,
                 proposed,
                 entry,
+                lock,
+                run.name.clone(),
+                op,
                 &provider,
-                Some(leaf.path.as_str()),
-            )?
-            .map(|pass| pass.count);
-            ledger = provider.consumed_snapshot();
-            pass_of(
-                counted,
-                &format!("the leaf lock of the publication at {}", leaf.path.as_str()),
-                entry,
+                multi_transcript::TranscriptRole::Verifier,
+                None,
             )
-            .map(|_| ())?;
+            .map_err(run_failed(entry))?
+            .evaluate();
+            ledger = provider.consumed_snapshot();
+            let pass = run_pass_of(outcome, format!("the binding run {}", run.name), entry)?;
+            if pass.is_none() {
+                return Err(LogError::VerifyFailed {
+                    msg: format!("the binding run {} ended without a success", run.name),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                }
+                .into());
+            }
         }
 
-        // the exact-set rule over the carried container list
-        crate::proposal::check_carried(entry, &runs)?;
+        // the exact-proofs rule over the carried proof names
+        crate::proposal::check_exact_proofs(entry, governing)?;
 
         let consumed = consume_delta(&ledger, record_seed);
         Ok(EntryRun {
@@ -581,9 +709,7 @@ struct EntryRun {
 /// whose detail is none rejects the entry: the authorization of an
 /// entry must pass on a signature check or a threshold check, and the
 /// detail of the passed check names the key, the scheme class, and the
-/// one-time leaf the run spoke for. The leaf runs of the key
-/// publications keep the count-only handling, because no competitor of
-/// the ladder reads their detail.
+/// one-time leaf the run spoke for.
 ///
 /// # Errors
 ///
@@ -592,7 +718,7 @@ struct EntryRun {
 /// carried no check detail.
 fn authorization_pass(pass: Option<Pass>, entry: &Entry) -> Result<Pass, crate::Error> {
     let pass = pass.ok_or_else(|| LogError::VerifyFailed {
-        msg: "the entry-authorization lock ended without a success".to_string(),
+        msg: "the entry-authorization run ended without a success".to_string(),
         seqno: Some(entry.seqno().as_u64()),
         entry_link: Some(entry.address().clone()),
     })?;
@@ -611,24 +737,55 @@ fn run_provider(purpose: Purpose, seed: &OneTimePairs) -> PlogProvider {
     PlogProvider::new(purpose, Vec::new()).with_seed(seed)
 }
 
-/// the failure of a lock run that ends without a success
+/// the run-failure wrap of one context construction
 ///
-/// # Errors
-///
-/// Reports [`LogError::VerifyFailed`] when the run returned no count.
-fn pass_of(
-    counted: Option<CheckCount>,
-    why: &str,
-    entry: &Entry,
-) -> Result<CheckCount, crate::Error> {
-    counted.ok_or_else(|| {
+/// A construction rejection maps into
+/// [`LogError::VerifyFailed`], because the construction carries only
+/// the run-independent rejections the caller stack and the hash codec
+/// name, and one pass run owns an empty stack.
+fn run_failed(entry: &Entry) -> impl Fn(crate::context::EvalError) -> crate::Error + '_ {
+    move |error| {
         LogError::VerifyFailed {
-            msg: format!("{why} ended without a success"),
+            msg: format!("the lock run could not start: {error}"),
             seqno: Some(entry.seqno().as_u64()),
             entry_link: Some(entry.address().clone()),
         }
         .into()
-    })
+    }
+}
+
+/// the pass of one verifier run
+///
+/// A verifier run yields the pass of its first passing plain check, or
+/// `None` when it ended without one, and one run that yields proof data
+/// or an evaluation error rejects the entry.
+///
+/// # Errors
+///
+/// Reports [`LogError::VerifyFailed`] when the run ended without a
+/// success, and for an evaluation error or a proof-data outcome of a
+/// verifier run.
+fn run_pass_of(
+    outcome: Result<crate::context::EvalOutcome, crate::context::EvalError>,
+    name: impl AsRef<str>,
+    entry: &Entry,
+) -> Result<Option<Pass>, crate::Error> {
+    let name = name.as_ref();
+    match outcome {
+        Ok(crate::context::EvalOutcome::Verified(pass)) => Ok(pass),
+        Ok(crate::context::EvalOutcome::Proof(_)) => Err(LogError::VerifyFailed {
+            msg: format!("{name} ended as a prover run"),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into()),
+        Err(error) => Err(LogError::VerifyFailed {
+            msg: format!("{name} stopped with {error}"),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into()),
+    }
 }
 
 /// the positions one entry's runs consumed over the seed of the entry
@@ -831,8 +988,22 @@ fn validate_fork_candidate(
             entry_link: Some(entry.address().clone()),
         })?;
 
-    // the runs of the candidate over the seed of the fork position
-    let run = VerifyIter::run_entry(entry, &fork.committed, &proposed, &fork.seed, &fork.seed)?;
+    // the runs of the candidate over the seed of the fork position, and
+    // the governing list the fork position fixes: the locks list of the
+    // entry before the position, or an empty list before the first entry
+    let governing = fork
+        .position
+        .checked_sub(1)
+        .and_then(|before| entries.get(before))
+        .map_or_else(Vec::new, |(_, entry)| entry.locks().to_vec());
+    let run = VerifyIter::run_entry(
+        entry,
+        &fork.committed,
+        &proposed,
+        &governing,
+        &fork.seed,
+        &fork.seed,
+    )?;
     let EntryRun {
         pass,
         record,
@@ -849,6 +1020,22 @@ fn validate_fork_candidate(
         },
         record,
     })
+}
+
+/// the governing list of the entry at one sequence number
+///
+/// The list is the locks list of the entry before the sequence number,
+/// which the gate of an appended entry reads, and an empty list at the
+/// genesis, where the genesis lock of the VLAD plays the binding at the
+/// root.
+fn governing_of(log: &Log, seqno: u64) -> Vec<LockBinding> {
+    if seqno == 0 {
+        return Vec::new();
+    }
+    log.entries
+        .values()
+        .find(|entry| entry.seqno().as_u64() == seqno - 1)
+        .map_or_else(Vec::new, |entry| entry.locks().to_vec())
 }
 
 /// the entries of one log in pass order, with their alleged links
@@ -888,6 +1075,7 @@ fn build_pass<'a>(
         previous: 0,
         previous_link: Multihash::default(),
         state: Kvp::new(),
+        governing: Vec::new(),
         vlad_bytes: log.vlad.encode_into(),
         committed_seed: committed_seed.cloned(),
         appended,
@@ -955,7 +1143,11 @@ impl Log {
 
         // the gate re-checks the structural duties over the state the
         // entry lands on: the well-formed log plays by them
-        crate::proposal::gate(entry, &committed_state)?;
+        crate::proposal::gate(
+            entry,
+            &committed_state,
+            &governing_of(self, entry.seqno().as_u64()),
+        )?;
 
         // the commit: the entry joins the map, the links advance, and
         // the record grows in the pass record over the committed seed

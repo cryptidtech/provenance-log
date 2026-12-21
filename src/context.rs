@@ -7,8 +7,11 @@
 //! share one interpreter:
 //!
 //! - `GenesisContext` runs the genesis lock of the VLAD.
-//! - `EntryContext` runs the entry-authorization lock of an entry.
-//! - `KeyPublicationContext` runs the leaf lock of one published key.
+//! - `EntryContext` runs the binding at `/` of the governing list: the
+//!   entry-authorization run of the entry, one run per entry, with the
+//!   proof `entry`.
+//! - `BindingContext` runs one other binding of the governing list over
+//!   one target of the entry: an op, or a binding change.
 //!
 //! Each context selects the transcript of the run through its
 //! `TranscriptRole`: a verifier run checks, and a prover run produces
@@ -32,13 +35,18 @@
 //! The reference name space a run serves depends on its validation kind.
 //! A plain name-path of a user node resolves against the committed state,
 //! so an entry cannot replace the key that authorizes it. The reserved
-//! files and folders map the fields of the proposed entry. The `/ctx`
-//! names are virtual names that one validation kind binds.
+//! names and folders map the fields of the proposed entry. The `/ctx`
+//! names are virtual names that one validation kind binds: an entry run
+//! binds none, and a binding run binds the entry body and the proposed
+//! state. A `proof` reference on the prover side of a binding run
+//! resolves to nothing, because the proof of the run exists only when
+//! the verifier runs.
 
 use crate::engine::{LockInstruction, PlogEngine};
-use crate::entry::{ENTRY_PROOF_NAME, Entry};
+use crate::entry::Entry;
 use crate::key::Key;
-use crate::node::LockAddress;
+use crate::lock::ProofName;
+use crate::op::Op;
 use crate::pairs::Kvp;
 use crate::proof::Multiproof;
 use crate::provider::{PassDetail, PassDetailled};
@@ -51,6 +59,7 @@ use multi_proof::{
 use multi_sponge::{AnyTranscript, SHA2_512_SIGIL};
 use multi_trait::{EncodeInto, TryDecodeFrom};
 use multi_transcript::{ThresholdMinimum, ThresholdSigners, TranscriptRole};
+use std::collections::BTreeSet;
 
 /// The domain of every transcript state of the log
 ///
@@ -63,7 +72,7 @@ pub const SPONGE_DOMAIN: &[u8] = b"provenance-log/multiproof-v1";
 const CTX_VLAD_MULTISIG: &str = "/ctx/vlad/multisig";
 const CTX_CONTAINER: &str = "/ctx/container";
 
-/// The context names of the key-publication validation kind
+/// The context names of the binding validation kind
 const CTX_ENTRY_BODY: &str = "/ctx/entry/body";
 const CTX_PROPOSED: &str = "/ctx/proposed";
 
@@ -172,6 +181,14 @@ pub enum EvalError {
     /// the context of one run ran a second time
     #[error("the context ran a second time")]
     AlreadyRun,
+    /// an operand the run reads in a canonical form is not in that
+    /// form: the possession proof of the possession check opens with
+    /// no canonical codec sigil
+    #[error("instruction {tag} requires a canonical sigil operand")]
+    InvalidOperand {
+        /// the wire tag of the instruction
+        tag: u64,
+    },
 }
 
 /// The validation kind bindings of one run
@@ -188,13 +205,16 @@ enum Bindings<'a> {
         /// the canonical byte form of the inner Multisig of the VLAD
         vlad_multisig: Vec<u8>,
     },
-    /// the entry-authorization validation kind
+    /// the entry-authorization validation kind: the run of the binding
+    /// at `/` over the entry
     Entry,
-    /// the key-publication validation kind, with the name-path of the
-    /// published key as the context path
-    KeyPublication {
-        /// the name-path of the published key, for example `/keys/primary`
-        context_path: &'a str,
+    /// the binding-run validation kind: the run of one binding of the
+    /// governing list over one target of the entry
+    Binding {
+        /// the proof name of the run, for the relative `proof` binding
+        run: ProofName,
+        /// the op target of the run, and nothing on a binding-change run
+        op: Option<&'a Op>,
     },
 }
 
@@ -242,7 +262,7 @@ impl<C> RunCore<'_, C> {
                 None
             }
             Bindings::Entry => None,
-            Bindings::KeyPublication { .. } => {
+            Bindings::Binding { .. } => {
                 if name == CTX_ENTRY_BODY {
                     return Some(self.entry.encode_body());
                 }
@@ -261,9 +281,9 @@ impl<C> RunCore<'_, C> {
         Some(rest)
     }
 
-    /// the reserved folder and the proof names of the entry
-    fn proof_names_ascending(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self.entry.proof_names().collect();
+    /// the proof names of the entry, in ascending order
+    fn proof_names_ascending(&self) -> Vec<&ProofName> {
+        let mut names: Vec<&ProofName> = self.entry.proof_names().collect();
         names.sort_unstable();
         names
     }
@@ -272,7 +292,7 @@ impl<C> RunCore<'_, C> {
     fn resolve_reserved(&self, name: &str) -> Option<Vec<u8>> {
         match name {
             "/entry" => {
-                return Some(self.entry.encode_without_proof(Some(ENTRY_PROOF_NAME)));
+                return Some(self.entry.encode_without_proof(Some(&ProofName::entry())));
             }
             "/version" => return Some(self.entry.version().as_u64().encode_into()),
             "/vlad" => return Some(self.entry.vlad_bytes()),
@@ -318,27 +338,30 @@ impl<C> RunCore<'_, C> {
         Some(op.encode_into())
     }
 
-    /// the values of the reserved `/locks` folder, by lock address
+    /// the values of the reserved `/locks` folder, by binding path
     fn resolve_locks(&self, rest: &str) -> Option<Vec<u8>> {
+        let bindings = self.entry.locks();
         if rest.is_empty() {
-            let mut children: Vec<Vec<u8>> = self
-                .entry
-                .locks()
+            // the folder read lists the standing name of every binding,
+            // in the canonical order of the binding list
+            let mut children: Vec<Vec<u8>> = bindings
                 .iter()
-                .map(|lock| {
-                    let address = LockAddress::digest(&lock.encode());
-                    format!("/locks/{}", address.hex()).into_bytes()
+                .map(|binding| {
+                    format!("/locks/{}", binding.path().as_str().trim_start_matches('/'))
+                        .into_bytes()
                 })
                 .collect();
             children.sort_unstable();
             return Some(folder_read(children));
         }
-        let found = self
-            .entry
-            .locks()
+        // the container of one binding, by the name path it governs: the
+        // reference carries the path behind the folder prefix, so the
+        // lookup canonicalizes the doubled root separator
+        let path = Key::try_from(format!("/{rest}")).ok()?;
+        bindings
             .iter()
-            .find(|lock| LockAddress::digest(&lock.encode()).hex() == rest)?;
-        Some(found.encode())
+            .find(|binding| binding.path() == &path)
+            .map(|binding| binding.lock().encode())
     }
 
     /// the values of the reserved `/proofs` folder, by proof name
@@ -348,8 +371,8 @@ impl<C> RunCore<'_, C> {
             return Some(folder_read(proof_children(&names, "")));
         }
         for name in &names {
-            if *name == rest {
-                return Some(self.entry.proof(rest)?.to_vec());
+            if name.as_str() == rest {
+                return self.entry.proof(name).map(ToOwned::to_owned);
             }
         }
         Some(folder_read(proof_children(&names, rest)))
@@ -357,24 +380,26 @@ impl<C> RunCore<'_, C> {
 }
 
 /// the direct child paths of one folder of the reserved `/proofs` tree
-fn proof_children(names: &[&str], prefix: &str) -> Vec<Vec<u8>> {
-    let mut children: Vec<&str> = Vec::new();
+fn proof_children(names: &[&ProofName], prefix: &str) -> Vec<Vec<u8>> {
+    let mut segments: Vec<&str> = Vec::new();
     for name in names {
-        let segment = match prefix {
-            "" => name.split('/').next(),
-            _ => match name.strip_prefix(&[prefix, "/"].concat()) {
-                Some(rest) => rest.split('/').next(),
-                None => continue,
-            },
+        let rest = match prefix {
+            "" => Some(name.as_str()),
+            _ => name.as_str().strip_prefix(&[prefix, "/"].concat()),
         };
-        if let Some(segment) = segment {
-            children.push(segment);
+        let Some(rest) = rest else { continue };
+        let Some(segment) = rest.split('/').next() else {
+            continue;
+        };
+        if segment.is_empty() {
+            continue;
         }
+        segments.push(segment);
     }
-    children.sort_unstable();
-    children.dedup();
+    segments.sort_unstable();
+    segments.dedup();
     let mut paths = Vec::new();
-    for segment in children {
+    for segment in segments {
         let path = match prefix {
             "" => format!("/proofs/{segment}"),
             _ => format!("/proofs/{prefix}/{segment}"),
@@ -393,34 +418,59 @@ fn normalize_path(path: &str) -> &str {
     }
 }
 
-/// the byte string one state node resolves to
+/// the byte string one state name resolves to
 ///
 /// A file resolves to the payload of its value, for example the canonical
 /// byte form of a published key. A folder resolves to the canonical folder
 /// read: the varuint count of the children, then each child name-path as
-/// varbytes. The children sit in ascending byte order.
+/// varbytes. The children sit in ascending order.
 fn state_value(kvp: &Kvp, path: &str) -> Option<Vec<u8>> {
     let normalized = normalize_path(path);
-    if normalized == "/" {
-        let children = kvp.root().ok()?;
-        let bytes = children
-            .iter()
-            .map(|child| child.as_str().as_bytes().to_vec())
-            .collect();
-        return Some(folder_read(bytes));
-    }
     let key = Key::try_from(normalized).ok()?;
-    let node = kvp.node(&key)?;
-    if node.is_file() {
-        let value = node.value()?;
-        return Some(value_payload(value));
+    if key.is_leaf() {
+        return kvp.get_value(&key).map(value_payload);
     }
-    let children = kvp.get_children(&key)?;
-    let bytes = children
-        .iter()
-        .map(|child| child.as_str().as_bytes().to_vec())
-        .collect();
-    Some(folder_read(bytes))
+    Some(folder_read(folder_children(kvp, key.as_str())))
+}
+
+/// the child name-paths of one folder of the store
+///
+/// The folder of the root read is the whole store, and the folder of one
+/// branch name-path is the subtree under it. A child is one stored leaf,
+/// or one folder prefix of the stored names one level under the folder,
+/// which carries the trailing separator. The children sit in ascending
+/// order.
+fn folder_children(kvp: &Kvp, folder: &str) -> Vec<Vec<u8>> {
+    let prefix = if folder == "/" { "" } else { folder };
+    let base = if prefix.is_empty() { "/" } else { prefix };
+    let mut children: BTreeSet<String> = BTreeSet::new();
+    for (path, _) in kvp.iter() {
+        let name = path.as_str();
+        let tail = if prefix.is_empty() {
+            &name[1..]
+        } else {
+            match name.strip_prefix(prefix) {
+                Some(tail) => tail,
+                None => continue,
+            }
+        };
+        if tail.is_empty() {
+            continue;
+        }
+        match tail.split_once('/') {
+            // the deeper name contributes its first segment as a folder
+            Some((segment, _)) => {
+                if !segment.is_empty() {
+                    children.insert(format!("{base}{segment}/"));
+                }
+            }
+            // the direct child is the stored leaf itself
+            None => {
+                children.insert(format!("{base}{tail}"));
+            }
+        }
+    }
+    children.into_iter().map(String::into_bytes).collect()
 }
 
 /// the payload bytes of one value of the log
@@ -460,19 +510,17 @@ impl<C> RunCore<'_, C> {
     /// the relative names the run binds
     ///
     /// A prover run binds `signer` to the key handle the caller of the
-    /// run selects. The key-publication kind binds `key` and `proof` to
-    /// the published key and its stored proof.
+    /// run selects. A binding run binds `proof` to the proof data of the
+    /// run, and `key` to the value the op target writes, on an op target
+    /// alone.
     fn resolve_relative(&self, name: &str) -> Option<Vec<u8>> {
         if name == "signer" {
             return self.signer.clone();
         }
         match &self.bindings {
-            Bindings::KeyPublication { context_path } => match name {
-                "key" => state_value(self.proposed, context_path),
-                "proof" => {
-                    let proof_name = context_path.strip_prefix('/')?;
-                    self.entry.proof(proof_name).map(ToOwned::to_owned)
-                }
+            Bindings::Binding { run, op } => match name {
+                "proof" => self.entry.proof(run).map(ToOwned::to_owned),
+                "key" => op.and_then(|op| op.value()).map(value_payload),
                 _ => None,
             },
             _ => None,
@@ -897,6 +945,33 @@ impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
                     let passed = self.threshold(minimum, signers, tag)?.is_some();
                     Self::flow_verify(passed, tag)?;
                 }
+                LockInstruction::ProvePossession => {
+                    let handle = self.pop_bytes(tag)?;
+                    let challenge = self.pop_challenge(tag)?;
+                    let proof = self
+                        .provider
+                        .prove_possession(&[], &challenge, &handle)
+                        .map_err(boxed)?;
+                    self.stack
+                        .push(StackValue::Bytes(proof))
+                        .map_err(|error| EvalError::StackViolation { error })?;
+                }
+                LockInstruction::CheckPossessionVerify => {
+                    let public_key = self.pop_bytes(tag)?;
+                    let proof = self.pop_bytes(tag)?;
+                    let message = self.pop_bytes(tag)?;
+                    // the proof operand is a canonical sigil: the
+                    // leading codec varuint names the proof form the
+                    // provider checks the payload through
+                    if Codec::try_decode_from(proof.as_slice()).is_err() {
+                        return Err(EvalError::InvalidOperand { tag });
+                    }
+                    let check = self
+                        .provider
+                        .check_possession(&[], &proof, &message, &public_key)
+                        .map_err(boxed)?;
+                    Self::flow_verify(check.passed(), tag)?;
+                }
             }
         }
         Ok(None)
@@ -1020,8 +1095,9 @@ impl<C: CryptoProvider<Check: PassDetailled>> Context<PlogEngine> for GenesisCon
 
 /// The entry-authorization validation context of the log
 ///
-/// The context runs the entry-authorization lock of one entry. It binds
-/// no `/ctx` name.
+/// The context runs the binding at `/` of the governing list over one
+/// entry: the entry-authorization run, one run per entry. It binds no
+/// `/ctx` name.
 pub struct EntryContext<'a, C> {
     core: RunCore<'a, C>,
 }
@@ -1077,24 +1153,29 @@ impl<C: CryptoProvider<Check: PassDetailled>> Context<PlogEngine> for EntryConte
     }
 }
 
-/// The key-publication validation context of the log
+/// The binding-run validation context of the log
 ///
-/// The context runs the leaf lock of one published key over the proposed
-/// state. It binds the names `/ctx/proposed/<path>` and
-/// `/ctx/entry/body`, and the relative names `key` and `proof` resolve
-/// through the context path, beside the `signer` name of a prover run.
-/// No other `/ctx` name resolves.
-pub struct KeyPublicationContext<'a, C> {
+/// The context runs one binding of the governing list over one target of
+/// the entry. It binds the names `/ctx/entry/body` and
+/// `/ctx/proposed/<path>`, and the relative names `key` and `proof`
+/// resolve through the target, beside the `signer` name of a prover run.
+/// No other `/ctx` name resolves. The `key` name binds the value the op
+/// target writes, and nothing on a binding-change target, and the
+/// `proof` name binds the proof data of the run: a prover run of the
+/// build resolves it to nothing, because the proof exists only when the
+/// verifier runs.
+pub struct BindingContext<'a, C> {
     core: RunCore<'a, C>,
 }
 
-impl<'a, C> KeyPublicationContext<'a, C> {
-    /// a key-publication validation context
+impl<'a, C> BindingContext<'a, C> {
+    /// a binding-run validation context
     ///
-    /// The context path is the name-path of the published key. The
-    /// `role` selects the transcript of the lock the run evaluates, and
-    /// a prover run binds the relative name `signer` to the key handle
-    /// it carries.
+    /// The `run` is the proof name of the run, and the `op` carries the
+    /// facts of an op target, and nothing on a binding-change target.
+    /// The `role` selects the transcript of the binding the run
+    /// evaluates, and a prover run binds the relative name `signer` to
+    /// the key handle it carries.
     ///
     /// # Errors
     ///
@@ -1106,8 +1187,9 @@ impl<'a, C> KeyPublicationContext<'a, C> {
         committed: &'a Kvp,
         proposed: &'a Kvp,
         entry: &'a Entry,
-        leaf_lock: &'a Multiproof,
-        context_path: &'a str,
+        run_lock: &'a Multiproof,
+        run: ProofName,
+        op: Option<&'a Op>,
         provider: &'a C,
         role: TranscriptRole,
         signer: Option<Vec<u8>>,
@@ -1118,9 +1200,9 @@ impl<'a, C> KeyPublicationContext<'a, C> {
                 committed,
                 proposed,
                 entry,
-                leaf_lock,
+                run_lock,
                 provider,
-                Bindings::KeyPublication { context_path },
+                Bindings::Binding { run, op },
                 role,
                 signer,
             )?,
@@ -1128,7 +1210,7 @@ impl<'a, C> KeyPublicationContext<'a, C> {
     }
 }
 
-impl<C: CryptoProvider<Check: PassDetailled>> Context<PlogEngine> for KeyPublicationContext<'_, C> {
+impl<C: CryptoProvider<Check: PassDetailled>> Context<PlogEngine> for BindingContext<'_, C> {
     type Name = String;
     type Value = Vec<u8>;
 
@@ -1151,6 +1233,7 @@ mod tests {
     use multi_proof::{CryptoProvider, MpcithInputs, Stack, Verdict};
     use multi_transcript::TranscriptRole;
     use multi_vlad::Vlad;
+    use std::collections::BTreeMap;
 
     /// the domain of the transcript state of the log
     #[test]
@@ -1295,9 +1378,12 @@ mod tests {
                 &Kvp::new(),
                 &PermissiveProvider,
                 &BuildInputs {
+                    bindings: Vec::new(),
+                    governing: Vec::new(),
+                    op_signers: Vec::new(),
+                    change_signers: BTreeMap::new(),
                     authorization_lock: (*crate::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
                     authorization_signer: vec![7u8; 8],
-                    publications: Vec::new(),
                     genesis: false,
                 },
             )

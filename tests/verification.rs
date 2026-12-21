@@ -2,87 +2,67 @@
 
 //! Integration tests for the verification flows
 //!
-//! The suite covers the standing entry-authorization run over appended
-//! entries and the reported check counts, a foreign signer's rejection,
-//! the entry proof erasure, the canonical proof order, key replacement,
-//! the lock rules of the acceptance gate, the entry-authorization proof
-//! of a genesis entry, the binding that a later publication makes
-//! necessary, the recovery-key priority, the delegation lock change
-//! on `/entry`, the SHA3-512 sigil run of the entry context under the
-//! `fips` feature, the unresolved `signer` reference of a direct prover
-//! run, and the full-set rebind of an out-of-set verifier guard.
+//! The suite covers the standing root binding over appended entries and
+//! the reported check counts, a foreign signer's rejection, the entry
+//! proof erasure, the canonical proof order, key replacement, the root
+//! binding that takes effect for the following entries, the published
+//! proof names of the genesis entry, the concurrent verification of one
+//! log, the entry links, the wire version patch, the direct run of a
+//! prover-less lock, the SHA3-512 sigil run of the entry context, the
+//! unresolved `signer` reference of a direct prover run, and the
+//! full-set rebind of an out-of-set verifier guard.
 
 #[path = "common/mod.rs"]
 mod common;
 
 use common::{
-    NullProvider, Signer, Site, address_of, append_entry, append_entry_over, build_entry,
-    bytes_value, custom_lock, ea_lock_over, ea_verifier_over, entry_op, file_op, folder_op,
-    links_of, next_seqno, public_bytes, publication, push, reference, stage_appended_entry,
-    standing_inputs, stateful_key,
+    NullProvider, Signer, Site, append_entry_over, append_site_entry, build_entry, bytes_value,
+    custom_lock, custom_verifier, data_op, links_of, ml_dsa_key_of, next_seqno, public_bytes, push,
+    reference, stage_appended_entry, standing_inputs, stateful_key, value_op,
 };
 use multi_hash::Multihash;
 use multi_proof::{Builder, Context as _, FullSet, PublicValue, Stack};
 use multi_trait::EncodeInto as _;
 use multi_transcript::{Instruction, TranscriptRole, ValueIndex};
-use provenance_log::context::{EntryContext, EvalError};
+use provenance_log::context::{EntryContext, EvalError, EvalOutcome};
 use provenance_log::engine::LockInstruction;
+use provenance_log::entry::BuildInputs;
 use provenance_log::entry::canonical_address;
-use provenance_log::entry::{BuildInputs, Publication};
-use provenance_log::error::{EntryError, ProposalError};
-use provenance_log::genesis::Genesis;
-use provenance_log::node::{LockAddress, NodeKind, NodeUpdate};
-use provenance_log::op::Op;
+use provenance_log::error::{EntryError, Error, LogError, ProposalError};
+use provenance_log::lock::{LockBinding, ProofName};
+use provenance_log::node::LockAddress;
 use provenance_log::pairs::Kvp;
 use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::proposal::gate;
-use provenance_log::transcripts::{
-    ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, prove, verify_lock,
-};
 use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;
-use provenance_log::{Entry, Error, PlogEngine};
-use std::sync::LazyLock;
-
-/// the delegation lock of the delegation flow, whose verifier checks both
-/// bind the published key at `/keys/delegate`, and whose prover signs the
-/// same challenge with the key the relative name `signer` names
-static DELEGATION_LOCK: LazyLock<Multiproof> = LazyLock::new(|| ea_lock_over("/keys/delegate"));
+use provenance_log::{Entry, Key, PlogEngine};
 
 #[test]
 fn a_site_log_verifies_and_reports_its_flows() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let mut signer = Signer::new(primary_key);
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let ops = vec![
-        folder_op("/notes", &standing),
-        file_op("/notes/hello", Value::Str(String::from("hello")), &standing),
-    ];
-    let entry = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &ops,
+    let mut site = Site::new();
+    let bindings = vec![site.root_binding.clone()];
+    let entry = append_site_entry(
+        &mut site,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        bindings,
         Vec::new(),
-        &mut signer,
     );
-    // the genesis run returns Success(0), and a primary-key proof passes
-    // the second check: Success(1)
-    let counts: Vec<CheckCount> = log
+    // every check of the standing root binding rides its first check,
+    // and the first check of the site lock passes
+    let counts: Vec<CheckCount> = site
+        .log
         .verify()
         .map(|item| item.expect("the log verifies").count)
         .collect();
-    assert_eq!(counts, vec![CheckCount::new(0), CheckCount::new(1)]);
+    assert_eq!(
+        counts,
+        vec![CheckCount::new(0), CheckCount::new(0)],
+        "the site root binding checks first and passes first",
+    );
     // the last item carries the appended entry, the state its ops leave,
     // and the one-time positions its runs consumed
-    let mut items: Vec<_> = log.verify().collect();
+    let mut items: Vec<_> = site.log.verify().collect();
     assert_eq!(items.len(), 2);
     let last = items
         .pop()
@@ -95,143 +75,135 @@ fn a_site_log_verifies_and_reports_its_flows() {
         Some(&Value::Str(String::from("hello"))),
         "the state carries the op",
     );
+    // the site keys carry no one-time leaves, so the runs of the site
+    // consume nothing
     assert!(
-        !last.consumed.is_empty(),
-        "the appended entry consumed one-time positions",
+        last.consumed.is_empty(),
+        "no one-time leaf rides a stateless signer",
     );
-    // the entry carries exactly its evaluated lock, at the standing
-    // address the committed /entry node binds
+    // the entry carries exactly its root binding, and the binding lock
+    // is the lock the site bound at the ceremony
     assert_eq!(entry.locks().len(), 1);
-    assert_eq!(
-        LockAddress::of_lock(&entry.locks()[0]).expect("the lock digests"),
-        standing,
-    );
+    let entry_lock = LockAddress::of_lock(entry.locks()[0].lock()).expect("the lock digests");
+    let site_lock = LockAddress::of_lock(&site.root_lock).expect("the site lock digests");
+    assert_eq!(entry_lock, site_lock, "the entry carries the site lock");
 }
 
 #[test]
 fn a_foreign_signer_rejects_the_append() {
-    let site = Site::new();
-    let Genesis { mut log, vlad, .. } = site.set;
-    let committed = site.committed;
+    let mut site = Site::new();
+    let committed = site.committed.clone();
+    // the staged entry signs under a foreign key, and the root binding
+    // lock checks the committed site key, so the replay rejects
     let mut foreign = Signer::new(stateful_key());
-    // the build signs the entry proof under the foreign key, and the
-    // standing verifier resolves the committed keys, so every check fails
-    let inputs = standing_inputs(&foreign, Vec::new());
-    let entry = stage_appended_entry(&log, &vlad, &committed, &[], &inputs, &mut foreign);
-    let before = log.entries.len();
-    let rejected = log.try_append(&entry);
+    let site_governing = vec![site.root_binding.clone()];
+    let inputs = standing_inputs(&foreign, site_governing.clone(), site_governing);
+    let entry = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &committed,
+        &[],
+        &inputs,
+        &mut foreign,
+    );
+    let before = site.log.entries.len();
+    let rejected = site.log.try_append(&entry);
     assert!(
-        matches!(&rejected, Err(Error::Eval(EvalError::Provider { .. }))),
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
         "the foreign signature rejects at replay: {rejected:?}",
     );
-    assert_eq!(log.entries.len(), before, "the log stayed unchanged");
-    // the direct lock run over a fresh one-time ledger also keeps the
-    // foreign signature from any passing check
-    let seed = provenance_log::pairs::OneTimePairs::new();
-    let provider =
-        provenance_log::provider::PlogProvider::new(Purpose::EventAuthorization, Vec::new())
-            .with_seed(&seed);
-    let run = verify_lock(
-        &ENTRY_AUTHORIZATION_LOCK,
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    // the direct verifier run over the root binding lock with a provider
+    // that holds no key keeps the foreign proof from any passing check
+    let mut stack = Stack::new();
+    let run = EntryContext::new(
+        &mut stack,
         &committed,
         &committed,
         &entry,
-        &provider,
+        &site.root_lock,
+        &provenance_log::provider::PlogProvider::new(Purpose::EventAuthorization, Vec::new()),
+        TranscriptRole::Verifier,
         None,
+    )
+    .and_then(|mut context| context.evaluate());
+    // the foreign signature rides a codec the committed key pairs not,
+    // and the provider reports the pairing before any check passes
+    assert!(
+        matches!(&run, Err(EvalError::Provider { .. })),
+        "the foreign proof passes no check: {run:?}",
     );
-    assert_eq!(run.expect("the run evaluates"), None);
 }
 
 #[test]
-fn the_erased_entry_proof_rejects_the_run() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut signer = Signer::new(primary_key);
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let ops = vec![folder_op("/notes", &standing)];
-    // the staged entry rides the next seqno without committing, so the
-    // replay gate of the erased variant is the caller's decision
+fn the_erased_entry_proof_rejects_the_append() {
+    let mut site = Site::new();
+    // the staged entry rides the next sequence number without
+    // committing, so the replay of the erased variant is the caller's
+    // decision
+    let site_governing = vec![site.root_binding.clone()];
+    let inputs = standing_inputs(&site.signer, site_governing.clone(), site_governing);
     let entry = stage_appended_entry(
-        &log,
-        &vlad,
+        &site.log,
+        &site.vlad,
         &site.committed,
-        &ops,
-        &standing_inputs(&signer, Vec::new()),
-        &mut signer,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        &inputs,
+        &mut site.signer,
     );
-    assert!(entry.proof("entry").is_some(), "the entry proof carries");
-    // the erased wire drops one proof from the proofs map, and the decode
-    // of the erased wire loses the entry proof alone
-    let erased = entry.encode_without_proof(Some("entry"));
+    assert!(
+        entry.proof(&ProofName::entry()).is_some(),
+        "the proof carries"
+    );
+    // the erased wire drops the entry proof from the proofs map, and the
+    // decode of the erased wire loses the entry proof alone
+    let erased = entry.encode_without_proof(Some(&ProofName::entry()));
     let decoded = Entry::try_from(erased.as_slice()).expect("the erased wire decodes");
-    assert!(decoded.proof("entry").is_none(), "the proof erased");
+    assert!(
+        decoded.proof(&ProofName::entry()).is_none(),
+        "the proof erased",
+    );
     assert_eq!(
         decoded.proof_names().count(),
         0,
         "the entry carried one proof alone",
     );
-    // the reserved /proofs resolution of a missing proof hands the run a
-    // folder read, and the codec rejects the framed signature inside
-    let rejected = verify_lock(
-        &ENTRY_AUTHORIZATION_LOCK,
-        &site.committed,
-        &site.committed,
-        &decoded,
-        &provenance_log::provider::PlogProvider::new(Purpose::EventAuthorization, Vec::new()),
-        None,
-    );
+    // the exact-proofs rule of the gate rejects the missing entry proof
+    let rejected = gate(&decoded, &site.committed, &[site.root_binding.clone()]);
     assert!(
-        matches!(&rejected, Err(EvalError::Provider { .. })),
-        "the erased proof rejects: {rejected:?}",
+        matches!(
+            &rejected,
+            Err(Error::Proposal(ProposalError::MissingProof { name }))
+                if name == "entry",
+        ),
+        "the erased proof rejects at the gate: {rejected:?}",
     );
-    // and the log replay of the erased entry rejects the same way
-    let rejected = log.try_append(&decoded);
-    assert!(
-        matches!(&rejected, Err(Error::Eval(EvalError::Provider { .. }))),
-        "the erased entry rejects at replay: {rejected:?}",
-    );
+    // and the replay of the log over the erased entry rejects: the
+    // verifier transcript reads `/proofs/entry` from an empty proof map
+    let rejected = site.log.try_append(&decoded);
+    assert!(rejected.is_err(), "the erased entry rejects: {rejected:?}");
 }
 
 #[test]
 fn the_wire_rejects_an_out_of_order_proof_list() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let fresh = stateful_key();
-    let mut signer = Signer::with_keys(Vec::from([primary_key, fresh.clone()]));
-    // one entry with the entry proof and one publication proof: the map
+    let mut site = Site::new();
+    // one entry with the entry proof and one possession proof: the map
     // carries the names in ascending order
-    let op = Op::Update(
-        "/keys/relay".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(Value::Data(public_bytes(&fresh))),
-            lock: Some(address_of(&KEY_PUBLICATION_LOCK)),
-        },
+    let fresh = ml_dsa_key_of(33);
+    let fresh_public = public_bytes(&fresh);
+    site.signer.add_key(fresh);
+    let bindings = vec![site.root_binding.clone()];
+    let entry = append_site_entry(
+        &mut site,
+        &[data_op("/keys/relay", &fresh_public)],
+        bindings,
+        Vec::from([Some(fresh_public)]),
     );
-    let entry = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &[op],
-        Vec::from([publication("/keys/relay", &fresh)]),
-        &mut signer,
-    );
-    let names: Vec<&str> = entry.proof_names().collect();
+    let names: Vec<&str> = entry.proof_names().map(ProofName::as_str).collect();
     assert_eq!(
         names,
-        vec!["entry", "keys/relay"],
-        "the ascending map order"
+        vec!["entry", "op/0/possession"],
+        "the ascending map order",
     );
     // the canonical wire digests into the address, and one replay of the
     // wire decodes to the same entry bytes
@@ -245,7 +217,7 @@ fn the_wire_rejects_an_out_of_order_proof_list() {
     );
     // the same two proofs in one reversed wire list reject with the
     // unordered-proofs rule: the wire order is canonical
-    let proofs: Vec<(&str, &[u8])> = entry.proofs().collect();
+    let proofs: Vec<(&ProofName, &[u8])> = entry.proofs().collect();
     let mut reversed = entry.encode_body();
     reversed.extend(
         u64::try_from(proofs.len())
@@ -254,11 +226,11 @@ fn the_wire_rejects_an_out_of_order_proof_list() {
     );
     for (name, bytes) in proofs.iter().rev() {
         reversed.extend(
-            u64::try_from(name.len())
+            u64::try_from(name.as_str().len())
                 .expect("the name length fits")
                 .encode_into(),
         );
-        reversed.extend_from_slice(name.as_bytes());
+        reversed.extend_from_slice(name.as_str().as_bytes());
         reversed.extend(
             u64::try_from(bytes.len())
                 .expect("the byte length fits")
@@ -274,162 +246,81 @@ fn the_wire_rejects_an_out_of_order_proof_list() {
 }
 
 #[test]
-fn key_replacement_takes_effect_for_the_next_appends() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let fresh = stateful_key();
-    let mut signer = Signer::with_keys(Vec::from([primary_key, fresh.clone()]));
-    // the first entry publishes the fresh key at the primary path and is
-    // itself authorized under the committed old primary
-    let op = Op::Update(
-        "/keys/primary".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(Value::Data(public_bytes(&fresh))),
-            lock: Some(address_of(&KEY_PUBLICATION_LOCK)),
-        },
-    );
-    let _appended = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &[op],
-        Vec::from([publication("/keys/primary", &fresh)]),
-        &mut signer,
+fn key_replacement_publishes_and_keeps_the_standing_authorization() {
+    let mut site = Site::new();
+    let fresh = ml_dsa_key_of(33);
+    let fresh_public = public_bytes(&fresh);
+    // the signer admits the fresh key, so the build proves the
+    // possession of the key it publishes
+    site.signer.add_key(fresh);
+    let bindings = vec![site.root_binding.clone()];
+    let _appended = append_site_entry(
+        &mut site,
+        &[data_op("/keys/primary", &fresh_public.clone())],
+        bindings,
+        Vec::from([Some(fresh_public.clone())]),
     );
     assert_eq!(
-        committed.get_value(&"/keys/primary".try_into().expect("the path parses")),
-        Some(&Value::Data(public_bytes(&fresh))),
+        site.committed
+            .get_value(&"/keys/primary".try_into().expect("the path parses")),
+        Some(&Value::Data(fresh_public)),
         "the committed primary holds the replacement",
     );
-    let counts: Vec<CheckCount> = log
-        .verify()
-        .map(|item| item.expect("the log verifies").count)
-        .collect();
-    assert_eq!(counts, vec![CheckCount::new(0), CheckCount::new(1)]);
-    // a signature of an unpublished key now fails every check of the
-    // standing verifier, so its append rejects
-    let outsider_signer = Signer::new(stateful_key());
-    let inputs = standing_inputs(&outsider_signer, Vec::new());
-    let mut staging = Signer::new(outsider_signer.key().clone());
-    let rejected_entry = stage_appended_entry(&log, &vlad, &committed, &[], &inputs, &mut staging);
-    let rejected = log.try_append(&rejected_entry);
+    // a signature of a key the root binding lock knows not fails every
+    // check of the verifier, so its append rejects
+    let outsider = Signer::new(stateful_key());
+    let site_governing = vec![site.root_binding.clone()];
+    let inputs = standing_inputs(&outsider, site_governing.clone(), site_governing);
+    let mut staging = Signer::new(outsider.key().clone());
+    let rejected_entry = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[],
+        &inputs,
+        &mut staging,
+    );
+    let rejected = site.log.try_append(&rejected_entry);
     assert!(
-        matches!(&rejected, Err(Error::Eval(EvalError::Provider { .. }))),
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
         "the unpublished key's signature rejects: {rejected:?}",
     );
-    // the replacement key's next leaf authorizes the next entry under
-    // the committed primary
-    let mut staging = Signer::new(signer.key_of(1).clone());
-    let inputs = standing_inputs(&staging, Vec::new());
-    let next = stage_appended_entry(&log, &vlad, &committed, &[], &inputs, &mut staging);
-    log.try_append(&next)
-        .expect("the committed primary authorizes the next entry");
-    let counts: Vec<CheckCount> = log
+    // the standing authorization of the root binding rides the fixed
+    // key bytes the lock carries, so the next appends sign under the
+    // site signer's first member over the replaced primary
+    let bindings = vec![site.root_binding.clone()];
+    let _next = append_site_entry(
+        &mut site,
+        &[value_op("/notes/after", Value::Str(String::from("after")))],
+        bindings,
+        Vec::new(),
+    );
+    let counts: Vec<CheckCount> = site
+        .log
         .verify()
         .map(|item| item.expect("the log verifies").count)
         .collect();
-    assert_eq!(
-        counts,
-        vec![CheckCount::new(0), CheckCount::new(1), CheckCount::new(1)],
-    );
+    assert_eq!(counts, vec![CheckCount::new(0); 3], "the appends verify");
 }
 
-#[test]
-fn a_lock_without_a_prover_rejects_the_proof_run() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let mut signer = Signer::new(primary_key);
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let ops = vec![folder_op("/notes", &standing)];
-    let entry = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &ops,
-        Vec::new(),
-        &mut signer,
-    );
-    // the verifier-only container is a valid lock: the direct verifier
-    // run over the entry checks the proof at the primary key and passes
-    let lock = ea_verifier_over("/keys/primary");
-    let provider = signer.provider(Purpose::EventAuthorization);
-    let checked = verify_lock(&lock, &committed, &committed, &entry, &provider, None);
-    assert_eq!(
-        checked
-            .expect("the verifier-only lock verifies")
-            .map(|pass| pass.count),
-        Some(CheckCount::new(0)),
-        "the verifier-only lock is a valid checking container",
-    );
-    // the proof run of the same container rejects: the container carries
-    // no prover transcript, and the named error reports it
-    let failed = prove(
-        &lock,
-        &committed,
-        &committed,
-        &entry,
-        &provider,
-        None,
-        &signer.public(),
-    );
-    assert!(
-        matches!(failed, Err(EvalError::MissingProver)),
-        "the empty prover transcript rejects the proof run: {failed:?}",
-    );
-    // and the build over the same container rejects at its prover run
-    let inputs = BuildInputs {
-        authorization_lock: lock,
-        authorization_signer: signer.public(),
-        publications: Vec::new(),
-        genesis: false,
-    };
-    let rejected = provenance_log::entry::Builder::new()
-        .with_vlad(&vlad)
-        .with_prev(&Multihash::default())
-        .with_lipmaa(&Multihash::default())
-        .with_seqno(&SeqNo::FIRST)
-        .with_ops(&[])
-        .try_build(&committed, &committed, &provider, &inputs);
-    assert!(
-        matches!(rejected, Err(Error::Eval(EvalError::MissingProver))),
-        "the build over the prover-less lock rejects: {rejected:?}",
-    );
-}
-
-#[test]
-fn the_two_signer_paths_rule_rejects_a_thin_authorization_lock() {
-    let site = Site::new();
-    let Genesis {
-        vlad,
-        genesis_entry,
-        primary_key,
-        ..
-    } = site.set;
-    let mut signer = Signer::new(primary_key);
-    // the thin verifier carries one detached check command, and its
-    // prover signs the same challenge with the key the relative name
-    // `signer` names, so the build completes and the lock rules reject
-    // the one-path form at the gate
-    let thin = custom_lock(
+/// the event-authorization lock whose two checks read the recovery key
+/// first and the primary key second
+///
+/// The verifier folds the entry proof and the message into the squeeze
+/// label the way the standing locks do, copies the challenge for both
+/// checks, and checks the detached signature against the state key the
+/// reference names. The prover repeats the fold and the squeeze and
+/// signs with the key the relative name `signer` names.
+#[must_use]
+fn two_path_lock() -> Multiproof {
+    custom_lock(
         Purpose::EventAuthorization,
         vec![
             reference("/proofs/entry"),
             bytes_value(b"entry"),
             reference("/entry"),
             bytes_value(b"sign-message"),
+            reference("/keys/recovery"),
             reference("/keys/primary"),
             reference("signer"),
         ],
@@ -445,6 +336,8 @@ fn the_two_signer_paths_rule_rejects_a_thin_authorization_lock() {
             push(5),
             LockInstruction::CheckDetachedSignature,
             LockInstruction::Pop,
+            push(6),
+            LockInstruction::CheckDetachedSignature,
         ],
         vec![
             push(2),
@@ -452,367 +345,152 @@ fn the_two_signer_paths_rule_rejects_a_thin_authorization_lock() {
             LockInstruction::Absorb,
             push(4),
             LockInstruction::Squeeze,
-            push(6),
+            push(7),
             LockInstruction::Sign,
         ],
-    );
-    let mut committed = Kvp::new();
-    committed
-        .apply_op(&entry_op(&address_of(&thin)))
-        .expect("the binding applies");
-    let inputs = BuildInputs {
-        authorization_lock: thin,
-        authorization_signer: signer.public(),
-        publications: Vec::new(),
-        genesis: false,
-    };
-    // the entry rides a non-genesis shape, so the gate's authorization
-    // branch resolves the committed binding and rejects its signer paths
-    let (entry, _proposed) = build_entry(
-        &vlad,
-        &committed,
-        SeqNo::new(1),
-        genesis_entry.address(),
-        &Multihash::default(),
-        &[],
-        &inputs,
-        &mut signer,
-    );
-    let rejected = gate(&entry, &committed);
-    assert!(
-        matches!(
-            rejected,
-            Err(Error::Proposal(ProposalError::AuthorizationLockThin {
-                paths: 1
-            }))
-        ),
-        "the thin authorization lock rejects: {rejected:?}",
-    );
+    )
 }
 
 #[test]
-fn a_leaf_lock_of_a_foreign_purpose_rejects() {
-    let site = Site::new();
-    let Genesis {
-        log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let committed = site.committed;
-    let fresh = stateful_key();
-    let mut signer = Signer::with_keys(Vec::from([primary_key, fresh.clone()]));
-    // the op's value is a public Multikey, so the op is a key publication
-    // whose proposed binding points at the entry-authorization lock
-    let op = Op::Update(
-        "/keys/relay".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(Value::Data(public_bytes(&fresh))),
-            lock: Some(address_of(&ENTRY_AUTHORIZATION_LOCK)),
-        },
+fn a_new_root_binding_takes_effect_for_the_following_entries() {
+    // the first entry swaps the root binding to the two-path lock and
+    // publishes the fresh recovery key, under the genesis root binding
+    let mut site = Site::new();
+    let fresh_recovery = ml_dsa_key_of(44);
+    let fresh_recovery_public = public_bytes(&fresh_recovery);
+    site.signer.add_key(fresh_recovery.clone());
+    let two_path = two_path_lock();
+    let bindings =
+        vec![LockBinding::new(Key::default(), two_path.clone()).expect("the root binds")];
+    let _swap = append_site_entry(
+        &mut site,
+        &[data_op("/keys/recovery", &fresh_recovery_public)],
+        bindings,
+        Vec::from([Some(fresh_recovery_public)]),
     );
-    let publication = Publication {
-        path: "/keys/relay".try_into().expect("the path parses"),
-        lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
-        signer: public_bytes(&fresh),
-    };
-    let inputs = standing_inputs(&signer, Vec::from([publication]));
-    let (entry, _proposed) = build_entry(
-        &vlad,
-        &committed,
-        next_seqno(&log),
-        &log.head,
-        &Multihash::default(),
-        &[op],
-        &inputs,
-        &mut signer,
-    );
-    // the resolved leaf lock carries the foreign purpose, and the
-    // resolution rejects before the exact-set comparison runs
-    let rejected = gate(&entry, &committed);
-    assert!(
-        matches!(
-            rejected,
-            Err(Error::Proposal(ProposalError::LeafPurposeNotKeyPublication))
-        ),
-        "the foreign leaf purpose rejects: {rejected:?}",
-    );
-}
-
-#[test]
-fn the_missing_evaluated_lock_rejects_the_gate() {
-    let site = Site::new();
-    let Genesis {
-        vlad, primary_key, ..
-    } = site.set;
-    let mut signer = Signer::new(primary_key);
-    // the committed /entry node binds the key-publication lock, and the
-    // entry carries the standing entry-authorization lock alone, so the
-    // binding the state names resolves no carried container
-    let mut committed = site.committed;
-    committed
-        .apply_op(&entry_op(&address_of(&KEY_PUBLICATION_LOCK)))
-        .expect("the binding applies");
-    let inputs = standing_inputs(&signer, Vec::new());
-    let (entry, _proposed) = build_entry(
-        &vlad,
-        &committed,
-        SeqNo::new(2),
-        &Multihash::default(),
-        &Multihash::default(),
-        &[],
-        &inputs,
-        &mut signer,
-    );
-    let rejected = gate(&entry, &committed);
-    assert!(
-        matches!(
-            rejected,
-            Err(Error::Proposal(ProposalError::MissingEvaluatedLock { .. }))
-        ),
-        "the missing evaluated lock rejects: {rejected:?}",
-    );
-}
-
-#[test]
-fn a_stored_binding_becomes_necessary_when_the_path_publishes() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let fresh = stateful_key();
-    let relay = stateful_key();
-    // the first entry publishes the fresh key at the primary path, and
-    // stores the relay placeholder whose file binds the key-publication
-    // address without publishing a key: the binding stays unevaluated
-    let ops = vec![
-        Op::Update(
-            "/keys/primary".try_into().expect("the path parses"),
-            NodeUpdate {
-                kind: Some(NodeKind::File),
-                value: Some(Value::Data(public_bytes(&fresh))),
-                lock: Some(address_of(&KEY_PUBLICATION_LOCK)),
-            },
-        ),
-        file_op(
-            "/keys/relay",
-            Value::Str(String::from("placeholder")),
-            &address_of(&KEY_PUBLICATION_LOCK),
-        ),
-    ];
-    let mut signer = Signer::with_keys(Vec::from([primary_key, fresh.clone()]));
-    let _appended = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &ops,
-        Vec::from([publication("/keys/primary", &fresh)]),
-        &mut signer,
-    );
-    // the second entry publishes the relay key at the bound path: the
-    // stored binding becomes the evaluated leaf lock of the entry
-    let ops = vec![Op::Update(
-        "/keys/relay".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(Value::Data(public_bytes(&relay))),
-            lock: None,
-        },
-    )];
-    let mut signer = Signer::with_keys(Vec::from([signer.key_of(1).clone(), relay.clone()]));
-    let _appended = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &ops,
-        Vec::from([publication("/keys/relay", &relay)]),
-        &mut signer,
-    );
-    let counts: Vec<CheckCount> = log
+    // the swap-entry itself still rides the genesis root binding: one
+    // lock, first check, count zero
+    let counts: Vec<CheckCount> = site
+        .log
         .verify()
         .map(|item| item.expect("the log verifies").count)
         .collect();
     assert_eq!(
         counts,
-        vec![CheckCount::new(0), CheckCount::new(1), CheckCount::new(1)],
+        vec![CheckCount::new(0), CheckCount::new(0)],
+        "the swap entry rides the genesis root binding",
     );
+    // the next entry signs under the primary, whose check the two-path
+    // lock reads second: the pass counts the failed first check
+    let mut primary = Signer::with_keys(vec![site.signer.key().clone()]);
+    let site_governing =
+        vec![LockBinding::new(Key::default(), two_path.clone()).expect("the root binds")];
+    let inputs = BuildInputs {
+        authorization_lock: two_path.clone(),
+        authorization_signer: public_bytes(primary.key()),
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let _primary_entry = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[],
+        &inputs,
+        &mut primary,
+    );
+    // the next entry signs under the fresh recovery, whose check the
+    // two-path lock reads first
+    let mut recovery = Signer::with_keys(vec![fresh_recovery.clone()]);
+    let site_governing =
+        vec![LockBinding::new(Key::default(), two_path.clone()).expect("the root binds")];
+    let inputs = BuildInputs {
+        authorization_lock: two_path,
+        authorization_signer: public_bytes(&fresh_recovery),
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let _recovered_entry = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[],
+        &inputs,
+        &mut recovery,
+    );
+    let counts: Vec<CheckCount> = site
+        .log
+        .verify()
+        .map(|item| item.expect("the log verifies").count)
+        .collect();
     assert_eq!(
-        committed.get_value(&"/keys/relay".try_into().expect("the path parses")),
-        Some(&Value::Data(public_bytes(&relay))),
-        "the relay key published",
-    );
-}
-
-#[test]
-fn the_recovery_key_priority_orders_the_check_counts() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let fresh = stateful_key();
-    let mut signer = Signer::with_keys(Vec::from([primary_key, fresh.clone()]));
-    // the first entry replaces the threshold recovery key with the fresh
-    // key, and stays authorized under the primary: Success(1)
-    let op = Op::Update(
-        "/keys/recovery".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(Value::Data(public_bytes(&fresh))),
-            lock: Some(address_of(&KEY_PUBLICATION_LOCK)),
-        },
-    );
-    let _appended = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &[op],
-        Vec::from([publication("/keys/recovery", &fresh)]),
-        &mut signer,
-    );
-    // the fresh key's next leaf signs the next entry, and the standing
-    // verifier's first check binds the replaced recovery key: Success(0)
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let _appended = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &[
-            folder_op("/notes", &standing),
-            file_op(
-                "/notes/recovered",
-                Value::Str(String::from("recovered")),
-                &standing,
-            ),
+        counts,
+        vec![
+            CheckCount::new(0),
+            CheckCount::new(0),
+            CheckCount::new(1),
+            CheckCount::new(0),
         ],
-        Vec::new(),
-        &mut Signer::new(signer.key_of(1).clone()),
-    );
-    let counts: Vec<CheckCount> = log
-        .verify()
-        .map(|item| item.expect("the log verifies").count)
-        .collect();
-    assert_eq!(
-        counts,
-        vec![CheckCount::new(0), CheckCount::new(1), CheckCount::new(0)],
+        "the two-path lock orders the check counts over the state keys",
     );
 }
 
 #[test]
-fn the_genesis_entry_carries_exactly_its_publication_locks() {
+fn the_genesis_entry_carries_exactly_its_published_proofs() {
     let site = Site::new();
-    let entry = &site.set.genesis_entry;
-    // the genesis runs the VLAD's genesis lock, which no locks list
-    // carries, so the entry carries its publication leaf locks alone
-    assert!(entry.is_genesis());
-    assert_eq!(entry.locks().len(), 1);
+    // the genesis runs the VLAD's genesis lock, whose root binding the
+    // entry carries at `/`, and the possession proofs of the published
+    // keys
+    assert!(site.log.entries[&site.log.foot].is_genesis());
+    let genesis = &site.log.entries[&site.log.foot];
+    assert_eq!(genesis.locks().len(), 1);
     assert_eq!(
-        LockAddress::of_lock(&entry.locks()[0]).expect("the lock digests"),
-        address_of(&KEY_PUBLICATION_LOCK),
+        genesis.locks()[0].lock().encode(),
+        site.root_lock.encode(),
+        "the genesis carries the root binding of the genesis lock",
     );
-    let names: Vec<&str> = entry.proof_names().collect();
-    assert_eq!(names, vec!["entry", "keys/primary", "keys/recovery"]);
-    // the structural gate accepts the genesis entry over the empty state
-    gate(entry, &Kvp::new()).expect("the genesis gate accepts");
-    // and the committed state binds /entry to the standing lock, which
-    // every following entry resolves
+    let names: Vec<&str> = genesis.proof_names().map(ProofName::as_str).collect();
     assert_eq!(
+        names,
+        vec!["entry", "op/0/possession", "op/1/possession"],
+        "the possession proofs of the published keys ride their op indices",
+    );
+    // the root binding of the genesis entry is the genesis lock the VLAD
+    // carries as its message: the compare the gate holds a genesis
+    // binding list to
+    assert_eq!(
+        genesis.locks()[0].path(),
+        &Key::default(),
+        "the binding rides the root path",
+    );
+    // and the committed state publishes both keys
+    assert!(
         site.committed
-            .node_lock(&"/entry".try_into().expect("the path parses")),
-        Some(&address_of(&ENTRY_AUTHORIZATION_LOCK)),
+            .get_value(&"/keys/primary".try_into().expect("the path parses"))
+            .is_some(),
     );
-}
-
-#[test]
-fn the_delegation_lock_change_rides_the_following_key() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let delegate = stateful_key();
-    let mut signer = Signer::with_keys(Vec::from([primary_key, delegate.clone()]));
-    // the first entry publishes the delegate key and changes the /entry
-    // binding to the delegation lock, under the standing authorization
-    let delegation = (*DELEGATION_LOCK).clone();
-    let ops = vec![
-        Op::Update(
-            "/keys/delegate".try_into().expect("the path parses"),
-            NodeUpdate {
-                kind: Some(NodeKind::File),
-                value: Some(Value::Data(public_bytes(&delegate))),
-                lock: Some(address_of(&KEY_PUBLICATION_LOCK)),
-            },
-        ),
-        entry_op(&address_of(&delegation)),
-    ];
-    let _appended = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &ops,
-        Vec::from([publication("/keys/delegate", &delegate)]),
-        &mut signer,
-    );
-    // the committed binding now names the delegation lock, and the
-    // delegate's next leaf authorizes the next entry of the log
-    assert_eq!(
-        committed.node_lock(&"/entry".try_into().expect("the path parses")),
-        Some(&address_of(&delegation)),
-        "the binding changed",
-    );
-    let mut delegate_signer = Signer::new(signer.key_of(1).clone());
-    let inputs = BuildInputs {
-        authorization_lock: delegation.clone(),
-        authorization_signer: public_bytes(&delegate),
-        publications: Vec::new(),
-        genesis: false,
-    };
-    let entry = append_entry_over(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &[],
-        &inputs,
-        &mut delegate_signer,
-    );
-    // the delegation proof passes at the first check: Success(0)
-    let counts: Vec<CheckCount> = log
-        .verify()
-        .map(|item| item.expect("the log verifies").count)
-        .collect();
-    assert_eq!(
-        counts,
-        vec![CheckCount::new(0), CheckCount::new(1), CheckCount::new(0)],
-    );
-    // the entry carries exactly the delegation lock
-    assert_eq!(entry.locks().len(), 1);
-    assert_eq!(
-        LockAddress::of_lock(&entry.locks()[0]).expect("the lock digests"),
-        address_of(&delegation),
+    assert!(
+        site.committed
+            .get_value(&"/keys/recovery".try_into().expect("the path parses"))
+            .is_some(),
     );
 }
 
 #[test]
 fn the_concurrent_verification_of_one_log_is_deterministic() {
     let site = Site::new();
-    let Genesis { log, .. } = site.set;
-    let counts: Vec<CheckCount> = log
+    let counts: Vec<CheckCount> = site
+        .log
         .verify()
         .map(|item| item.expect("the log verifies").count)
         .collect();
-    let shared = std::sync::Arc::new(log);
+    let shared = std::sync::Arc::new(site.log);
     let handles: Vec<_> = (0..4)
         .map(|_| {
             let log = std::sync::Arc::clone(&shared);
@@ -835,30 +513,22 @@ fn the_concurrent_verification_of_one_log_is_deterministic() {
 #[test]
 fn an_appended_entry_links_the_head_and_advances_it() {
     let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let committed = site.committed;
-    let mut signer = Signer::new(primary_key);
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let ops = vec![folder_op("/notes", &standing)];
-    let seqno = next_seqno(&log);
-    let links = links_of(&log, seqno);
+    let seqno = next_seqno(&site.log);
+    let links = links_of(&site.log, seqno);
     let prev_wire = Vec::from(&links.0);
     let lipmaa_wire = Vec::from(&links.1);
     let null_wire = Vec::from(&Multihash::default());
+    let governing = vec![site.root_binding.clone()];
+    let inputs = standing_inputs(&site.signer, governing.clone(), governing);
     let (entry, _proposed) = build_entry(
-        &vlad,
-        &committed,
+        &site.vlad,
+        &site.committed,
         seqno,
         &links.0,
         &links.1,
-        &ops,
-        &standing_inputs(&signer, Vec::new()),
-        &mut signer,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        &inputs,
+        &mut site.signer.clone(),
     );
     // the previous link is the head of the log before the append
     assert_eq!(entry.prev_bytes(), prev_wire.as_slice(), "the head link");
@@ -869,30 +539,26 @@ fn an_appended_entry_links_the_head_and_advances_it() {
     } else {
         assert_eq!(entry.lipmaa_bytes(), null_wire.as_slice(), "the null link");
     }
+    let mut log = site.log;
     log.try_append(&entry).expect("the entry appends");
     assert_eq!(log.head, *entry.address(), "the head advanced");
     assert_eq!(&log.foot, log.iter().next().expect("one entry").address());
-    drop(committed);
 }
 
 #[test]
 fn the_wire_version_patch_of_one_entry_rejects() {
     let site = Site::new();
-    let Genesis {
-        vlad, primary_key, ..
-    } = site.set;
-    let committed = site.committed;
-    let mut signer = Signer::new(primary_key);
-    let inputs = standing_inputs(&signer, Vec::new());
+    let governing = vec![site.root_binding.clone()];
+    let inputs = standing_inputs(&site.signer, governing.clone(), governing);
     let (entry, _proposed) = build_entry(
-        &vlad,
-        &committed,
+        &site.vlad,
+        &site.committed,
         SeqNo::FIRST,
         &Multihash::default(),
         &Multihash::default(),
         &[],
         &inputs,
-        &mut signer,
+        &mut site.signer.clone(),
     );
     assert_eq!(entry.version(), Version::CURRENT);
     // the version field of the wire sits behind the two-byte sigil
@@ -903,6 +569,112 @@ fn the_wire_version_patch_of_one_entry_rejects() {
     assert!(
         matches!(rejected, Err(Error::Entry(EntryError::InvalidVersion(2)))),
         "the patched version rejects: {rejected:?}",
+    );
+}
+
+#[test]
+fn a_lock_without_a_prover_rejects_the_proof_run() {
+    let mut site = Site::new();
+    // the verifier-only container is a valid lock: the direct verifier
+    // run over the genesis entry checks the proof at the committed
+    // state key and passes
+    let lock = custom_verifier(
+        Purpose::EventAuthorization,
+        vec![
+            reference("/proofs/entry"),
+            bytes_value(b"entry"),
+            reference("/entry"),
+            bytes_value(b"sign-message"),
+            reference("/keys/primary"),
+        ],
+        vec![
+            push(1),
+            push(2),
+            push(3),
+            LockInstruction::Absorb,
+            push(4),
+            LockInstruction::Squeeze,
+            push(5),
+            LockInstruction::CheckDetachedSignature,
+        ],
+    );
+    let genesis = &site.log.entries[&site.log.foot];
+    let committed = site.committed.clone();
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    let mut stack = Stack::new();
+    let checked = EntryContext::new(
+        &mut stack,
+        &committed,
+        &committed,
+        genesis,
+        &lock,
+        &provider,
+        TranscriptRole::Verifier,
+        None,
+    )
+    .and_then(|mut context| context.evaluate());
+    // the check passes at its first check, and the pass rides the
+    // detail of the check: read the count over the full pass
+    let checked = checked.expect("the verifier-only lock verifies");
+    let EvalOutcome::Verified(pass) = checked else {
+        panic!("the verifier-only lock verifies: {checked:?}");
+    };
+    assert_eq!(
+        pass.map(|item| item.count),
+        Some(CheckCount::new(0)),
+        "the verifier-only lock is a valid checking container",
+    );
+    // the proof run of the same container rejects: the container carries
+    // no prover transcript, and the named error reports it
+    let mut stack = Stack::new();
+    let failed = EntryContext::new(
+        &mut stack,
+        &committed,
+        &committed,
+        genesis,
+        &lock,
+        &provider,
+        TranscriptRole::Prover,
+        Some(public_bytes(site.signer.key())),
+    )
+    .and_then(|mut context| context.evaluate());
+    assert!(
+        matches!(failed, Err(EvalError::MissingProver)),
+        "the empty prover transcript rejects the proof run: {failed:?}",
+    );
+    // and the build over the same container rejects at its authorization
+    // run, before the seal
+    let site_governing = vec![site.root_binding.clone()];
+    let inputs = BuildInputs {
+        authorization_lock: lock,
+        authorization_signer: site.signer.public(),
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    drop(provider);
+    site.signer.absorb();
+    let staging_signer = Signer::new(site.signer.key().clone());
+    let rejected = provenance_log::entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_prev(&Multihash::default())
+        .with_lipmaa(&Multihash::default())
+        .with_seqno(&SeqNo::FIRST)
+        .with_ops(&[])
+        .try_build(
+            &committed,
+            &committed,
+            &staging_signer.provider(Purpose::EventAuthorization),
+            &inputs,
+        );
+    // the staging provider holds the site key, whose handle the caller
+    // carries into the run: the rejection stays the prover shape
+    drop(staging_signer);
+    assert!(
+        matches!(&rejected, Err(Error::Eval(EvalError::MissingProver))),
+        "the build over the prover-less lock rejects: {rejected:?}",
     );
 }
 
@@ -1069,24 +841,30 @@ fn sha3_sigil_lock() -> Multiproof {
 #[test]
 fn the_sha3_sigil_lock_runs_in_the_default_build() {
     let site = Site::new();
-    let Genesis { genesis_entry, .. } = site.set;
+    let genesis = &site.log.entries[&site.log.foot];
     // the interpreter builds its transcript state from public value 0,
     // and the SHA3-512 sigil starts one multi-sponge run of the default
     // build, so the check-answer provider carries the pass through
     let lock = sha3_sigil_lock();
-    let provider = passing::PassProvider;
-    let checked = verify_lock(
+    let committed = site.committed.clone();
+    let mut stack = Stack::new();
+    let checked = EntryContext::new(
+        &mut stack,
+        &committed,
+        &committed,
+        genesis,
         &lock,
-        &site.committed,
-        &site.committed,
-        &genesis_entry,
-        &provider,
+        &passing::PassProvider,
+        TranscriptRole::Verifier,
         None,
-    );
+    )
+    .and_then(|mut context| context.evaluate());
+    let checked = checked.expect("the SHA3-512 lock runs");
+    let EvalOutcome::Verified(pass) = checked else {
+        panic!("the SHA3-512 sigil runs: {checked:?}");
+    };
     assert_eq!(
-        checked
-            .expect("the SHA3-512 lock runs")
-            .map(|pass| pass.count),
+        pass.map(|item| item.count),
         Some(CheckCount::new(0)),
         "the SHA3-512 sigil runs in the default build",
     );
@@ -1102,16 +880,21 @@ fn the_sha3_sigil_lock_runs_in_the_default_build() {
 #[test]
 fn the_sha3_sigil_lock_rejects_in_the_fips_build() {
     let site = Site::new();
-    let Genesis { genesis_entry, .. } = site.set;
+    let genesis = &site.log.entries[&site.log.foot];
     let lock = sha3_sigil_lock();
-    let rejected = verify_lock(
+    let committed = site.committed.clone();
+    let mut stack = Stack::new();
+    let rejected = EntryContext::new(
+        &mut stack,
+        &committed,
+        &committed,
+        genesis,
         &lock,
-        &site.committed,
-        &site.committed,
-        &genesis_entry,
         &NullProvider,
+        TranscriptRole::Verifier,
         None,
-    );
+    )
+    .and_then(|mut context| context.evaluate());
     assert!(
         matches!(&rejected, Err(EvalError::UnsupportedHash { code }) if *code == 0x14),
         "the SHA3-512 sigil rejects in the fips build: {rejected:?}",
@@ -1121,14 +904,14 @@ fn the_sha3_sigil_lock_rejects_in_the_fips_build() {
 /// a prover run with no `signer` binding fails with
 /// `EvalError::UnresolvedReference`, naming `signer`
 ///
-/// The public one-shot `prove` always binds the relative name `signer`,
-/// so the test drives the entry context directly: with the signer name
-/// left unbound, the prover run of a lock whose transcript pushes the
+/// The public build order always binds the relative name `signer`, so
+/// the test drives the entry context directly: with the signer name left
+/// unbound, the prover run of a lock whose transcript pushes the
 /// `signer` reference rejects at the push.
 #[test]
 fn a_prover_run_without_a_signer_binding_rejects() {
     let site = Site::new();
-    let Genesis { genesis_entry, .. } = site.set;
+    let genesis = &site.log.entries[&site.log.foot];
     // the verifier transcript satisfies the one-check rule of the
     // builder and stays unread: the run below opens the prover
     // transcript alone, whose absorb and squeeze steps fold the fixed
@@ -1167,7 +950,7 @@ fn a_prover_run_without_a_signer_binding_rejects() {
         &mut stack,
         &committed,
         &proposed,
-        &genesis_entry,
+        genesis,
         &lock,
         &NullProvider,
         TranscriptRole::Prover,

@@ -4,35 +4,35 @@
 //!
 //! The current version is the only supported version: the suite covers
 //! the version constants, the entry and log decode rejections of a
-//! wire-patched version byte, the entry builder's own version gate, and
-//! the version fill of the log builder.
+//! wire-patched version byte, the version-four wire that the raised
+//! entry version retired, the entry builder's own version gate, and the
+//! version fill of the log builder.
 
 mod common;
 
-use common::{NullProvider, Signer, Site, address_of, stateful_key};
+use common::{Site, value_op};
 use multi_trait::EncodeInto as _;
-use provenance_log::entry::{BuildInputs, ENTRY_PROOF_NAME};
-use provenance_log::genesis::Genesis;
-use provenance_log::node::{NodeKind, NodeUpdate};
-use provenance_log::op::Op;
-use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
+use provenance_log::entry::Builder;
+use provenance_log::error::EntryError;
+use provenance_log::lock::ProofName;
 use provenance_log::types::{SeqNo, Version};
-use provenance_log::{Entry, Error, Log};
+use provenance_log::value::Value;
+use provenance_log::{Error, Log};
 
-/// one entry build staged at one version, over one empty store
+/// one entry build staged at one version, over the standing inputs
 #[must_use]
-fn build_stage(version: u64) -> provenance_log::entry::Builder {
-    provenance_log::entry::Builder::new().with_version(Version::new(version))
+fn build_stage(version: u64) -> Builder {
+    Builder::new().with_version(Version::new(version))
 }
 
 #[test]
 fn the_version_constants_hold_one_supported_version() {
-    assert_eq!(Version::CURRENT.as_u64(), 4, "the current version is four");
+    assert_eq!(Version::CURRENT.as_u64(), 5, "the current version is five");
     assert!(
         Version::CURRENT.is_supported(),
         "the current version supports",
     );
-    for rejected in [0_u64, 1, 2, 3, u64::from(u32::MAX)] {
+    for rejected in [0_u64, 1, 2, 3, 4, u64::from(u32::MAX)] {
         assert!(
             !Version::new(rejected).is_supported(),
             "the version {rejected} does not support",
@@ -43,17 +43,16 @@ fn the_version_constants_hold_one_supported_version() {
 #[test]
 fn the_wire_rejects_a_patched_entry_version() {
     let site = Site::new();
-    let Genesis { genesis_entry, .. } = site.set;
     // the entry wire format is varuint(sigil), varuint(version), so the
     // patch is the third byte
-    let wire = genesis_entry.encode_canonical();
-    for version in [1_u64, 2, 3, 255] {
+    let wire = site.log.entries[&site.log.foot].encode_canonical();
+    for version in [1_u64, 2, 3, 4, 255] {
         let mut patched = wire.clone();
         let encoded = version.encode_into();
         for (at, byte) in encoded.into_iter().enumerate() {
             patched[2 + at] = byte;
         }
-        let rejected = Entry::try_from(patched.as_slice());
+        let rejected = provenance_log::Entry::try_from(patched.as_slice());
         assert!(
             rejected.is_err(),
             "the patched version {version} of the entry rejects: {rejected:?}",
@@ -62,12 +61,27 @@ fn the_wire_rejects_a_patched_entry_version() {
 }
 
 #[test]
+fn the_wire_rejects_a_version_four_entry() {
+    // the entry wire version rode four before the hardening break, so a
+    // version-four wire decodes not: the raised version leaves no
+    // cross-build decode of the retired wire
+    let site = Site::new();
+    let wire = site.log.entries[&site.log.foot].encode_canonical();
+    let mut patched = wire;
+    patched[2] = 4;
+    let rejected = provenance_log::Entry::try_from(patched.as_slice());
+    assert!(
+        matches!(rejected, Err(Error::Entry(EntryError::InvalidVersion(4)))),
+        "the version-four wire rejects: {rejected:?}",
+    );
+}
+
+#[test]
 fn the_wire_rejects_a_patched_log_version() {
     let site = Site::new();
-    let Genesis { log, .. } = site.set;
     // the log wire is sigil, version, vlad, and the patch rides the
     // version byte of the log binary
-    let mut patched = log.encode_into();
+    let mut patched = site.log.encode_into();
     patched[2] = 2;
     let rejected = Log::try_from(patched.as_slice());
     assert!(
@@ -75,75 +89,55 @@ fn the_wire_rejects_a_patched_log_version() {
         "the patched log version rejects: {rejected:?}",
     );
     // the unchanged wire decodes at the current version
-    let decoded = Log::try_from(log.encode_into().as_slice()).expect("the log wire decodes");
+    let wire = site.log.encode_into();
+    let decoded = Log::try_from(wire.as_slice()).expect("the log wire decodes");
     assert_eq!(decoded.version, Version::CURRENT);
+    assert_eq!(decoded.vlad, site.log.vlad, "the VLAD round-trips");
 }
 
 #[test]
 fn the_entry_builder_gates_the_stage_version() {
     let site = Site::new();
-    let Genesis {
-        vlad, primary_key, ..
-    } = site.set;
-    let committed = site.committed;
-    let signer = Signer::new(stateful_key());
-    let inputs = BuildInputs {
-        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
-        authorization_signer: signer.public(),
-        publications: Vec::new(),
-        genesis: false,
-    };
+    let governing = vec![site.root_binding.clone()];
+    let inputs = common::standing_inputs(&site.signer, governing.clone(), governing);
+    let committed = site.committed.clone();
     // every unsupported version rejects at the build, before any
     // prover run
-    for version in [0_u64, 1, 2, 3, u64::from(u32::MAX)] {
+    for version in [0_u64, 1, 2, 3, 4, u64::from(u32::MAX)] {
         let rejected = build_stage(version)
-            .with_vlad(&vlad)
+            .with_vlad(&site.vlad)
             .with_seqno(&SeqNo::FIRST)
             .with_ops(&[])
-            .try_build(&committed, &committed, &NullProvider, &inputs);
+            .try_build(&committed, &committed, &common::NullProvider, &inputs);
         assert!(
-            matches!(
-                rejected,
-                Err(Error::Entry(
-                    provenance_log::error::EntryError::InvalidVersion(_)
-                ))
-            ),
+            matches!(rejected, Err(Error::Entry(EntryError::InvalidVersion(_)))),
             "the staged version {version} rejects: {rejected:?}",
         );
     }
-    // the current version builds the same shape over the store fixture
+    // the current version builds the same shape over the site fixture
     let built = build_stage(Version::CURRENT.as_u64())
-        .with_vlad(&vlad)
-        .with_seqno(&SeqNo::new(1))
-        .with_ops(&[Op::Update(
-            "/notes".try_into().expect("the path parses"),
-            NodeUpdate {
-                kind: Some(NodeKind::Folder),
-                value: None,
-                lock: Some(address_of(&KEY_PUBLICATION_LOCK)),
-            },
-        )])
-        .try_build(&committed, &committed, &NullProvider, &inputs);
+        .with_vlad(&site.vlad)
+        .with_seqno(&SeqNo::FIRST)
+        .with_ops(&[value_op("/notes", Value::Str(String::from("note")))])
+        .try_build(&committed, &committed, &common::NullProvider, &inputs);
     match built {
         Ok(entry) => {
             assert_eq!(entry.version(), Version::CURRENT);
-            assert!(entry.proof(ENTRY_PROOF_NAME).is_some());
+            assert!(entry.proof(&ProofName::entry()).is_some());
             assert_eq!(entry.ops().len(), 1, "the op rides");
         }
         Err(rejected) => panic!("the current version builds: {rejected:?}"),
     }
-    let _ = primary_key;
 }
 
 #[test]
 fn the_log_builder_fills_the_current_version() {
     let site = Site::new();
-    let Genesis { log, .. } = site.set;
     // a rebuilt log rides the current version, and no builder method
     // stages an unsupported one
     let rebuilt = provenance_log::log::Builder::new()
-        .with_vlad(&log.vlad)
-        .with_entries(&log.entries)
+        .with_vlad(&site.log.vlad)
+        .with_entries(&site.log.entries)
         .try_build()
         .expect("the log rebuilds");
     assert_eq!(rebuilt.version, Version::CURRENT);

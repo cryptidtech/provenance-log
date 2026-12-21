@@ -9,17 +9,19 @@
 //! the run must produce. This suite proves every vector over the
 //! interpreter of provenance-log in three partitions:
 //!
-//! - twenty run vectors: the lock container builds through the
-//!   canonical builder, verifier vectors run through
-//!   [`verify_lock`](provenance_log::transcripts::verify_lock), prover
-//!   vectors run through [`prove`](provenance_log::transcripts::prove),
-//!   and the outcome compares with the expectation.
+//! - the run vectors: the lock container builds through the
+//!   canonical builder, verifier vectors run through the in-suite
+//!   verifier over the entry context, prover vectors run through the
+//!   in-suite prover over the entry context, and the outcome compares
+//!   with the expectation.
 //! - two transcript-rejection vectors: the transcript constructor
 //!   rejects, and its `kind()` string compares with the expectation.
-//! - thirty-four set-rejection vectors: the instruction tags 21 to 25
-//!   and 28 to 30 stay outside the instruction set of the log, so every
-//!   instruction of such a vector rejects the set conversion of the
-//!   lock-engine instruction list, and the decode of the
+//! - twenty-nine set-rejection vectors: the instruction tags 21 to 25
+//!   and 28
+//!   stay outside the instruction set of the log, and the possession
+//!   tags 29 and 30 stay inside the set through the possession engine,
+//!   so every instruction of an out-of-set vector rejects the set
+//!   conversion of the lock-engine instruction list, and the decode of the
 //!   hand-assembled container wire rejects with the same
 //!   `InstructionNotInSet` error and the same tag. The decode is the
 //!   contract: a rejected wire enters no run.
@@ -31,23 +33,24 @@
 //!   caller values at the indexes 1 upward. Every vector `push`
 //!   immediate `i` translates to `push i + 1`, and every other
 //!   instruction passes unchanged.
-//! - A `Verifier` vector runs `verify_lock` with no context path, so
-//!   the run takes the entry-authorization kind. `Pass{count}` compares
+//! - A `Verifier` vector runs the in-suite verifier with the entry
+//!   context of the log. `Pass{count}` compares
 //!   with the check count of `Ok(Some(Pass))`, `NoPass` compares
 //!   with `Ok(None)`, and an error kind maps to the one `EvalError`
 //!   variant below.
-//! - A `Prover` vector runs `prove` with no context path and the empty
-//!   key handle. `Proof(bytes)` compares with `Ok(bytes)`, and the
+//! - A `Prover` vector runs the in-suite prover over the same context
+//!   with the empty key handle. `Proof(bytes)` compares with `Ok(bytes)`, and the
 //!   error kinds map as the verifier vectors map them.
 //! - The error kind mapping: `VerifyFailed` pairs with
 //!   `EvalError::VerifyFailed`; `UnresolvedReference` pairs with
 //!   `EvalError::UnresolvedReference` over the absent name;
 //!   `OperandNotChallenge` pairs with `EvalError::OperandNotChallenge`;
 //!   `Provider` pairs with `EvalError::Provider`; `DuplicateKey` pairs
-//!   with `EvalError::DuplicateKey`.
+//!   with `EvalError::DuplicateKey`; `InvalidOperand` pairs with
+//!   `EvalError::InvalidOperand` over the possession proof operand
+//!   that opens with no canonical codec sigil.
 //! - The remaining vector error kinds stay unreachable in set:
-//!   `InvalidOperand` covers the canonical operand reads of tags 21 to
-//!   30, which sit outside the set of the log; `PublicValueIndex` and
+//!   `PublicValueIndex` and
 //!   `UnknownInstruction` are build-time and decode-time rejections;
 //!   `OperandNotBytes` needs a check result where bytes are required,
 //!   and every in-set script feeds bytes; `ProofData` and `ProofShape`
@@ -59,9 +62,9 @@
 //!   of the run drives its own sponge, so no in-set vector reaches the
 //!   hash call of the provider.
 //! - The reference bindings map into the committed state of the run:
-//!   every name a vector binds creates one file node that carries the
-//!   bound bytes as its `Value::Data` payload, so the run resolves the
-//!   name through the committed replay state. `/conformance/absent`
+//!   every name a vector binds creates one update whose value carries
+//!   the bound bytes as its `Value::Data` payload, so the run resolves
+//!   the name through the committed store. `/conformance/absent`
 //!   stays unbound, so its push stops the run with
 //!   `EvalError::UnresolvedReference`.
 //! - The scripted provider feeds every check verdict from the `checks`
@@ -75,9 +78,10 @@
 //!   call fail with the scripted error, so the run stops with
 //!   `EvalError::Provider`. A queue underflow is a harness bookkeeping
 //!   bug, so it stops with a panic. The vectors that script
-//!   memberships, member keys, or possessions only exercise the tags
-//!   25, 28, and 30, which sit outside the set of the log, so the
-//!   scripted provider never serves them, and every provider method
+//!   memberships and member keys exercise the tags 25 and 28, which
+//!   sit outside the set of the log, so the scripted provider never
+//!   serves them. The four possession vectors exercise the tags 29 and
+//!   30, which the engine of the log serves, so every provider method
 //!   outside the three consumed calls stops with a panic.
 //! - A prover container carries a filler verifier transcript, because
 //!   the builder requires a verifier transcript that holds one check.
@@ -92,27 +96,27 @@
 //!   when it stays empty. The decode of that wire through the engine
 //!   of the log rejects with `InstructionNotInSet` before any run.
 
-use common::{Site, address_of, file_op, folder_op};
+use common::Site;
+use multi_proof::multiproof::CONTAINER_VERSION;
+use multi_proof::{
+    Builder, Context as RunContext, CryptoProvider, Error, PublicValue, Reference, SIGIL, Stack,
+    Verdict,
+};
 
 #[path = "common/mod.rs"]
 mod common;
-
-use multi_proof::multiproof::CONTAINER_VERSION;
-use multi_proof::{Builder, CryptoProvider, Error, PublicValue, Reference, SIGIL, Verdict};
 use multi_trait::EncodeInto as _;
 use multi_transcript::{
-    ErrorKind, ExpectedOutcome, Instruction, InstructionSet, ScriptedCheck, Transcript,
-    TranscriptRole, ValueIndex, Vector, VectorValue, vectors,
+    ErrorKind, ExpectedOutcome, Instruction, InstructionSet, ScriptedCheck, ScriptedPossession,
+    Transcript, TranscriptRole, ValueIndex, Vector, VectorValue, vectors,
 };
-use provenance_log::context::EvalError;
+use provenance_log::context::{EntryContext, EvalError, EvalOutcome};
 use provenance_log::engine::{LockInstruction, PlogEngine};
-use provenance_log::node::LockAddress;
 use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::provider::{PassDetail, PassDetailled};
-use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, prove, verify_lock};
 use provenance_log::types::Pass;
 use provenance_log::value::Value;
-use provenance_log::{Entry, Kvp};
+use provenance_log::{Entry, Key, Kvp, Op};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
@@ -172,9 +176,9 @@ fn tag_of(instruction: Instruction) -> u64 {
 }
 
 /// Whether the tag stays inside the instruction set of the log: the
-/// tags 0 to 20 and the tags 26 and 27.
+/// tags 0 to 20, the tags 26 and 27, and the possession tags 29 and 30.
 fn in_plog_set(tag: u64) -> bool {
-    tag <= 20 || tag == 26 || tag == 27
+    tag <= 20 || tag == 26 || tag == 27 || tag == 29 || tag == 30
 }
 
 /// The tag of the one out-of-set instruction a vector carries.
@@ -305,6 +309,7 @@ impl std::error::Error for ScriptedError {}
 struct ScriptedProvider {
     name: &'static str,
     checks: RefCell<VecDeque<ScriptedCheck>>,
+    possessions: RefCell<VecDeque<ScriptedPossession>>,
     generation: RefCell<VecDeque<Vec<u8>>>,
 }
 
@@ -313,7 +318,23 @@ impl ScriptedProvider {
         Self {
             name: vector.name,
             checks: RefCell::new(vector.checks.iter().copied().collect()),
+            possessions: RefCell::new(vector.possessions.iter().copied().collect()),
             generation: RefCell::new(vector.generation.iter().cloned().collect()),
+        }
+    }
+
+    /// The one possession verdict of the next possession check the run
+    /// reaches.
+    fn possession(&self) -> Result<ScriptedVerdict, ScriptedError> {
+        let scripted = self
+            .possessions
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| panic!("vector {} underflows its possession queue", self.name));
+        match scripted {
+            ScriptedPossession::Verified => Ok(ScriptedVerdict(true)),
+            ScriptedPossession::Invalid => Ok(ScriptedVerdict(false)),
+            _ => Err(ScriptedError),
         }
     }
 
@@ -408,7 +429,7 @@ impl CryptoProvider for ScriptedProvider {
         _challenge: &[u8],
         _key_handle: &[u8],
     ) -> Result<Vec<u8>, Self::Error> {
-        panic!("vector {} reaches no possession proof", self.name)
+        Ok(self.generation_output())
     }
 
     fn check_possession(
@@ -418,7 +439,7 @@ impl CryptoProvider for ScriptedProvider {
         _message: &[u8],
         _public_key: &[u8],
     ) -> Result<Self::Check, Self::Error> {
-        panic!("vector {} reaches no possession check", self.name)
+        self.possession()
     }
 }
 
@@ -438,6 +459,7 @@ fn outcome_kind(vector: &Vector, why: &EvalError) -> ErrorKind {
         EvalError::Provider { .. } => ErrorKind::Provider,
         EvalError::OperandNotChallenge { .. } => ErrorKind::OperandNotChallenge,
         EvalError::DuplicateKey => ErrorKind::DuplicateKey,
+        EvalError::InvalidOperand { .. } => ErrorKind::InvalidOperand,
         other => panic!(
             "vector {} stops with an error outside the mapping: {other:?}",
             vector.name,
@@ -528,18 +550,88 @@ fn vector_lock(vector: &Vector) -> Multiproof {
         .unwrap_or_else(|why| panic!("vector {} builds its container: {why:?}", vector.name))
 }
 
+/// The verifier run of one lock over the entry context of the log: the
+/// in-suite entry point the crate's verification pass drives, over the
+/// provider the suite scripts
+///
+/// # Errors
+///
+/// Returns the errors of the run itself.
+fn verify_run<C>(
+    entry_lock: &Multiproof,
+    committed: &Kvp,
+    proposed: &Kvp,
+    entry: &Entry,
+    provider: &C,
+) -> Result<Option<Pass>, EvalError>
+where
+    C: CryptoProvider,
+    C::Check: PassDetailled,
+{
+    let mut stack = Stack::new();
+    let outcome = EntryContext::new(
+        &mut stack,
+        committed,
+        proposed,
+        entry,
+        entry_lock,
+        provider,
+        TranscriptRole::Verifier,
+        None,
+    )?
+    .evaluate()?;
+    match outcome {
+        EvalOutcome::Verified(count) => Ok(count),
+        _other => Err(EvalError::ProofData),
+    }
+}
+
+/// The prover run of one lock over the entry context of the log, with
+/// the empty key handle the suite scripts
+///
+/// # Errors
+///
+/// Returns the errors of the run itself.
+fn prove_run<C>(
+    entry_lock: &Multiproof,
+    committed: &Kvp,
+    proposed: &Kvp,
+    entry: &Entry,
+    provider: &C,
+) -> Result<Vec<u8>, EvalError>
+where
+    C: CryptoProvider,
+    C::Check: PassDetailled,
+{
+    let mut stack = Stack::new();
+    let outcome = EntryContext::new(
+        &mut stack,
+        committed,
+        proposed,
+        entry,
+        entry_lock,
+        provider,
+        TranscriptRole::Prover,
+        Some(Vec::new()),
+    )?
+    .evaluate()?;
+    match outcome {
+        EvalOutcome::Proof(bytes) => Ok(bytes),
+        _other => Err(EvalError::ProofData),
+    }
+}
+
 /// The run of one in-set vector over the interpreter of the log: the
 /// committed state carries the reference bindings of the vector, the
-/// verifier runs enter through `verify_lock`, and the prover runs
-/// enter through `prove`.
-fn proves_run(vector: &Vector, base: &Kvp, proposed: &Kvp, entry: &Entry, guard: &LockAddress) {
-    let mut committed = base.clone();
+/// verifier runs enter through `verify_run`, and the prover runs
+/// enter through `prove_run`.
+fn proves_run(vector: &Vector, proposed: &Kvp, entry: &Entry) {
+    let mut committed = Kvp::new();
     for binding in &vector.bindings {
         committed
-            .apply_op(&file_op(
-                &binding.name,
+            .apply_op(&Op::Update(
+                Key::try_from(binding.name.as_str()).expect("the bound name parses"),
                 Value::Data(binding.bytes.clone()),
-                guard,
             ))
             .expect("the bound reference of the vector applies");
     }
@@ -547,11 +639,11 @@ fn proves_run(vector: &Vector, base: &Kvp, proposed: &Kvp, entry: &Entry, guard:
     let provider = ScriptedProvider::new(vector);
     match vector.role {
         TranscriptRole::Verifier => {
-            let outcome = verify_lock(&lock, &committed, proposed, entry, &provider, None);
+            let outcome = verify_run(&lock, &committed, proposed, entry, &provider);
             assert_verifier_outcome(vector, outcome);
         }
         TranscriptRole::Prover => {
-            let outcome = prove(&lock, &committed, proposed, entry, &provider, None, b"");
+            let outcome = prove_run(&lock, &committed, proposed, entry, &provider);
             assert_prover_outcome(vector, outcome);
         }
     }
@@ -646,15 +738,8 @@ fn proves_out_of_set(vector: &Vector, tag: u64) {
 #[test]
 fn the_conformance_vectors_run_over_the_log_interpreter() {
     let site = Site::new();
-    let entry: &Entry = &site.set.genesis_entry;
+    let entry = site.log.entries[&site.log.foot].clone();
     let proposed = Kvp::new();
-    let guard = address_of(&ENTRY_AUTHORIZATION_LOCK);
-
-    // the conformance folder of the reference bindings, one time
-    let mut committed = site.committed.clone();
-    committed
-        .apply_op(&folder_op("/conformance", &guard))
-        .expect("the conformance folder applies to the replayed state");
 
     let mut ran = 0_usize;
     let mut rejects = 0_usize;
@@ -672,14 +757,14 @@ fn the_conformance_vectors_run_over_the_log_interpreter() {
             set_rejects += 1;
             continue;
         }
-        proves_run(&vector, &committed, &proposed, entry, &guard);
+        proves_run(&vector, &proposed, &entry);
         ran += 1;
     }
 
-    assert_eq!(ran, 20, "the set runs twenty run vectors");
+    assert_eq!(ran, 25, "the set runs twenty-five run vectors");
     assert_eq!(rejects, 2, "the set rejects two transcripts");
     assert_eq!(
-        set_rejects, 34,
-        "the set rejects thirty-four tags at decode"
+        set_rejects, 29,
+        "the set rejects twenty-nine tags at decode"
     );
 }

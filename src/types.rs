@@ -92,8 +92,9 @@ impl fmt::Display for SeqNo {
 /// Entry/Log version newtype for type safety
 ///
 /// A `Version` tracks the format version of entries and logs to enable future
-/// upgrades. The current (and only supported) version is 4; entries carry
-/// the two-transcript Multiproof evidence, and version 3 rejects at decode.
+/// upgrades. The current (and only supported) version is 5; entries carry
+/// the name-value store, the full binding list, and the proof-name keys, and
+/// version 4 and earlier reject at decode.
 ///
 /// # Thread Safety
 ///
@@ -105,12 +106,12 @@ impl fmt::Display for SeqNo {
 /// use provenance_log::Version;
 ///
 /// let current = Version::CURRENT;
-/// assert_eq!(current.as_u64(), 4);
+/// assert_eq!(current.as_u64(), 5);
 /// assert!(current.is_supported());
 ///
 /// // Check if a version is supported
-/// let version_3 = Version::new(3);
-/// assert!(!version_3.is_supported());
+/// let version_4 = Version::new(4);
+/// assert!(!version_4.is_supported());
 ///
 /// let future_version = Version::new(99);
 /// assert!(!future_version.is_supported());
@@ -121,11 +122,11 @@ pub struct Version(u64);
 impl Version {
     /// The current supported version
     ///
-    /// The current wire carries the two-transcript Multiproof model,
-    /// whose entries hold the entry-authorization lock and the
-    /// key-publication locks alone, and whose version 3 entries reject
-    /// at decode.
-    pub const CURRENT: Self = Self(4);
+    /// The current wire carries the name-value store with the full
+    /// binding list of the log: the locks section of an entry names every
+    /// binding of the log after the entry, the proofs section keys on
+    /// the proof-name set, and version 4 entries reject at decode.
+    pub const CURRENT: Self = Self(5);
 
     /// Create a new version
     pub const fn new(value: u64) -> Self {

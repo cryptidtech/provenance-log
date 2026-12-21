@@ -2,79 +2,41 @@
 
 //! Integration tests for the delegation flows of the log
 //!
-//! The delegation model of the log rides plain nodes and the lock rules:
-//! one entry publishes a delegate key at a state path and rebinds the
-//! `/entry` node to a two-check verifier over that path, and the next
-//! entries authorize under the published key alone. The suite covers the
-//! binding change, the authorized follow-up entries, the rotation to a
-//! second delegate, and the rejections when the binding names no
+//! The delegation model of the log rides the root binding: one entry
+//! publishes a delegate key at a state path and rebinds the root to a
+//! verifier that checks against the key the path stores, and the next
+//! entries authorize under the published key alone. The suite covers
+//! the binding change, the authorized follow-up entries, the rotation
+//! to a second delegate, and the rejections when the binding names no
 //! published key or a foreign proof rides it.
 
 mod common;
 
 use common::{
-    Signer, Site, address_of, append_entry, append_entry_over, ea_lock_over, entry_op, file_op,
-    folder_op, publication, stateful_key,
+    Signer, Site, append_entry_over, append_site_entry, data_op, ea_lock_over, links_of,
+    ml_dsa_key, next_seqno, public_bytes, standing_inputs, value_op,
 };
-use multi_key::Multikey;
-use multi_vlad::Vlad;
-use provenance_log::Error;
-use provenance_log::Log;
-use provenance_log::entry::{BuildInputs, Publication};
-use provenance_log::genesis::Genesis;
-use provenance_log::node::{NodeKind, NodeUpdate};
-use provenance_log::op::Op;
-use provenance_log::pairs::Kvp;
+use provenance_log::error::{Error, LogError};
+use provenance_log::key::Key;
+use provenance_log::lock::LockBinding;
 use provenance_log::proof::Multiproof;
-use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::CheckCount;
 use provenance_log::value::Value;
+use provenance_log::{BuildInputs, Entry, Log};
 
 /// the delegation binding of one published key path: the lock whose
-/// verifier runs the two detached checks over the resolved key at the
+/// verifier runs both detached checks over the resolved key at the
 /// path, and whose prover signs the same challenge with the key the
 /// relative name `signer` names
 #[must_use]
-#[allow(clippy::expect_used)]
 fn verifier(path: &str) -> Multiproof {
     ea_lock_over(path)
 }
 
-/// the ops that publish one delegate and rebind the entry node
+/// the root binding of one delegation verifier
 #[must_use]
-#[allow(clippy::expect_used)]
-fn delegation_ops(path: &str, delegate: &Multikey) -> Vec<Op> {
-    Vec::from([
-        Op::Update(
-            path.try_into()
-                .unwrap_or_else(|_| panic!("the delegation path {path} parses")),
-            NodeUpdate {
-                kind: Some(NodeKind::File),
-                value: Some(Value::Data(common::public_bytes(delegate))),
-                lock: Some(address_of(&KEY_PUBLICATION_LOCK)),
-            },
-        ),
-        entry_op(&address_of(&verifier(path))),
-    ])
-}
-
-/// commits one delegation stage: the publication, the binding change,
-/// and the publication proof
-///
-/// The caller's ring signer signs the entry proof at its first member,
-/// and the published key signs its publication proof at its own leaf.
-#[must_use]
-fn delegate_entry(
-    log: &mut Log,
-    vlad: &Vlad,
-    committed: &mut Kvp,
-    path: &str,
-    delegate: &Multikey,
-    signer: &mut Signer,
-) -> provenance_log::Entry {
-    let ops = delegation_ops(path, delegate);
-    let publications = Vec::from([publication(path, delegate)]);
-    append_entry(log, vlad, committed, &ops, publications, signer)
+fn delegation_binding(path: &str) -> LockBinding {
+    LockBinding::new(Key::default(), verifier(path)).expect("the root binds")
 }
 
 /// the counts of one whole verification pass
@@ -84,148 +46,139 @@ fn counts(log: &Log) -> Vec<CheckCount> {
         .collect()
 }
 
-/// the build inputs of one entry over one delegation lock
+/// commits one delegation stage: the publication of the delegate key
+/// and the root binding change, under the standing authorization
 ///
-/// The signer handle binds the relative name `signer` of the prover
-/// transcript the lock carries.
+/// The site signer proves the possession of the published key through
+/// its ring, so the caller admits the delegate key before the stage.
 #[must_use]
-#[allow(clippy::expect_used)]
-fn delegation_inputs(
-    container: Multiproof,
-    handle: &[u8],
-    publications: Vec<Publication>,
-) -> BuildInputs {
-    common::inputs_over(container, Vec::from(handle), publications)
+fn delegate_entry(site: &mut Site, path: &str, delegate: &multi_key::Multikey) -> Entry {
+    let delegate_public = public_bytes(delegate);
+    let bindings = vec![delegation_binding(path)];
+    append_site_entry(
+        site,
+        &[data_op(path, &delegate_public)],
+        bindings,
+        Vec::from([Some(delegate_public)]),
+    )
 }
 
 #[test]
 fn a_delegation_binding_authorizes_its_published_key() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
+    let mut site = Site::new();
     // the first entry commits the delegation binding under the standing
-    // authorization
-    let delegate = stateful_key();
-    let mut signer = Signer::with_keys(Vec::from([primary_key, delegate.clone()]));
-    let _commitment = delegate_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        "/keys/delegate",
-        &delegate,
-        &mut signer,
-    );
+    // authorization, with the possession proof of the published key
+    let delegate = ml_dsa_key();
+    let delegate_public = public_bytes(&delegate);
+    // the site signer admits the delegate key, so the build proves the
+    // possession of the key it publishes
+    site.signer.add_key(delegate.clone());
+    let _commitment = delegate_entry(&mut site, "/keys/delegate", &delegate);
     assert_eq!(
-        committed.node_lock(&"/entry".try_into().expect("the path parses")),
-        Some(&address_of(&verifier("/keys/delegate"))),
-        "the binding changed to the delegation verifier",
+        site.committed
+            .get_value(&"/keys/delegate".try_into().expect("the path parses")),
+        Some(&Value::Data(delegate_public.clone())),
+        "the delegate published",
     );
     // the delegate signs the next entry over its published bytes, and
-    // the delegation proof passes at the first check: Success(0)
-    let mut delegate_signer = Signer::new(signer.key_of(1).clone());
-    let delegation = address_of(&verifier("/keys/delegate"));
+    // the delegation verifier passes at its first detached check
+    let delegation = verifier("/keys/delegate");
+    let site_governing = vec![delegation_binding("/keys/delegate")];
+    let inputs = BuildInputs {
+        authorization_lock: delegation,
+        authorization_signer: delegate_public,
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let mut delegate_signer = Signer::with_keys(Vec::from([delegate.clone()]));
     let authorized = append_entry_over(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &[
-            folder_op("/notes", &delegation),
-            file_op(
-                "/notes/delegated",
-                Value::Str(String::from("delegated")),
-                &delegation,
-            ),
-        ],
-        &delegation_inputs(
-            verifier("/keys/delegate"),
-            &common::public_bytes(&delegate),
-            Vec::new(),
-        ),
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[value_op("/notes", Value::Str(String::from("delegated")))],
+        &inputs,
         &mut delegate_signer,
     );
-    let expected_counts = counts(&log);
+    let expected_counts = counts(&site.log);
     assert_eq!(
         expected_counts,
-        vec![CheckCount::new(0), CheckCount::new(1), CheckCount::new(0)],
-        "the delegation proof passes before the standing checks",
+        vec![CheckCount::new(0), CheckCount::new(0), CheckCount::new(0)],
+        "the delegation proof passes at its first detached check",
     );
     assert_eq!(authorized.seqno().as_u64(), 2, "the chain advanced");
+    assert_eq!(site.log.head, *authorized.address(), "the head advanced");
 }
 
 #[test]
 fn the_delegation_chain_rotates_to_a_second_delegate() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
+    let mut site = Site::new();
     // the first entry delegates to the first delegate
-    let first = stateful_key();
-    let mut signer = Signer::with_keys(Vec::from([primary_key, first.clone()]));
-    let _bound = delegate_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        "/keys/delegate",
-        &first,
-        &mut signer,
-    );
-    // the first delegate signs the entry that rebinding to the second
-    // delegate commits, and its ring holds the second key for the
-    // publication proof
-    let second = stateful_key();
-    let mut second_signer =
-        Signer::with_keys(Vec::from([signer.key_of(1).clone(), second.clone()]));
+    let first = ml_dsa_key();
+    let first_public = public_bytes(&first);
+    site.signer.add_key(first.clone());
+    let _bound = delegate_entry(&mut site, "/keys/delegate", &first);
+    // the first delegate signs the entry that rebinds to the second
+    // delegate, and its ring holds the second key for the publication
+    // proof
+    let second = ml_dsa_key();
+    let second_public = public_bytes(&second);
+    let mut first_ring = Signer::with_keys(Vec::from([first.clone()]));
+    first_ring.add_key(second.clone());
+    let site_governing = vec![delegation_binding("/keys/delegate")];
+    let bindings = vec![delegation_binding("/keys/relay")];
+    let inputs = BuildInputs {
+        authorization_lock: verifier("/keys/delegate"),
+        authorization_signer: first_public,
+        bindings,
+        governing: site_governing,
+        op_signers: Vec::from([Some(second_public.clone())]),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
     let _rotated = append_entry_over(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &delegation_ops("/keys/relay", &second),
-        &delegation_inputs(
-            verifier("/keys/delegate"),
-            &common::public_bytes(&first),
-            Vec::from([publication("/keys/relay", &second)]),
-        ),
-        &mut second_signer,
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[data_op("/keys/relay", &second_public)],
+        &inputs,
+        &mut first_ring,
     );
-    // the build commits no ops, so the relay binding change rides the
-    // caller's state
-    for op in delegation_ops("/keys/relay", &second) {
-        committed.apply_op(&op).expect("the relay ops commit");
-    }
     // the committed binding names the relay verifier, and the second
     // delegate signs the next entry over it
-    assert_eq!(
-        committed.node_lock(&"/entry".try_into().expect("the path parses")),
-        Some(&address_of(&verifier("/keys/relay"))),
+    assert!(
+        site.committed
+            .get_value(&"/keys/relay".try_into().expect("the path parses"))
+            .is_some(),
+        "the relay key published",
     );
-    let mut second_signer = Signer::new(second_signer.key_of(1).clone());
+    let mut second_signer = Signer::with_keys(Vec::from([second]));
+    let site_governing = vec![delegation_binding("/keys/relay")];
+    let inputs = BuildInputs {
+        authorization_lock: verifier("/keys/relay"),
+        authorization_signer: second_public,
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
     let relayed = append_entry_over(
-        &mut log,
-        &vlad,
-        &mut committed,
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
         &[],
-        &delegation_inputs(
-            verifier("/keys/relay"),
-            &common::public_bytes(&second),
-            Vec::new(),
-        ),
+        &inputs,
         &mut second_signer,
     );
-    let expected_counts = counts(&log);
+    let expected_counts = counts(&site.log);
     assert_eq!(
         expected_counts,
         vec![
             CheckCount::new(0),
-            CheckCount::new(1),
+            CheckCount::new(0),
             CheckCount::new(0),
             CheckCount::new(0),
         ],
@@ -236,132 +189,147 @@ fn the_delegation_chain_rotates_to_a_second_delegate() {
 
 #[test]
 fn a_binding_without_its_published_key_rejects_the_next_stage() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    // the first stage commits a binding whose path no op publishes:
-    // the gate resolves the committed binding of the stage, so the
-    // standing verifier authorizes it, and the ghost binding lands
+    let mut site = Site::new();
+    // the first stage commits a binding whose path no op publishes: the
+    // standing verifier authorizes the change, and the ghost binding
+    // lands
     let ghost = verifier("/keys/ghost");
-    let ghost_address = address_of(&ghost);
-    let ops = vec![entry_op(&ghost_address)];
-    let mut signer = Signer::new(primary_key);
-    let staged = common::stage_appended_entry(
-        &log,
-        &vlad,
-        &committed,
-        &ops,
-        &common::inputs_over(
-            (*ENTRY_AUTHORIZATION_LOCK).clone(),
-            common::public_bytes(signer.key_of(0)),
-            Vec::new(),
-        ),
-        &mut signer,
-    );
-    log.try_append(&staged)
-        .expect("the ghost binding change lands");
-    committed
-        .apply_op(&ops[0])
-        .expect("the ghost binding commits");
+    let binding = delegation_binding("/keys/ghost");
+    let ghost_stage = append_site_entry(&mut site, &[], vec![binding.clone()], Vec::new());
+    assert_eq!(site.log.entries.len(), 2, "the ghost binding landed");
     assert_eq!(
-        committed.node_lock(&"/entry".try_into().expect("the path parses")),
-        Some(&ghost_address),
-        "the ghost binding landed",
+        counts(&site.log),
+        vec![CheckCount::new(0), CheckCount::new(0)],
+        "the ghost stage rides the standing authorization",
     );
-    // the next stage rides the ghost binding: the run resolves no key
-    // at the path, and the replay rejects. The stage signs with an
-    // ML-DSA key, whose proof carries no one-time leaf conflict
-    let ml = common::ml_dsa_key();
-    let mut ml_signer = Signer::new(ml);
+    // the next stage rides the ghost binding: the verifier resolves no
+    // key at the path, and the replay rejects at the push
+    let ml = ml_dsa_key();
+    let ml_public = public_bytes(&ml);
+    let mut ml_signer = Signer::with_keys(Vec::from([ml]));
+    let site_governing = vec![binding];
+    let inputs = BuildInputs {
+        authorization_lock: ghost,
+        authorization_signer: ml_public,
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
     let staged = common::stage_appended_entry(
-        &log,
-        &vlad,
-        &committed,
+        &site.log,
+        &site.vlad,
+        &site.committed,
         &[],
-        &delegation_inputs(
-            ghost,
-            &common::public_bytes(ml_signer.key_of(0)),
-            Vec::new(),
-        ),
+        &inputs,
         &mut ml_signer,
     );
-    let rejected = log.try_append(&staged);
+    // the unbound ghost reference rides the verifier run of the replay
+    let rejected = site.log.try_append(&staged);
     assert!(
-        matches!(&rejected, Err(Error::Eval(_))),
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { msg, .. }))
+            if msg.contains("/keys/ghost")),
         "the delegation without its key rejects: {rejected:?}",
     );
-    // the log stayed at its two entries, and the binding still names
-    // the ghost verifier
-    assert_eq!(log.iter().count(), 2);
-    assert_eq!(
-        committed.node_lock(&"/entry".try_into().expect("the path parses")),
-        Some(&ghost_address),
-    );
+    // the log stayed at its two entries
+    assert_eq!(site.log.entries.len(), 2);
+    // the staged entry rides a different sequence number, so the replay
+    // of the log stays untouched
+    let seqno = next_seqno(&site.log);
+    assert_eq!(seqno.as_u64(), ghost_stage.seqno().as_u64() + 1);
 }
 
 #[test]
 fn a_foreign_proof_codec_rejects_under_the_binding() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
+    let mut site = Site::new();
     // the delegation binding publishes its own key under the standing
     // authorization, and the binding change lands in the committed state
-    let delegate = stateful_key();
-    let mut signer = Signer::with_keys(Vec::from([primary_key, delegate.clone()]));
-    let _changed = append_entry_over(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &delegation_ops("/keys/delegate", &delegate),
-        &delegation_inputs(
-            (*ENTRY_AUTHORIZATION_LOCK).clone(),
-            &common::public_bytes(signer.key_of(0)),
-            Vec::from([publication("/keys/delegate", &delegate)]),
-        ),
-        &mut signer,
-    );
-    // the build commits no ops, so the binding change rides the
-    // caller's state
-    for op in delegation_ops("/keys/delegate", &delegate) {
-        committed.apply_op(&op).expect("the delegation ops commit");
-    }
-    assert_eq!(log.iter().count(), 2, "the binding change landed");
-    // the foreign entry: an ML-DSA key signs the entry proof. The
-    // bound checks consult only /keys/delegate, so the proof codec
+    let delegate = ml_dsa_key();
+    site.signer.add_key(delegate.clone());
+    let _changed = delegate_entry(&mut site, "/keys/delegate", &delegate);
+    assert_eq!(site.log.entries.len(), 2, "the binding change landed");
+    // the foreign entry: a stateful key rides the delegation verifier.
+    // The bound checks consult only /keys/delegate, so the proof codec
     // pairs with no check key, and the replay rejects at the codec
     // consult
-    let mut ml_signer = Signer::new(common::ml_dsa_key());
-    let staged = common::stage_appended_entry(
-        &log,
-        &vlad,
-        &committed,
+    let foreign = common::stateful_key();
+    let foreign_public = public_bytes(&foreign);
+    let mut foreign_signer = Signer::with_keys(Vec::from([foreign]));
+    let site_governing = vec![delegation_binding("/keys/delegate")];
+    let inputs = BuildInputs {
+        authorization_lock: verifier("/keys/delegate"),
+        authorization_signer: foreign_public,
+        bindings: site_governing.clone(),
+        governing: site_governing,
+        op_signers: Vec::new(),
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let seqno = next_seqno(&site.log);
+    let links = links_of(&site.log, seqno);
+    let (entry, _proposed) = common::build_entry(
+        &site.vlad,
+        &site.committed.clone(),
+        seqno,
+        &links.0,
+        &links.1,
         &[],
-        &delegation_inputs(
-            verifier("/keys/delegate"),
-            &common::public_bytes(ml_signer.key_of(0)),
-            Vec::new(),
-        ),
-        &mut ml_signer,
+        &inputs,
+        &mut foreign_signer,
     );
-    let rejected = log.try_append(&staged);
+    let rejected = site.log.try_append(&entry);
     assert!(
-        matches!(&rejected, Err(Error::Eval(_))),
+        matches!(&rejected, Err(Error::Eval(_) | Error::Log(_))),
         "the foreign proof rejects: {rejected:?}",
     );
-    // the log unchanged, and the binding stays the delegation verifier
-    assert_eq!(log.iter().count(), 2);
+    // the log unchanged
+    assert_eq!(site.log.entries.len(), 2);
+}
+
+#[test]
+fn the_delegation_stage_carries_its_new_root_binding() {
+    let mut site = Site::new();
+    let delegate = ml_dsa_key();
+    site.signer.add_key(delegate.clone());
+    // the delegation stage carries the new root binding at `/`, whose
+    // lock is the verifier over the published path
+    let committed_before = site.committed.clone();
+    let changed = delegate_entry(&mut site, "/keys/delegate", &delegate);
+    assert_eq!(changed.locks().len(), 1);
     assert_eq!(
-        committed.node_lock(&"/entry".try_into().expect("the path parses")),
-        Some(&address_of(&verifier("/keys/delegate"))),
+        changed.locks()[0].path(),
+        &Key::default(),
+        "the delegation stage rebinds the root",
     );
+    assert_eq!(
+        changed.locks()[0].lock().encode(),
+        verifier("/keys/delegate").encode(),
+        "the delegation stage carries the delegation verifier",
+    );
+    // the standing state only gains the published key: the committed
+    // state rides the caller's apply of the entry ops
+    let mut replayed = committed_before;
+    for op in changed.ops() {
+        replayed.apply_op(op).expect("the delegation op replays");
+    }
+    assert_eq!(
+        replayed.get_value(&"/keys/delegate".try_into().expect("the path parses")),
+        Some(&Value::Data(public_bytes(&delegate))),
+        "the delegate key rides the replayed state",
+    );
+    // the standing inputs over the delegation governing list name the
+    // delegation verifier of the next stage
+    let delegation = delegation_binding("/keys/delegate");
+    let stage_inputs = standing_inputs(
+        &site.signer,
+        Vec::from([delegation.clone()]),
+        Vec::from([delegation]),
+    );
+    assert_eq!(
+        stage_inputs.authorization_lock.encode(),
+        verifier("/keys/delegate").encode(),
+        "the next stage rides the delegation verifier",
+    );
+    assert_eq!(stage_inputs.bindings.len(), 1);
 }

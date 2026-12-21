@@ -29,55 +29,50 @@ source. The suite of every ceremony key is
    (`transcripts::genesis_lock`) whose bytes value carries the
    ephemeral public key.
 4. Mint the VLAD: leaf 0 of the binding pair signs the genesis lock's
-   canonical bytes combined, so the combined signature embeds the lock
-   it carries. The VLAD is that byte form, and the genesis lock's bytes
-   are `vlad.message()`. The advanced leaf-1 state stays for the
-   genesis proof.
-5. Compose the ops the ceremony fixes: the lock-only `/entry` create
-   op bound to the standing entry-authorization lock, the `/keys`
-   folder bound to the standing entry-authorization lock, and the two
-   key files `/keys/primary` and `/keys/recovery`, whose values are the
-   published public key wire forms and whose locks bind the standing
-   key-publication lock.
-6. Stage the ops over an empty committed state, so the entry's build
-   provers resolve every path over the state the ops create.
-7. Build the entry through the build order. Each of the two
-   `Publication`s carries its key path plus the key-publication lock
-   and its prover, so the build stores each publication proof at the
-   `/proofs/<path>` name of its path — `/proofs/keys/primary` and
-   `/proofs/keys/recovery` for the standing keys. Each publication
-   proof consumes its key's leaf 0. The build then runs the
-   genesis prover over the entry value that carries the publication
-   proofs, whose sign is the ephemeral leaf 1, and stores the proof at
-   the `/proofs/entry` name.
-8. Drop the ephemeral material. The advanced ephemeral state and the
+   canonical bytes as one combined commit, so the combined signature
+   embeds the lock it carries. The VLAD is that byte form, and the
+   genesis lock's bytes are `vlad.message()`. The advanced leaf-1 state
+   stays for the genesis proof.
+5. Stage the genesis entry body: the VLAD, the sequence number zero and
+   the null links, the root binding that carries the genesis lock, and
+   the two update ops that publish the public keys at `/keys/primary`
+   and `/keys/recovery`, whose values are the published public-key wire
+   forms.
+6. Build the entry through the build order. The possession proof of
+   each published key runs first: the challenge the body and the op
+   index derive signs with leaf 0 of that key, and the proof rides at
+   the op's possession name (`op/<index>/possession`). The genesis
+   prover then signs the genesis challenge with leaf 1 of the ephemeral
+   key, whose proof rides at the `entry` name, over the entry that
+   already carries the possession proofs.
+7. Drop the ephemeral material. The advanced ephemeral state and the
    whole producing provider drop with the ceremony scope, and nothing
    the binding pair owns is ever persisted.
-9. Take the leaf-1 successor states the publication proofs left out of
+8. Take the leaf-1 successor states the possession proofs left out of
    the producer's persister. The primary's successor serves the log's
    next primary signature. The recovery's successor splits into its
    t-of-n secret-key shares.
-10. Assemble the log and validate it: a fresh replay walks the log and
-    runs the genesis lock over the genesis entry with a key-less
-    verifier provider, and the ceremony rejects on the first failure.
-11. Seed the site's opening ledger: the replay's consumed one-time
+9. Assemble the log and validate it: a fresh replay walks the log and
+   runs the genesis lock over the genesis entry with a key-less
+   verifier provider, and the ceremony rejects on the first failure.
+10. Seed the site's opening ledger: the replay's consumed one-time
     record exports into the log's committed record, so every leaf the
     published proofs spent rejects a replay at the first append.
 
 ## The leaf budget
 
 Every stateful key of the construction holds a two-leaf budget. Each
-published key pays for its own key-publication proof: the primary
-spends leaf 0 on its publication proof and leaf 1 on the log's next
-primary signature. A rotation entry publishes the successor key and the
-proof of the successor key, so the published chain never runs ahead of
-an unpublished proof.
+published key pays for its own possession proof: the primary spends
+leaf 0 on its possession proof and leaf 1 on the log's next primary
+signature. A rotation entry publishes the successor key and the
+possession proof of the successor key, so the published chain never
+runs ahead of an unpublished proof.
 
 Inside the ceremony the budget spends as follows. The ephemeral pair
 spends both leaves inside the ceremony: leaf 0 on the VLAD's combined
 identity commit, leaf 1 on the genesis proof, and the advanced state
 drops after the second signature. The primary pair and the recovery
-pair each spend leaf 0 on their publication proof before their split or
+pair each spend leaf 0 on their possession proof before their split or
 return, so the primary's next signature is its leaf 1, and every
 recovery share signs at leaf 1. A further signature of the tier comes
 from a rotation of the budget, not from a second spend of the same
@@ -88,27 +83,30 @@ leaf.
 The genesis entry evaluates through the two roles of the container
 model. The genesis lock is the entry-authorization lock of the first
 entry, and its run evaluates as a verifier over an empty stack with a
-fresh sponge and a check count of zero. The run resolves the `/entry`
-reference over the replay state, checks the VLAD's embedded combined
-signature first, then the detached genesis proof at `/proofs/entry`
-against the same traced challenge, and the run reports its check count
-when both checks pass. Each key-publication proof then runs its own
-leaf run: the key-publication lock resolves the key content at the
-file the publication op creates, and the proof binds the key to that
-path under the entry's authorization.
+fresh sponge and a check count of zero. The run resolves the VLAD's
+embedded combined signature first, then the detached genesis proof at
+`/proofs/entry` over the same traced challenge, and the run reports its
+check count when both checks pass. Each published key's possession
+proof then runs its own check: the verifier derives the same
+possession challenge the body and the op index derive, decodes the
+public-key wire form the op publishes, and checks the proof against
+that key over the key-publication purpose.
 
-Every later entry evaluates through the same two roles over the locks
-the entry before it presents: the entry-authorization lock resolves
-from the `/entry` node of the committed state, and the
-key-publication locks resolve from the leaf nodes each publication op
-creates. The entry carries exactly the locks it evaluates, and a
+Every later entry evaluates through the same two roles over the
+governing bindings, the locks list of the last validated entry. Each
+appended entry re-declares its own bindings list, whose root carries
+the entry-authorization lock the next entry's runs resolve, and the
+re-declaration itself gates over the governing list: a root rebinding
+entry carries no other runs, and a binding it adds or removes outside
+the root also carries the binding runs its position in the collection
+demands. The entry carries exactly the locks it evaluates, and a
 carried lock the entry does not evaluate rejects.
 
 ## The site ledger
 
 The log's committed ledger (`Log::consumed_one_time`) is the record of
 the one-time leaves the entries consumed. The ceremony seeds it with
-the leaves the published proofs spent: the two leaf-0 publication
+the leaves the published proofs spent: the two leaf-0 possession
 consumptions and the binding pair's leaf-1 genesis consumption. A later
 append seeds its runs from that record, so a replayed leaf rejects
 fail-closed before any run starts.
@@ -176,5 +174,7 @@ rerun the ceremony to mint fresh keys.
 - `provenance_log::GENESIS_SUITE` — the ceremony suite constant.
 - `examples/genesis.rs` — one end-to-end ceremony plus replay walk:
   `cargo run --example genesis`.
+- `examples/update_flow.rs` — one authorized update appended behind a
+  site genesis: `cargo run --example update_flow`.
 - The specification document's "The Canonical Genesis Construction"
   section carries the normative text of the construction.

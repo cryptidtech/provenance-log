@@ -12,45 +12,33 @@
 
 mod common;
 
-use common::{
-    Signer, Site, address_of, append_entry, build_entry, file_op, folder_op, push, standing_inputs,
-    stateful_key,
-};
+use common::{Site, append_site_entry, build_entry, data_op, next_seqno, push, value_op};
 use multi_codec::Codec;
 use multi_hash::Multihash;
 use multi_proof::{Builder, FullSet, PublicValue};
-use multi_trait::EncodeInto as _;
+use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _};
 use multi_transcript::{Instruction, ValueIndex};
 use multi_util::{CodecInfo as _, EncodingInfo as _};
+use provenance_log::Key;
 use provenance_log::engine::LockInstruction;
-use provenance_log::entry::{ENTRY_ADDRESS_LEN, ENTRY_PROOF_NAME, canonical_address};
-use provenance_log::genesis::Genesis;
-use provenance_log::node::NodeKind;
+use provenance_log::entry::{ENTRY_ADDRESS_LEN, canonical_address};
+use provenance_log::error::Error;
+use provenance_log::lock::ProofName;
 use provenance_log::proof::{Family, Multiproof, Purpose};
-use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::SeqNo;
 use provenance_log::value::Value;
-use provenance_log::{Entry, Error, Kvp, Log, OneTimePairs, PlogEngine};
+use provenance_log::{Entry, Log, OneTimePairs, PlogEngine};
 use std::collections::BTreeSet;
 
 #[test]
 fn the_entry_wire_round_trips_through_the_codec() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let entry = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &[folder_op("/notes", &standing)],
+    let mut site = Site::new();
+    let bindings = vec![site.root_binding.clone()];
+    let entry = append_site_entry(
+        &mut site,
+        &[value_op("/notes", Value::Str(String::from("note")))],
+        bindings,
         Vec::new(),
-        &mut Signer::new(primary_key),
     );
     let wired = entry.encode_canonical();
     let replayed = Entry::try_from(wired.as_slice()).expect("the entry wire decodes");
@@ -64,7 +52,7 @@ fn the_entry_wire_round_trips_through_the_codec() {
 #[test]
 fn the_entry_address_digests_its_canonical_bytes() {
     let site = Site::new();
-    let Genesis { genesis_entry, .. } = site.set;
+    let genesis_entry = site.log.entries[&site.log.foot].clone();
     let wired = genesis_entry.encode_canonical();
     let address = canonical_address(&wired).expect("the address digests");
     assert_eq!(
@@ -82,7 +70,8 @@ fn the_entry_address_digests_its_canonical_bytes() {
     // differently
     let once = canonical_address(&wired).expect("the digest is deterministic");
     assert_eq!(once, address, "the digest is deterministic");
-    let other = Site::new().set.genesis_entry;
+    let other_site = Site::new();
+    let other = other_site.log.entries[&other_site.log.foot].clone();
     assert_ne!(
         genesis_entry.address(),
         other.address(),
@@ -93,7 +82,7 @@ fn the_entry_address_digests_its_canonical_bytes() {
 #[test]
 fn the_canonical_wire_starts_its_body_bytes() {
     let site = Site::new();
-    let Genesis { genesis_entry, .. } = site.set;
+    let genesis_entry = &site.log.entries[&site.log.foot];
     let body = genesis_entry.encode_body();
     let wired = genesis_entry.encode_canonical();
     assert!(wired.starts_with(&body), "the body prefixes the wire");
@@ -102,14 +91,15 @@ fn the_canonical_wire_starts_its_body_bytes() {
     let sliced = genesis_entry.encode_without_proof(None);
     assert_eq!(sliced, wired, "the no-exclusion slice is canonical");
     // the named exclusion drops exactly the named proof
-    let without_entry = genesis_entry.encode_without_proof(Some(ENTRY_PROOF_NAME));
+    let without_entry = genesis_entry.encode_without_proof(Some(&ProofName::entry()));
     let decoded = Entry::try_from(without_entry.as_slice()).expect("the slice decodes");
-    let names: Vec<&str> = decoded.proof_names().collect();
+    let names: Vec<&str> = decoded.proof_names().map(ProofName::as_str).collect();
     assert_eq!(
         names,
         genesis_entry
             .proof_names()
-            .filter(|name| *name != ENTRY_PROOF_NAME)
+            .filter(|name| *name != &ProofName::entry())
+            .map(ProofName::as_str)
             .collect::<Vec<&str>>(),
         "the exclusion drops the named proof alone",
     );
@@ -117,22 +107,18 @@ fn the_canonical_wire_starts_its_body_bytes() {
 
 #[test]
 fn the_log_wire_round_trips_through_the_codec() {
-    let site = Site::new();
-    let Genesis { primary_key, .. } = site.set;
-    let mut log = site.set.log;
-    let mut committed = site.committed;
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let _appended = append_entry(
-        &mut log,
-        &site.set.vlad,
-        &mut committed,
+    let mut site = Site::new();
+    let bindings = vec![site.root_binding.clone()];
+    let _appended = append_site_entry(
+        &mut site,
         &[
-            folder_op("/notes", &standing),
-            file_op("/notes/one", Value::Str(String::from("one")), &standing),
+            value_op("/notes", Value::Str(String::from("note"))),
+            value_op("/notes/one", Value::Str(String::from("one"))),
         ],
+        bindings,
         Vec::new(),
-        &mut Signer::new(primary_key),
     );
+    let log = site.log;
     let wired = log.encode_into();
     let replayed = Log::try_from(wired.as_slice()).expect("the log wire decodes");
     assert_eq!(replayed, log, "the log wire round trip holds");
@@ -143,14 +129,13 @@ fn the_log_wire_round_trips_through_the_codec() {
 #[test]
 fn the_wire_rejects_a_patched_version_and_a_truncation() {
     let site = Site::new();
-    let Genesis { genesis_entry, .. } = site.set;
     // the version byte sits behind the two-byte sigil varuint
-    let mut patched = genesis_entry.encode_canonical();
+    let mut patched = site.log.entries[&site.log.foot].encode_canonical();
     patched[2] = 1;
     let rejected = Entry::try_from(patched.as_slice());
     assert!(rejected.is_err(), "the unsupported version rejects");
     // a truncated wire rejects its framing
-    let wire = genesis_entry.encode_canonical();
+    let wire = site.log.entries[&site.log.foot].encode_canonical();
     let truncated = &wire[..wire.len() - 1];
     let rejected = Entry::try_from(truncated);
     assert!(rejected.is_err(), "the truncated wire rejects");
@@ -158,23 +143,21 @@ fn the_wire_rejects_a_patched_version_and_a_truncation() {
 
 #[test]
 fn the_prev_link_frame_recovers_the_multihash() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        genesis_entry,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let entry = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &[folder_op("/notes", &standing)],
-        Vec::new(),
-        &mut Signer::new(primary_key),
+    let mut site = Site::new();
+    let genesis_entry = site.log.entries[&site.log.foot].clone();
+    let seqno = next_seqno(&site.log);
+    let links = common::links_of(&site.log, seqno);
+    let governing = vec![site.root_binding.clone()];
+    let inputs = common::standing_inputs(&site.signer, governing.clone(), governing);
+    let (entry, _proposed) = build_entry(
+        &site.vlad,
+        &site.committed.clone(),
+        seqno,
+        &links.0,
+        &links.1,
+        &[value_op("/notes", Value::Str(String::from("note")))],
+        &inputs,
+        &mut site.signer,
     );
     // the framed prev link of an appended entry names the genesis
     // address, and the multihash decode recovers it
@@ -188,47 +171,50 @@ fn the_prev_link_frame_recovers_the_multihash() {
 
 #[test]
 fn the_ops_of_one_entry_replay_the_store() {
-    let site = Site::new();
-    let Genesis { primary_key, .. } = site.set;
-    let mut log = site.set.log;
-    let mut committed = site.committed;
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let leaf = address_of(&KEY_PUBLICATION_LOCK);
-    let _entry = append_entry(
-        &mut log,
-        &site.set.vlad,
-        &mut committed,
+    let mut site = Site::new();
+    let bindings = vec![site.root_binding.clone()];
+    let _entry = append_site_entry(
+        &mut site,
         &[
-            folder_op("/store", &standing),
-            file_op("/store/leaf", Value::Data(Vec::from([7_u8; 8])), &leaf),
+            value_op("/store", Value::Str(String::from("folder"))),
+            data_op("/store/leaf", &[7_u8; 8]),
         ],
+        bindings,
         Vec::new(),
-        &mut Signer::new(primary_key),
     );
+    let committed = site.committed.clone();
     // one replay of every entry's ops over a fresh store reproduces the
     // exact committed node set, so the op wire form is the pair-store
     // carrier
-    let mut replayed = Kvp::new();
-    for entry in log.iter() {
+    let mut replayed = provenance_log::Kvp::new();
+    for entry in site.log.iter() {
         replayed
             .apply_entry_ops(entry)
             .expect("the entry ops replay");
     }
-    let left: Vec<(&str, NodeKind, Option<&Value>)> = replayed
+    let left: Vec<(String, Value)> = replayed
         .iter()
-        .map(|(path, node)| (path.as_str(), node.kind(), node.value()))
+        .map(|(path, value)| (path.to_string(), value.clone()))
         .collect();
-    let right: Vec<(&str, NodeKind, Option<&Value>)> = committed
+    let right: Vec<(String, Value)> = committed
         .iter()
-        .map(|(path, node)| (path.as_str(), node.kind(), node.value()))
+        .map(|(path, value)| (path.to_string(), value.clone()))
         .collect();
     assert_eq!(left, right, "the op replay reproduces the store");
     // the pair map of the store covers every applied op
-    let paths: BTreeSet<&str> = committed.iter().map(|(path, _)| path.as_str()).collect();
-    assert!(
-        paths.contains("/store/leaf"),
-        "the applied op rides the store"
-    );
+    let committed_value = committed
+        .get_value(&"/store/leaf".try_into().expect("the path parses"))
+        .expect("the applied op rides the store");
+    let replayed_value = replayed
+        .get_value(&"/store/leaf".try_into().expect("the path parses"))
+        .expect("the replay holds the applied op");
+    match (committed_value, replayed_value) {
+        (Value::Data(committed_bytes), Value::Data(replayed_bytes)) => {
+            assert_eq!(replayed_bytes, committed_bytes, "the leaf bytes replay");
+            assert_eq!(replayed_bytes.len(), 8, "the leaf rides its bytes");
+        }
+        _ => panic!("the leaf rides its data"),
+    }
 }
 
 #[test]
@@ -278,23 +264,20 @@ fn the_seqno_frame_encodes_varuint() {
 
 #[test]
 fn the_body_build_rides_no_proofs_at_all() {
-    let site = Site::new();
-    let Genesis {
-        vlad,
-        genesis_entry,
-        ..
-    } = site.set;
-    let mut signer = Signer::new(stateful_key());
-    let inputs = standing_inputs(&signer, Vec::new());
+    let mut site = Site::new();
+    let seqno = next_seqno(&site.log);
+    let links = common::links_of(&site.log, seqno);
+    let governing = vec![site.root_binding.clone()];
+    let inputs = common::standing_inputs(&site.signer, governing.clone(), governing);
     let (entry, _proposed) = build_entry(
-        &vlad,
-        &site.committed,
-        SeqNo::new(1),
-        genesis_entry.address(),
-        &Multihash::default(),
+        &site.vlad,
+        &site.committed.clone(),
+        seqno,
+        &links.0,
+        &links.1,
         &[],
         &inputs,
-        &mut signer,
+        &mut site.signer,
     );
     // the body form of a built entry is the body prefix of its own
     // canonical wire
@@ -359,19 +342,35 @@ fn a_lock_of_container_version_65_does_not_decode() {
 #[test]
 fn an_entry_carrying_an_out_of_set_lock_does_not_decode() {
     let site = Site::new();
-    let Genesis {
-        genesis_entry: entry,
-        ..
-    } = site.set;
-    // the carried container rides the wire at one frame that opens with
-    // its own length
-    let old_container = entry.locks()[0].encode();
+    let entry = &site.log.entries[&site.log.foot];
+    // the carried container rides the committed body at one frame that
+    // opens with its own length: the committed body carries the binding
+    // frames, so the search stays inside the body bytes
+    let old_container = entry.locks()[0].lock().encode();
     assert_eq!(entry.locks().len(), 1, "the carried container count");
     let wire = entry.encode_canonical();
+    // the committed frame of the binding: the count byte, the root
+    // path, and the length prefix ride the container in the locks
+    // section, so the anchor lands that frame and no other region (the
+    // VLAD carries the same container bytes as its message)
+    let mut root_anchor = u64::try_from(entry.locks().len())
+        .expect("the count fits")
+        .encode_into();
+    Key::default().encode_into_buffer(&mut root_anchor);
+    let anchor = root_anchor
+        .iter()
+        .copied()
+        .chain(
+            u64::try_from(old_container.len())
+                .expect("the byte length fits")
+                .encode_into(),
+        )
+        .collect::<Vec<u8>>();
     let at = wire
-        .windows(old_container.len())
-        .position(|window| window == old_container.as_slice())
-        .expect("the carried container rides the wire");
+        .windows(anchor.len())
+        .position(|window| window == anchor.as_slice())
+        .expect("the committed container frame rides the wire")
+        + anchor.len();
     let old_prefix = u64::try_from(old_container.len())
         .expect("the byte length fits")
         .encode_into();

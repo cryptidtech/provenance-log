@@ -4,13 +4,14 @@
 //!
 //! [`PlogEngine`] selects the instruction set of the run, the maximum
 //! final depth of its prover runs, and the run types. Its instruction
-//! set [`LockInstruction`] carries the tags 0 to 19 and the three lock
-//! additions: the `CheckEqVerify` guard of tag 20, and the inline
-//! threshold pair of the tags 26 and 27. The instructions of the tags 21
-//! to 25 and 28 to 30 need a membership source or a guard the log has
-//! none of, so [`LockInstruction`] rejects each one, and the decoder of
-//! a lock rejects it with [`multi_proof::Error::Transcript`] through the
-//! instruction-set conversion of the transcript layer.
+//! set [`LockInstruction`] carries the tags 0 to 19 and the four lock
+//! additions: the `CheckEqVerify` guard of tag 20, the inline threshold
+//! pair of the tags 26 and 27, and the possession pair of the tags 29
+//! and 30. The instructions of the tags 21 to 25 and 28 need a
+//! membership source the log has none of, so [`LockInstruction`] rejects
+//! each one, and the decoder of a lock rejects it with
+//! [`multi_proof::Error::Transcript`] through the instruction-set
+//! conversion of the transcript layer.
 
 use multi_transcript::{
     Instruction, InstructionSet, ThresholdMinimum, ThresholdSigners, ValueIndex,
@@ -22,10 +23,11 @@ use multi_proof::Engine;
 /// The instruction set of the locks of the log
 ///
 /// The set holds the 20 base instructions of the tags 0 to 19 and the
-/// three additions the log interprets: the equality guard of tag 20 and
-/// the two inline threshold forms of the tags 26 and 27. The tags 21 to
-/// 25 and 28 to 30 stay outside the set: the log has no membership
-/// source for the group forms, and no lock uses the other guards.
+/// four additions the log interprets: the equality guard of tag 20, the
+/// two inline threshold forms of the tags 26 and 27, and the possession
+/// forms of the tags 29 and 30. The tags 21 to 25 and 28 stay outside
+/// the set: the log has no membership source for the group and member
+/// set forms, and no lock uses the other guards.
 ///
 /// The set is exhaustive for the log: the compiler finds an
 /// instruction the interpreter misses, because the interpreter of the
@@ -90,6 +92,14 @@ pub enum LockInstruction {
     CheckThreshold(ThresholdMinimum, ThresholdSigners),
     /// the verify form of [`LockInstruction::CheckThreshold`]
     CheckThresholdVerify(ThresholdMinimum, ThresholdSigners),
+    /// `prove_possession`: a proof of possession of the key that the
+    /// handle names, over the stacked challenge. The challenge operand
+    /// must be a challenge value that `squeeze` produced in the same
+    /// run. `challenge key-handle -- proof`
+    ProvePossession,
+    /// `check_possession_verify`: the proof of possession of the public
+    /// key verifies over the message. `message proof public-key --`
+    CheckPossessionVerify,
 }
 
 impl LockInstruction {
@@ -98,8 +108,8 @@ impl LockInstruction {
     /// The table holds the tag of each variant exactly one time. The
     /// tests of the engine pin the table, so a new variant without a
     /// table entry fails the tag-list test.
-    pub const TAGS: [u64; 23] = [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 26, 27,
+    pub const TAGS: [u64; 25] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 26, 27, 29, 30,
     ];
 
     /// The wire tag of the instruction
@@ -129,6 +139,8 @@ impl LockInstruction {
             Self::CheckEqVerify => 20,
             Self::CheckThreshold(_, _) => 26,
             Self::CheckThresholdVerify(_, _) => 27,
+            Self::ProvePossession => 29,
+            Self::CheckPossessionVerify => 30,
         }
     }
 
@@ -137,8 +149,8 @@ impl LockInstruction {
     ///
     /// The plain checks of the set are the plain forms of the tags 10,
     /// 12, 14, 16, and 18, and the plain threshold form of tag 26. The
-    /// verify forms of the tags 11 to 19, the tag 20, and the tag 27
-    /// are not plain checks.
+    /// verify forms of the tags 11 to 19, the tags 20, 27, and 30 are
+    /// not plain checks, and the tag 29 runs a generation form.
     #[must_use]
     pub const fn is_check(self) -> bool {
         matches!(
@@ -186,8 +198,10 @@ impl InstructionSet for LockInstruction {
             Instruction::CheckThresholdVerify(minimum, signers) => {
                 Some(Self::CheckThresholdVerify(minimum, signers))
             }
-            // the instructions of the tags 21 to 25 and 28 to 30, and
-            // each future tag of the table
+            Instruction::ProvePossession => Some(Self::ProvePossession),
+            Instruction::CheckPossessionVerify => Some(Self::CheckPossessionVerify),
+            // the instructions of the tags 21 to 25 and 28, and each
+            // future tag of the table
             _ => None,
         }
     }
@@ -220,6 +234,8 @@ impl InstructionSet for LockInstruction {
             Self::CheckThresholdVerify(minimum, signers) => {
                 Instruction::CheckThresholdVerify(minimum, signers)
             }
+            Self::ProvePossession => Instruction::ProvePossession,
+            Self::CheckPossessionVerify => Instruction::CheckPossessionVerify,
         }
     }
 }
@@ -301,24 +317,25 @@ mod tests {
     }
 
     /// the tag table of the set holds exactly the tags 0 to 19, 20, 26,
-    /// and 27
+    /// 27, 29, and 30
     #[test]
     fn test_tag_table() {
         assert_eq!(
             LockInstruction::TAGS,
             [
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 26, 27
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 26, 27,
+                29, 30
             ]
         );
         assert_eq!(MAX_THRESHOLD_SIGNERS, 32);
     }
 
-    /// the set holds 23 instructions, and each one keeps the tag of the
+    /// the set holds 25 instructions, and each one keeps the tag of the
     /// full table; every other tag of the table rejects
     #[test]
     fn test_set_selection() {
         let table = full_table();
-        let outside = [21u64, 22, 23, 24, 25, 28, 29, 30];
+        let outside = [21u64, 22, 23, 24, 25, 28];
         let mut selected = Vec::new();
         for instruction in &table {
             match LockInstruction::from_instruction(*instruction) {
@@ -374,6 +391,7 @@ mod tests {
             LockInstruction::CheckDetachedSignatureVerify,
             LockInstruction::CheckPreimageVerify,
             LockInstruction::CheckMpcithVerify,
+            LockInstruction::CheckPossessionVerify,
             LockInstruction::CheckEqVerify,
             LockInstruction::CheckThresholdVerify(pair(1, 1).0, pair(1, 1).1),
         ];

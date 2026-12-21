@@ -15,11 +15,12 @@ use multi_trait::TryDecodeFrom as _;
 use provenance_log::entry::BuildInputs;
 use provenance_log::genesis::Genesis;
 use provenance_log::key::Key;
-use provenance_log::node::{LockAddress, NodeKind, NodeUpdate};
+use provenance_log::lock::LockBinding;
 use provenance_log::proof::Purpose;
 use provenance_log::provider::PlogProvider;
 use provenance_log::value::Value;
-use provenance_log::{Kvp, Log, OneTimePairs, Op, SeqNo, entry, genesis, transcripts};
+use provenance_log::{Kvp, Log, OneTimePairs, Op, SeqNo, entry, genesis};
+use std::collections::BTreeMap;
 use std::hint::black_box;
 
 /// the recovery tier the setup splits: two of three shares
@@ -29,22 +30,14 @@ const SHARE_COUNT: usize = 3;
 /// the counter value the staged update writes
 const COUNTER_ONE: u8 = 0x2A;
 
-/// the count of the file nodes the state benchmark fills
+/// the count of the paths the state benchmark fills
 const NODE_COUNT: usize = 64;
 
-/// the update op the cycle benches: one create at a top-level path,
-/// whose node binds the address of the standing entry-authorization
-/// lock
+/// the update op the cycle benches: one data write at a top-level path
 fn staged_op() -> Op {
-    let lock = LockAddress::of_lock(&transcripts::ENTRY_AUTHORIZATION_LOCK)
-        .expect("the standing lock addresses");
     Op::Update(
         Key::try_from("/counter").expect("the path builds"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(Value::Data(vec![COUNTER_ONE])),
-            lock: Some(lock),
-        },
+        Value::Data(vec![COUNTER_ONE]),
     )
 }
 
@@ -55,6 +48,7 @@ struct CycleSetup {
     committed: Kvp,
     proposed: Kvp,
     consumed: OneTimePairs,
+    governing: Vec<LockBinding>,
     handle: Vec<u8>,
     op: Op,
 }
@@ -75,7 +69,8 @@ fn cycle_setup() -> CycleSetup {
         .expect("the genesis verifies");
     let committed = report.state.clone();
     let consumed = report.consumed;
-    let handle = primary_handle(&set.primary_key);
+    let handle = primary_wire(&set.primary_key);
+    let governing = set.genesis_entry.locks().to_vec();
     let op = staged_op();
     let mut proposed = committed.clone();
     proposed.apply_op(&op).expect("the op stages cleanly");
@@ -84,16 +79,17 @@ fn cycle_setup() -> CycleSetup {
         committed,
         proposed,
         consumed,
+        governing,
         handle,
         op,
     }
 }
 
-/// the primary key handle the committed state publishes
+/// the public-key wire form the committed state publishes
 ///
 /// The `/keys/primary` value carries the public Multikey wire form the
 /// ceremony published, so the derived public key pins it.
-fn primary_handle(primary: &Multikey) -> Vec<u8> {
+fn primary_wire(primary: &Multikey) -> Vec<u8> {
     let public = ViewBuilder::new(primary)
         .conv()
         .build()
@@ -104,22 +100,36 @@ fn primary_handle(primary: &Multikey) -> Vec<u8> {
 
 /// build one authorized update entry over the staged setup, and return
 /// the entry with the ceremony's log
+///
+/// The update re-declares the governing bindings of the genesis entry,
+/// and the entry-authorization run rides the root lock the genesis
+/// entry landed.
 fn build_entry(setup: CycleSetup) -> (entry::Entry, Log) {
     let CycleSetup {
         set,
         committed,
         proposed,
         consumed,
+        governing,
         handle,
         op,
     } = setup;
-    let provider = PlogProvider::new(Purpose::EventAuthorization, vec![set.primary_key])
+    let root = governing
+        .iter()
+        .find(|binding| *binding.path() == Key::default())
+        .expect("the governing list binds the root")
+        .lock()
+        .clone();
+    let provider = PlogProvider::new(Purpose::EventAuthorization, Vec::from([set.primary_key]))
         .with_seed(&consumed)
         .persist_with(|_successor: &Multikey| {});
     let inputs = BuildInputs {
-        authorization_lock: (*transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
+        bindings: governing.clone(),
+        governing,
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
+        authorization_lock: root,
         authorization_signer: handle,
-        publications: Vec::new(),
         genesis: false,
     };
     let built = entry::Builder::new()
@@ -197,39 +207,20 @@ fn bench_log_verify(c: &mut Criterion) {
 
 fn bench_kvp(c: &mut Criterion) {
     let mut state = Kvp::new();
-    let lock = LockAddress::of_lock(&transcripts::ENTRY_AUTHORIZATION_LOCK)
-        .expect("the standing lock addresses");
-    let folder = Op::Update(
-        Key::try_from("/nodes").expect("the path builds"),
-        NodeUpdate {
-            kind: Some(NodeKind::Folder),
-            value: None,
-            lock: Some(lock.clone()),
-        },
-    );
-    state.apply_op(&folder).expect("the op applies");
     for index in 0..NODE_COUNT {
         let path = format!("/nodes/{index}");
         let op = Op::Update(
             Key::try_from(path.as_str()).expect("the path builds"),
-            NodeUpdate {
-                kind: Some(NodeKind::File),
-                value: Some(Value::Data(vec![
-                    u8::try_from(index).expect("the count is one byte"),
-                ])),
-                lock: Some(lock.clone()),
-            },
+            Value::Data(Vec::from([
+                u8::try_from(index).expect("the count is one byte")
+            ])),
         );
         state.apply_op(&op).expect("the op applies");
     }
     let read = Key::try_from("/nodes/17").expect("the path builds");
     let tail = Op::Update(
         Key::try_from("/nodes/tail").expect("the path builds"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(Value::Str("one".to_string())),
-            lock: Some(lock),
-        },
+        Value::Str("one".to_string()),
     );
     let material = vec![0x51_u8; 44];
 

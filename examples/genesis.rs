@@ -6,7 +6,7 @@
 //! stateful standing keys, the ephemeral two-leaf pair of the genesis
 //! binding, the genesis lock whose bytes value is the ephemeral public
 //! key, the VLAD whose combined commit is leaf 0 of that pair, the t-of-n
-//! recovery share set, the key-publication proofs at the two leaf paths,
+//! recovery share set, the possession proofs of the two published keys,
 //! the genesis proof at `/proofs/entry`, and the genesis entry. An aborted
 //! ceremony publishes nothing, and the entry point returns the set only
 //! after its own replay validated the assembled log.

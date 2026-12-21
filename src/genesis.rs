@@ -26,37 +26,32 @@
 //!    ephemeral key, as a combined commit. This is the VLAD, and the
 //!    message of the VLAD is the genesis lock.
 //! 5. Stage the genesis entry body: the VLAD, the sequence number zero
-//!    and the null links, the lock-only `/entry` create op that binds the
-//!    standing entry-authorization lock, and the ops that create the
-//!    `/keys` folder and the `/keys/primary` and `/keys/recovery` files.
-//!    Each of the two files publishes its key and binds the key-publication
-//!    lock.
-//! 6. Run the key-publication prover of `/keys/primary` and of
-//!    `/keys/recovery`, through the build order of the entry. Each proof
-//!    rides at `/proofs/keys/<name>`, and each one consumes leaf 0 of its
-//!    published key.
-//! 7. Run the genesis prover. Its `sign` uses leaf 1 of the ephemeral key
-//!    to sign the genesis challenge, and the proof rides at
-//!    `/proofs/entry`.
-//! 8. Drop the ephemeral secret after the second signature. The advanced
+//!    and the null links, the binding at the root that carries the
+//!    genesis lock, and the two ops that publish the public keys at
+//!    `/keys/primary` and `/keys/recovery`.
+//! 6. Build the entry through the build order. The possession proof of
+//!    each published key runs first and consumes leaf 0 of its key, and
+//!    the genesis prover signs the genesis challenge with leaf 1 of the
+//!    ephemeral key, whose proof rides at `entry`.
+//! 7. Drop the ephemeral secret after the second signature. The advanced
 //!    state drops with the ceremony scope, and nothing of the pair is
 //!    ever persisted.
-//! 9. Validate the entry through the log replay, which runs the genesis
-//!    lock as the entry-authorization lock.
-//! 10. Publish the VLAD, the genesis entry with its proofs, the advanced
-//!     primary state, and the recovery share set as one unit.
+//! 8. Validate the entry through the log replay, which runs the genesis
+//!    lock as the entry authorization.
+//! 9. Publish the VLAD, the genesis entry with its proofs, the advanced
+//!    primary state, and the recovery share set as one unit.
 
 use crate::Log;
-use crate::entry::{BuildInputs, Builder as EntryBuilder, Publication};
+use crate::entry::{BuildInputs, Builder as EntryBuilder};
 use crate::error::{Error, GenesisError};
 use crate::key::Key;
-use crate::node::{LockAddress, NodeKind, NodeUpdate};
+use crate::lock::LockBinding;
 use crate::op::Op;
 use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::{Multiproof, Purpose};
 use crate::provider::guard::LeafViolation;
 use crate::provider::{PlogProvider, SignStateGuard};
-use crate::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, genesis_lock};
+use crate::transcripts::genesis_lock;
 use crate::types::SeqNo;
 use crate::value::Value;
 use multi_hash::Multihash;
@@ -77,10 +72,6 @@ pub const SUITE: &str = "lamport-merkle-blake3-256-v1";
 const PRIMARY_PATH: &str = "/keys/primary";
 /// the published key path of the log's threshold recovery key
 const RECOVERY_PATH: &str = "/keys/recovery";
-/// the folder that carries the published keys of the log
-const KEYS_PATH: &str = "/keys";
-/// the standing entry-authorization node the ceremony installs
-const ENTRY_PATH: &str = "/entry";
 
 /// the merkle-Lamport digest size in bytes the ceremony suite names
 const LAMPORT_DIGEST_BYTES: usize = 32;
@@ -110,11 +101,12 @@ pub struct Genesis {
     pub log: Log,
     /// the VLAD the genesis ceremony minted, the log's own identifier
     pub vlad: Vlad,
-    /// the genesis entry: seqno zero, null links, the standing `/entry`
-    /// binding, and the two standing keys with their publication proofs
+    /// the genesis entry: seqno zero, null links, the root binding whose
+    /// lock is the genesis lock, and the two standing keys with their
+    /// possession proofs
     pub genesis_entry: crate::Entry,
     /// the advanced primary secret the ceremony left after its own
-    /// publication proof, whose leaf 1 serves the log's next primary
+    /// possession proof, whose leaf 1 serves the log's next primary
     /// signature
     pub primary_key: Multikey,
     /// the recovery tier's `t`-of-`n` leaf-1 share set, each a secret-key
@@ -164,7 +156,7 @@ pub fn run<R: CryptoRng>(
         .into());
     }
 
-    // the standing keys: the two-leaf stateful pairs whose publication
+    // the standing keys: the two-leaf stateful pairs whose possession
     // proofs consume leaf 0 and whose leaf 1 serves the later signatures
     let primary = step("key minting", mint_stateful_key(rng))?;
     let recovery = step("key minting", mint_stateful_key(rng))?;
@@ -195,27 +187,33 @@ pub fn run<R: CryptoRng>(
             .try_build_advance(),
     )?;
 
-    // the entry ops the ceremony fixes: the lock-only `/entry` create
-    // op, the `/keys` folder, and the two key files that publish the
-    // public keys and bind the key-publication lock
-    let standing_address = step(
+    // the entry ops the ceremony fixes: the two ops that publish the
+    // public keys of the standing keys
+    let ops = vec![
+        Op::Update(
+            ceremony_key(PRIMARY_PATH)?,
+            Value::Data(primary_public.clone()),
+        ),
+        Op::Update(
+            ceremony_key(RECOVERY_PATH)?,
+            Value::Data(recovery_public.clone()),
+        ),
+    ];
+
+    // the binding set after the entry: the genesis lock carries the
+    // entry authorization at the root, and the ceremony binds no other
+    // lock
+    let bindings = step(
         "genesis staging",
-        LockAddress::of_lock(&ENTRY_AUTHORIZATION_LOCK),
-    )?;
-    let leaf_address = step(
-        "genesis staging",
-        LockAddress::of_lock(&KEY_PUBLICATION_LOCK),
-    )?;
-    let ops = ceremony_ops(
-        &standing_address,
-        &leaf_address,
-        &primary_public,
-        &recovery_public,
+        LockBinding::canonical(vec![LockBinding::new(
+            Key::default(),
+            genesis_lock.clone(),
+        )?]),
     )?;
 
-    // the proposed state the build provers and the entry itself play
+    // the proposed state the build prover and the entry itself play
     // over: the committed state is empty, and the ops of the entry
-    // create every node it names
+    // publish every name it writes
     let staging = crate::entry::Entry::staged(
         crate::types::Version::CURRENT,
         vlad.clone(),
@@ -223,18 +221,18 @@ pub fn run<R: CryptoRng>(
         Vec::from(&Multihash::default()),
         SeqNo::FIRST,
         ops.clone(),
-        Vec::new(),
+        bindings.clone(),
     );
     let mut proposed = Kvp::new();
     step("genesis staging", proposed.apply_entry_ops(&staging))?;
 
     // the producing provider of the ceremony: it holds the two standing
-    // secrets and the advanced ephemeral secret, so the build signs every
-    // publication proof with leaf 0 and the genesis proof with leaf 1 of
-    // the ephemeral key. The persister files every advanced state by its
-    // derived public handle, and the ceremony takes only the standing
-    // successors out of it: the ephemeral successor drops with the map,
-    // and no ephemeral material ever persists.
+    // secrets and the advanced ephemeral secret, so the build proves
+    // possession of each standing key with leaf 0 and the genesis proof
+    // signs with leaf 1 of the ephemeral key. The persister files every
+    // advanced state by its derived public handle, and the ceremony takes
+    // only the standing successors out of it: the ephemeral successor
+    // drops with the map, and no ephemeral material ever persists.
     let successors: Arc<Mutex<BTreeMap<Vec<u8>, Multikey>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let persister = Arc::clone(&successors);
     let provider = PlogProvider::new(
@@ -249,25 +247,16 @@ pub fn run<R: CryptoRng>(
         }
     });
 
-    // the entry, through the build order: the prover transcripts of the
-    // publication locks at the two leaf paths first, and the genesis
-    // prover transcript over the entry value that carries the
-    // publication proofs last
+    // the entry, through the build order: the possession proofs of the
+    // two published keys first, and the genesis prover transcript over
+    // the entry that carries them last
     let input = BuildInputs {
+        bindings,
+        governing: Vec::new(),
+        op_signers: vec![Some(primary_public.clone()), Some(recovery_public.clone())],
+        change_signers: BTreeMap::new(),
         authorization_lock: genesis_lock.clone(),
         authorization_signer: primary_handle_bytes(&ephemeral_public),
-        publications: vec![
-            Publication {
-                path: ceremony_key(PRIMARY_PATH)?,
-                lock: KEY_PUBLICATION_LOCK.clone(),
-                signer: primary_public.clone(),
-            },
-            Publication {
-                path: ceremony_key(RECOVERY_PATH)?,
-                lock: KEY_PUBLICATION_LOCK.clone(),
-                signer: recovery_public.clone(),
-            },
-        ],
         genesis: true,
     };
     let genesis_entry = EntryBuilder::new()
@@ -286,35 +275,35 @@ pub fn run<R: CryptoRng>(
     drop(leaf_one);
     drop(ephemeral);
 
-    // the leaf-1 states the publication proofs left: the primary's state
+    // the leaf-1 states the possession proofs left: the primary's state
     // serves the next primary signature, and the recovery's state splits
     // into its shares
     let mut states = match successors.lock() {
         Ok(map) => map,
         Err(_) => {
             return Err(GenesisError::CeremonyFailed {
-                step: "key publication",
-                msg: "the publication successors of the ceremony do not resolve".to_string(),
+                step: "key possession",
+                msg: "the possession successors of the ceremony do not resolve".to_string(),
             }
             .into());
         }
     };
     let primary_advanced = step(
-        "key publication",
+        "key possession",
         states
             .remove(&primary_public)
             .ok_or_else(|| GenesisError::CeremonyFailed {
-                step: "key publication",
-                msg: "the publication proof of the primary key left no advanced state".to_string(),
+                step: "key possession",
+                msg: "the possession proof of the primary key left no advanced state".to_string(),
             }),
     )?;
     let recovery_advanced = step(
-        "key publication",
+        "key possession",
         states
             .remove(&recovery_public)
             .ok_or_else(|| GenesisError::CeremonyFailed {
-                step: "key publication",
-                msg: "the publication proof of the recovery key left no advanced state".to_string(),
+                step: "key possession",
+                msg: "the possession proof of the recovery key left no advanced state".to_string(),
             }),
     )?;
     drop(states);
@@ -433,49 +422,6 @@ fn ceremony_key(name: &'static str) -> Result<Key, Error> {
     })
 }
 
-/// the ops the ceremony installs
-fn ceremony_ops(
-    standing: &LockAddress,
-    leaf: &LockAddress,
-    primary_public: &[u8],
-    recovery_public: &[u8],
-) -> Result<Vec<Op>, Error> {
-    Ok(vec![
-        Op::Update(
-            ceremony_key(ENTRY_PATH)?,
-            NodeUpdate {
-                kind: None,
-                value: None,
-                lock: Some(standing.clone()),
-            },
-        ),
-        Op::Update(
-            ceremony_key(KEYS_PATH)?,
-            NodeUpdate {
-                kind: Some(NodeKind::Folder),
-                value: None,
-                lock: Some(standing.clone()),
-            },
-        ),
-        Op::Update(
-            ceremony_key(PRIMARY_PATH)?,
-            NodeUpdate {
-                kind: Some(NodeKind::File),
-                value: Some(Value::Data(primary_public.to_vec())),
-                lock: Some(leaf.clone()),
-            },
-        ),
-        Op::Update(
-            ceremony_key(RECOVERY_PATH)?,
-            NodeUpdate {
-                kind: Some(NodeKind::File),
-                value: Some(Value::Data(recovery_public.to_vec())),
-                lock: Some(leaf.clone()),
-            },
-        ),
-    ])
-}
-
 /// the form rules the genesis container must carry
 ///
 /// The genesis lock plays the entry-authorization role of a genesis
@@ -500,7 +446,7 @@ fn check_authorization_container(lock: &Multiproof) -> Result<(), Error> {
 
 /// split the recovery tier into its `t`-of-`n` signature shares
 ///
-/// The split runs over the leaf-1 state the publication proof left, so
+/// The split runs over the leaf-1 state the possession proof left, so
 /// every share's next signature is the leaf the split carried. The
 /// shares are real material in the holders' possession, and the crate
 /// holds no split copy of the full state beyond the call.
@@ -574,40 +520,36 @@ fn step<T, E: std::fmt::Display>(name: &'static str, result: Result<T, E>) -> Re
 mod tests {
     use super::{
         Genesis, LAMPORT_DIGEST_BITS, LAMPORT_DIGEST_BYTES, PRIMARY_PATH, RECOVERY_PATH,
-        SHARE_TAIL_BYTES, mint_stateful_key, public_key_bytes, record_recovery_share, run,
+        SHARE_TAIL_BYTES, public_key_bytes, record_recovery_share, run,
     };
     use crate::entry::Entry;
     use crate::error::{Error, GenesisError};
     use crate::key::Key;
-    use crate::node::{LockAddress, NodeKind, NodeUpdate};
+    use crate::lock::ProofName;
     use crate::op::Op;
-    use crate::pairs::Kvp;
-    use crate::proof::Purpose;
-    use crate::provider::{PlogProvider, SignStateGuard};
-    use crate::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, verify_lock};
+    use crate::provider::SignStateGuard;
     use crate::types::{CheckCount, SeqNo, Version};
     use crate::value::Value;
     use multi_hash::Multihash;
     use multi_key::Multikey;
-    use multi_vlad::Vlad;
 
     /// one ceremony run, fresh material per call
     fn ceremony() -> Result<Genesis, Error> {
         run(2, 3, &mut rand_010::rng())
     }
 
-    /// the published bytes of one key file op of the genesis entry
+    /// the published bytes of one key op of the genesis entry
     fn published_bytes(entry: &Entry, path: &str) -> Vec<u8> {
         let wanted: Key = path
             .try_into()
             .unwrap_or_else(|_| panic!("the test path {path} parses as a key path"));
         for op in entry.ops() {
-            if let Op::Update(key, update) = op
+            if let Op::Update(key, value) = op
                 && key == &wanted
             {
-                return match &update.value {
-                    Some(Value::Data(bytes)) => bytes.clone(),
-                    _ => panic!("the op of {path} carries no key value"),
+                return match value {
+                    Value::Data(bytes) => bytes.clone(),
+                    other => panic!("the op of {path} carries {other:?}, not key bytes"),
                 };
             }
         }
@@ -620,7 +562,7 @@ mod tests {
         let genesis = ceremony().expect("the ceremony runs");
 
         // the log carries the genesis entry alone, over the null genesis
-        // links, and installs the two standing keys
+        // links, and publishes the two standing keys
         assert_eq!(genesis.log.entries.len(), 1);
         assert_eq!(genesis.log.head, *genesis.genesis_entry.address());
         assert_eq!(genesis.log.foot, *genesis.genesis_entry.address());
@@ -634,11 +576,30 @@ mod tests {
         Multikey::try_from(primary_public.as_slice())
             .expect("the published primary key is a multikey");
 
-        // the /entry node binds the standing entry-authorization lock,
-        // the key files bind the key-publication lock, and the proofs
-        // ride at the reserved names
-        let standing = LockAddress::of_lock(&ENTRY_AUTHORIZATION_LOCK).expect("the lock digests");
-        let leaf = LockAddress::of_lock(&KEY_PUBLICATION_LOCK).expect("the lock digests");
+        // the binding set is the genesis lock at the root alone, and the
+        // proofs ride at the reserved names
+        assert_eq!(genesis.genesis_entry.locks().len(), 1);
+        assert!(
+            genesis.genesis_entry.proof(&ProofName::entry()).is_some(),
+            "the genesis proof rides at entry"
+        );
+        assert!(
+            genesis
+                .genesis_entry
+                .proof(&ProofName::op_possession(0))
+                .is_some(),
+            "the primary possession proof rides at op/0/possession"
+        );
+        assert!(
+            genesis
+                .genesis_entry
+                .proof(&ProofName::op_possession(1))
+                .is_some(),
+            "the recovery possession proof rides at op/1/possession"
+        );
+        assert_eq!(genesis.genesis_entry.proofs().count(), 3);
+
+        // the one-entry log verifies through the replay
         let items: Vec<_> = genesis.log.verify().collect();
         assert_eq!(items.len(), 1, "the one-entry log reports one item");
         let item = items.into_iter().next().expect("the one item");
@@ -649,19 +610,16 @@ mod tests {
             "a genesis entry passes with Success(0)"
         );
         assert_eq!(item.entry.address(), genesis.genesis_entry.address());
-        let entry_key: Key = "/entry".try_into().expect("the path parses");
         let primary_key: Key = "/keys/primary".try_into().expect("the path parses");
         let recovery_key: Key = "/keys/recovery".try_into().expect("the path parses");
-        assert_eq!(item.state.node_lock(&entry_key), Some(&standing));
-        assert_eq!(item.state.node_lock(&primary_key), Some(&leaf));
-        assert_eq!(item.state.node_lock(&recovery_key), Some(&leaf));
-        assert!(genesis.genesis_entry.proof("entry").is_some());
-        assert!(genesis.genesis_entry.proof("keys/primary").is_some());
-        assert!(genesis.genesis_entry.proof("keys/recovery").is_some());
-
-        // the carried lock list is exactly the key-publication lock,
-        // which the genesis run re-owns as the replay record
-        assert_eq!(genesis.genesis_entry.locks().len(), 1);
+        assert_eq!(
+            item.state.get_value(&primary_key),
+            Some(&Value::Data(primary_public))
+        );
+        assert_eq!(
+            item.state.get_value(&recovery_key),
+            Some(&Value::Data(recovery_public))
+        );
     }
 
     /// the ceremony rejects a threshold below two and a short set
@@ -725,12 +683,12 @@ mod tests {
             genesis.genesis_entry.locks().to_vec(),
         );
         for (name, bytes) in genesis.genesis_entry.proofs() {
-            let replacement = if name == "entry" {
+            let replacement = if name.as_str() == "entry" {
                 vlad_bytes.clone()
             } else {
                 bytes.to_vec()
             };
-            tampered.insert_proof(name.to_string(), replacement);
+            tampered.insert_proof(name.clone(), replacement);
         }
         let tampered = tampered.seal().expect("the tampered entry seals");
         let log = crate::log::Builder::new()
@@ -744,140 +702,6 @@ mod tests {
             matches!(rejected.into_iter().next(), Some(Err(_))),
             "the leaf-pair genesis run rejects"
         );
-    }
-
-    /// the standing entry-authorization lock returns Success(0) under a
-    /// recovery-key proof and Success(1) under a primary-key proof
-    ///
-    /// The count test plays the standing lock over entries signed with
-    /// one key, against committed states that name the keys: a state
-    /// whose `/keys/recovery` names the signer's key passes at the first
-    /// check, and a state whose recovery slot names a foreign key of the
-    /// same suite falls through to the `/keys/primary` check.
-    #[test]
-    fn test_the_standing_lock_counts_recovery_first() {
-        let primary = mint_stateful_key(&mut rand_010::rng()).expect("the primary mints");
-        let foreign = mint_stateful_key(&mut rand_010::rng()).expect("the foreign key mints");
-        let primary_public = public_key_bytes(&primary).expect("the primary public derives");
-        let foreign_public = public_key_bytes(&foreign).expect("the foreign public derives");
-        let standing_lock = ENTRY_AUTHORIZATION_LOCK.clone();
-        let leaf = LockAddress::of_lock(&KEY_PUBLICATION_LOCK).expect("the lock digests");
-
-        // the committed state the runs resolve over: the key files and
-        // the /entry binding, with one substitution per check slot
-        let committed = |recovery_is_primary: bool| -> Kvp {
-            let standing_addr =
-                LockAddress::of_lock(&ENTRY_AUTHORIZATION_LOCK).expect("the lock digests");
-            let ops = vec![
-                Op::Update(
-                    "/keys".try_into().expect("the path parses"),
-                    NodeUpdate {
-                        kind: Some(NodeKind::Folder),
-                        value: None,
-                        lock: Some(standing_addr.clone()),
-                    },
-                ),
-                Op::Update(
-                    "/keys/primary".try_into().expect("the path parses"),
-                    NodeUpdate {
-                        kind: Some(NodeKind::File),
-                        value: Some(Value::Data(primary_public.clone())),
-                        lock: Some(leaf.clone()),
-                    },
-                ),
-                Op::Update(
-                    "/keys/recovery".try_into().expect("the path parses"),
-                    NodeUpdate {
-                        kind: Some(NodeKind::File),
-                        value: Some(Value::Data(if recovery_is_primary {
-                            primary_public.clone()
-                        } else {
-                            foreign_public.clone()
-                        })),
-                        lock: Some(leaf.clone()),
-                    },
-                ),
-                Op::Update(
-                    "/entry".try_into().expect("the path parses"),
-                    NodeUpdate {
-                        kind: None,
-                        value: None,
-                        lock: Some(standing_addr.clone()),
-                    },
-                ),
-            ];
-            let staged = Entry::staged(
-                Version::CURRENT,
-                Vlad::default(),
-                Vec::from(&Multihash::default()),
-                Vec::from(&Multihash::default()),
-                SeqNo::FIRST,
-                ops,
-                Vec::new(),
-            );
-            let mut committed = Kvp::new();
-            committed
-                .apply_entry_ops(&staged)
-                .expect("the fixture state applies");
-            committed
-        };
-        let committed_a = committed(false);
-        let committed_b = committed(true);
-
-        // the entry body the challenge derives from, with no entry proof
-        let standing = standing_lock.clone();
-        let staged = Entry::staged(
-            Version::CURRENT,
-            Vlad::default(),
-            Vec::from(&Multihash::default()),
-            Vec::from(&Multihash::default()),
-            SeqNo::FIRST,
-            Vec::new(),
-            vec![standing],
-        );
-        // the entry proof: the primary signature over the absorbed entry
-        // value, signed under the ceremony suite through the provider
-        let signer = PlogProvider::new(Purpose::EventAuthorization, vec![primary.clone()])
-            .persist_with(|_successor| {});
-        let signature = crate::transcripts::prove(
-            &ENTRY_AUTHORIZATION_LOCK,
-            &committed_a,
-            &committed_a.clone(),
-            &staged,
-            &signer,
-            None,
-            &primary_public,
-        )
-        .expect("the EA proof signs");
-        let mut entry = staged;
-        entry.insert_proof(String::from("entry"), signature);
-        let entry = entry.seal().expect("the fixture entry seals");
-
-        // under the foreign recovery key the proof passes the second
-        // check alone: Success(1)
-        let count = verify_lock(
-            &ENTRY_AUTHORIZATION_LOCK,
-            &committed_a,
-            &committed_a,
-            &entry,
-            &PlogProvider::new(Purpose::EventAuthorization, Vec::new()),
-            None,
-        )
-        .expect("the standing lock runs");
-        assert_eq!(count.map(|pass| pass.count), Some(CheckCount::new(1)));
-
-        // under the substituted recovery slot the same proof passes at
-        // the first check: Success(0)
-        let count = verify_lock(
-            &ENTRY_AUTHORIZATION_LOCK,
-            &committed_b,
-            &committed_b,
-            &entry,
-            &PlogProvider::new(Purpose::EventAuthorization, Vec::new()),
-            None,
-        )
-        .expect("the standing lock runs");
-        assert_eq!(count.map(|pass| pass.count), Some(CheckCount::new(0)));
     }
 
     /// the ledger of the recovery shares records once and replays to a

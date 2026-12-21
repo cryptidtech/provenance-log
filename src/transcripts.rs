@@ -7,8 +7,12 @@
 //! steps of its verifier, and then signs, so both runs derive the same
 //! challenge from the same values under the same labels.
 //!
-//! The prover names its signing key with the relative name `signer`, and
-//! the caller of [`prove`] binds that name to the key handle it selects.
+//! The verifier of a lock resolves its reference public values against
+//! the state and the entry the run evaluates, and the prover binds the
+//! relative name `signer` to the key handle the caller selects. The run
+//! entry points live in [`crate::entry`] for the prover runs of a build,
+//! and in [`crate::proposal`] and [`crate::log`] for the verifier runs
+//! of the verification pass.
 //!
 //! The standing entry-authorization lock and the key-publication lock
 //! are containers whose every public value is a reference or a constant
@@ -26,15 +30,10 @@
 //! static shape check of the builder runs at build time and the unit
 //! tests of the module pin every table.
 
-use crate::context::{EntryContext, EvalError, EvalOutcome, GenesisContext, KeyPublicationContext};
 use crate::engine::{LockInstruction, PlogEngine};
-use crate::entry::Entry;
-use crate::pairs::Kvp;
 use crate::proof::{Family, Multiproof, Purpose};
-use crate::provider::PassDetailled;
-use crate::types::Pass;
-use multi_proof::{Builder, Context, CryptoProvider, PublicValue, Reference, Stack};
-use multi_transcript::{TranscriptRole, ValueIndex};
+use multi_proof::{Builder, PublicValue, Reference};
+use multi_transcript::ValueIndex;
 use std::sync::LazyLock;
 
 /// The standing entry-authorization lock of the log
@@ -261,160 +260,6 @@ pub fn genesis_lock(ephemeral_public_key: &[u8]) -> Multiproof {
             sign(),
         ],
     )
-}
-
-/// run the prover transcript of one lock and return the proof data
-///
-/// The caller binds the relative name `signer` to the key handle it
-/// selects, and passes the name-path of the published key for a lock of
-/// the key-publication kind. A lock whose prover transcript is empty
-/// rejects with [`EvalError::MissingProver`].
-///
-/// # Errors
-///
-/// Returns [`EvalError`] for every unresolved reference, every stack
-/// violation, and every check that the interpreter rejects.
-pub fn prove<C>(
-    lock: &Multiproof,
-    committed: &Kvp,
-    proposed: &Kvp,
-    entry: &Entry,
-    provider: &C,
-    context_path: Option<&str>,
-    key_handle: &[u8],
-) -> Result<Vec<u8>, EvalError>
-where
-    C: CryptoProvider,
-    C::Check: PassDetailled,
-{
-    let mut stack = Stack::new();
-    let signer = Some(key_handle.to_vec());
-    let outcome = if let Some(context_path) = context_path {
-        let mut context = KeyPublicationContext::new(
-            &mut stack,
-            committed,
-            proposed,
-            entry,
-            lock,
-            context_path,
-            provider,
-            TranscriptRole::Prover,
-            signer,
-        )?;
-        context.evaluate()?
-    } else {
-        let mut context = EntryContext::new(
-            &mut stack,
-            committed,
-            proposed,
-            entry,
-            lock,
-            provider,
-            TranscriptRole::Prover,
-            signer,
-        )?;
-        context.evaluate()?
-    };
-    match outcome {
-        EvalOutcome::Proof(bytes) => Ok(bytes),
-        EvalOutcome::Verified(_) => Err(EvalError::ProofData),
-    }
-}
-
-/// run the verifier transcript of one entry lock and return the pass of
-/// its run
-///
-/// A verifier run of the entry-authorization kind takes no context path,
-/// and a verifier run of the key-publication kind takes the name-path of
-/// the published key as its context path.
-///
-/// # Errors
-///
-/// Returns [`EvalError`] for every unresolved reference, every stack
-/// violation, and every check that the interpreter rejects.
-pub fn verify_lock<C>(
-    entry_lock: &Multiproof,
-    committed: &Kvp,
-    proposed: &Kvp,
-    entry: &Entry,
-    provider: &C,
-    context_path: Option<&str>,
-) -> Result<Option<Pass>, EvalError>
-where
-    C: CryptoProvider,
-    C::Check: PassDetailled,
-{
-    let mut stack = Stack::new();
-    let outcome = if let Some(context_path) = context_path {
-        let mut context = KeyPublicationContext::new(
-            &mut stack,
-            committed,
-            proposed,
-            entry,
-            entry_lock,
-            context_path,
-            provider,
-            TranscriptRole::Verifier,
-            None,
-        )?;
-        context.evaluate()?
-    } else {
-        let mut context = EntryContext::new(
-            &mut stack,
-            committed,
-            proposed,
-            entry,
-            entry_lock,
-            provider,
-            TranscriptRole::Verifier,
-            None,
-        )?;
-        context.evaluate()?
-    };
-    match outcome {
-        EvalOutcome::Verified(count) => Ok(count),
-        EvalOutcome::Proof(_) => Err(EvalError::ProofData),
-    }
-}
-
-/// run the verifier transcript of the genesis lock of the VLAD over one
-/// proposed genesis entry
-///
-/// The verifier binds the names `/ctx/vlad/multisig` and
-/// `/ctx/container` to the VLAD and the container the lock carries.
-///
-/// # Errors
-///
-/// Returns [`EvalError`] for every unresolved reference, every stack
-/// violation, and every check that the interpreter rejects.
-pub fn verify_genesis_lock<C>(
-    genesis: &Multiproof,
-    vlad_multisig: &[u8],
-    committed: &Kvp,
-    proposed: &Kvp,
-    entry: &Entry,
-    provider: &C,
-) -> Result<Option<Pass>, EvalError>
-where
-    C: CryptoProvider,
-    C::Check: PassDetailled,
-{
-    let mut stack = Stack::new();
-    let mut context = GenesisContext::new(
-        &mut stack,
-        committed,
-        proposed,
-        entry,
-        genesis,
-        vlad_multisig.to_vec(),
-        provider,
-        TranscriptRole::Verifier,
-        None,
-    )?;
-    match context.evaluate()? {
-        EvalOutcome::Verified(count) => Ok(count),
-        EvalOutcome::Proof(_) => Err(EvalError::ProofData),
-    }
 }
 
 #[cfg(test)]

@@ -10,15 +10,22 @@
 
 Programmable cryptographic provenance logs. A tamper-evident, cryptographically verifiable log system for tracking state changes over time.
 
-Each entry in the log represents a state transition whose authorization its lock container proves: the entry carries the lock container that frames the entry's acceptance checks, the lock containers each published key's leaf run evaluates, and the proofs map that carries the evidence those runs check, alongside links to its predecessor and its lipmaa ancestors as plain multihashes. Lipmaa links provide O(log n) random access to historical entries.
+Each entry in the log represents a state transition whose authorization
+its lock bindings prove: the entry carries the bindings list that names
+the lock container each namespace position answers to, the possession
+proofs each published key rides, the binding runs each delegated
+position rides, and the proofs map that carries the evidence those runs
+check, alongside links to its predecessor and its lipmaa ancestors as
+plain multihashes. Lipmaa links provide O(log n) random access to
+historical entries.
 
 ## Features
 
 - Cryptographic verification: each entry is linked via a content-addressed plain multihash, and the replay evaluates every entry's locks as verifier programs over the committed and proposed states.
 - Programmable authorization: lock containers frame verifier programs through the multi-proof container model.
 - Efficient traversal: Lipmaa links provide O(log n) random access.
-- Virtual key-value store: entries contain operations that modify a virtual namespace, whose nodes carry their own lock bindings.
-- Delegation support: fine-grained authority delegation through a lock change on the `/entry` node.
+- Virtual key-value store: entries contain operations that modify a virtual key-value store, and the entry's bindings list carries the lock each operation's position answers to.
+- Delegation support: fine-grained authority delegation through bindings added to, removed from, or replaced in the entry's bindings list, each gated over the governing list the entry before it landed.
 - Forking support: multiple logs can share history via VLAD identifiers.
 
 ## Install
@@ -38,12 +45,12 @@ provenance-log crate by path:
 - `genesis`: the canonical genesis ceremony and its replay walk. The ceremony
   mints the published set, the adopted set prints, and a fresh verifier replays
   the log from the pinned foot.
-- `update_flow`: an authorized update appended to a ceremonial genesis. The
-  primary key signs the entry challenge at its next leaf through the provider,
-  the log accepts the entry through `Log::try_append`, and the replay reads
-  the updated value back. The example registers the producer's persister, and
-  a real site writes the advanced key state to disk in that persister, ahead
-  of each signature release.
+- `update_flow`: one authorized update appended behind a site genesis. The
+  example mints `ML-DSA` standing keys, seals the site's own
+  entry-authorization lock, publishes both keys with their possession proofs,
+  re-binds the root to the canonical entry-authorization lock on the first
+  update, and the log accepts the entry through `Log::try_append`, whose
+  replay re-verifies the whole log over the committed record.
 
 ```sh
 cargo run --example genesis
@@ -61,7 +68,7 @@ set, and the genesis entry the log's own replay validates before anything
 returns. An aborted ceremony publishes nothing, and the published `Genesis`
 set returns as one unit — the log, the VLAD, the genesis entry, the advanced
 primary key, and the recovery shares. Each standing key spends leaf 0 on its
-own key-publication proof, so the returned key states carry the leaves their
+own possession proof, so the returned key states carry the leaves their
 proofs left for the log's later signatures. The ceremony seeds the log's
 committed ledger with the leaves the published proofs consumed, so a replayed
 leaf rejects at the first append. Recovery holders record each consumed share

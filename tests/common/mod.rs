@@ -3,32 +3,32 @@
 //! Shared fixtures of the integration suites
 //!
 //! The fixtures build the whole flow of one log on the public API. The
-//! ceremony mints the standing set, the site replays the genesis entry to
-//! its committed state, and every appended entry rides the standing
-//! entry-authorization lock: the build signs the entry proof with the
-//! site signer, and the log replay checks it against the keys the state
-//! publishes. The stateful signer advances through the build persister,
-//! so every append consumes its own one-time leaf.
+//! site mints the standing set, publishes its keys through the genesis
+//! entry, and binds the standing entry-authorization lock at the root of
+//! the binding list, so its VLAD carries the same lock as its message and
+//! the whole log replays: every appended entry rides the root binding at
+//! `/`. The ML-DSA keys carry no one-time leaves, so the fixtures keep
+//! every signature byte-deterministic over the fixed seeds.
 
 #![allow(clippy::missing_docs_in_private_items, dead_code)]
 
 use multi_codec::Codec;
 use multi_hash::{Builder as MultihashBuilder, Multihash};
 use multi_key::{Multikey, ViewBuilder};
-use multi_proof::CryptoProvider;
+use multi_proof::provider::CryptoProvider;
 use multi_proof::{Builder as ContainerBuilder, PublicValue};
 use multi_transcript::ValueIndex;
-use multi_vlad::Vlad;
+use multi_vlad::{Builder as VladBuilder, Vlad};
 use provenance_log::engine::LockInstruction;
-use provenance_log::entry::{BuildInputs, Publication};
-use provenance_log::genesis::{self, Genesis};
-use provenance_log::node::{LockAddress, NodeKind, NodeUpdate};
+use provenance_log::entry::BuildInputs;
+use provenance_log::error::Error as PlogError;
+use provenance_log::lock::LockBinding;
 use provenance_log::op::Op;
 use provenance_log::pairs::Kvp;
 use provenance_log::proof::{Multiproof, Purpose};
 use provenance_log::provider::{PassDetail, PassDetailled};
-use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
-use provenance_log::types::{CheckCount, SeqNo, Version};
+use provenance_log::transcripts::KEY_PUBLICATION_LOCK;
+use provenance_log::types::{SeqNo, Version};
 use provenance_log::value::Value;
 use provenance_log::{Entry, Key, Log};
 use std::collections::BTreeMap;
@@ -56,15 +56,28 @@ pub fn stateful_key() -> Multikey {
     .expect("the stateful key mints")
 }
 
-/// mints one `ML-DSA` signature key over one fixed seed
+/// mints one `ML-DSA` signature key
 ///
-/// The ML-DSA keys carry no one-time leaves, so their proofs ride no
-/// one-time record, and the fixed seed keeps every fixture entry
-/// byte-deterministic.
+/// The keys carry no one-time leaves, so their proofs ride no one-time
+/// record, and every fixture entry that a site signs is deterministic
+/// given that site's keys: the ops, the links, and the sequence numbers
+/// of the suites are fixed content.
 #[must_use]
 pub fn ml_dsa_key() -> Multikey {
+    multi_key::Builder::new_from_random_bytes(Codec::MlDsa65Priv, &mut rand_010::rng())
+        .expect("the ML-DSA key builder stages")
+        .try_build()
+        .expect("the ML-DSA key mints")
+}
+
+/// mints one `ML-DSA` signature key over one seed byte
+///
+/// The seeded form mints one fixed key, for the tests that assert byte
+/// values of their own fixtures.
+#[must_use]
+pub fn ml_dsa_key_of(seed: u8) -> Multikey {
     multi_key::Builder::new(Codec::MlDsa65Priv)
-        .with_key_bytes(&[11_u8; 32])
+        .with_key_bytes(&[seed; 32])
         .try_build()
         .expect("the ML-DSA key mints")
 }
@@ -81,12 +94,6 @@ pub fn public_bytes(secret: &Multikey) -> Vec<u8> {
     Vec::from(&public)
 }
 
-/// the content address of one container
-#[must_use]
-pub fn address_of(lock: &Multiproof) -> LockAddress {
-    LockAddress::of_lock(lock).expect("the lock digests")
-}
-
 /// the multihash of one byte string, over the entry-address codec
 ///
 /// The digest matches the codec the entry address uses, so the provider's
@@ -99,42 +106,167 @@ pub fn digest_of(bytes: &[u8]) -> Multihash {
     builder.try_build().expect("the digest builds")
 }
 
-/// the site of one ceremony: the published set over the replayed state
+/// the standing-shaped entry-authorization lock over one fixed key
+///
+/// The verifier absorbs the entry fields, squeezes one challenge, and
+/// checks the proof against the fixed public key bytes, so the lock never
+/// resolves a key from the state and serves both the entry authorization
+/// and the root binding of the fixtures. The prover repeats the two
+/// absorptions and the squeeze, and signs with the key the relative name
+/// `signer` names.
+///
+/// # Panics
+///
+/// Panics when the container table rejects at its compile-time shape
+/// check.
+#[must_use]
+pub fn site_lock(public: &[u8]) -> Multiproof {
+    custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            reference("/proofs/entry"),
+            bytes_value(b"entry"),
+            reference("/entry"),
+            bytes_value(b"sign-message"),
+            bytes_value(public),
+            reference("signer"),
+        ],
+        vec![
+            push(1),
+            push(2),
+            push(3),
+            LockInstruction::Absorb,
+            push(4),
+            LockInstruction::Squeeze,
+            push(5),
+            LockInstruction::CheckDetachedSignature,
+        ],
+        vec![
+            push(2),
+            push(3),
+            LockInstruction::Absorb,
+            push(4),
+            LockInstruction::Squeeze,
+            push(6),
+            LockInstruction::Sign,
+        ],
+    )
+}
+
+/// the site of one fixture: the published set over the replayed state
+///
+/// The site minted one primary key and one recovery key, published both
+/// through the genesis entry, and bound the standing root lock at `/`.
+/// The genesis entry's VLAD carries the same lock as its message, so the
+/// replay runs the genesis entry through the genesis context and every
+/// later entry through the root binding. The site signer signs every
+/// later entry, and the root lock's verifier checks it against the fixed
+/// public key the lock carries.
 pub struct Site {
-    /// the genesis set the ceremony published
-    pub set: Genesis,
+    /// the genesis VLAD the site minted, the log's own identifier
+    pub vlad: Vlad,
+    /// the assembled log
+    pub log: Log,
     /// the state the genesis entry's ops leave
     pub committed: Kvp,
-    /// the canonical public-key bytes of the site signer
-    pub primary_public: Vec<u8>,
+    /// the root binding the site binds, the lock at `/`
+    pub root_binding: LockBinding,
+    /// the site signer over the primary key
+    pub signer: Signer,
+    /// the recovery secret of the site, for the suites that use it
+    pub recovery: Multikey,
+    /// the canonical public-key bytes of the recovery key
+    pub recovery_public: Vec<u8>,
+    /// the standing root lock
+    pub root_lock: Multiproof,
 }
 
 impl Site {
-    /// runs one ceremony and replays its genesis entry
+    /// runs the fixture ceremony and replays its genesis entry
+    ///
+    /// # Panics
+    ///
+    /// Panics when a well formed fixture step rejects: the suite treats
+    /// the site construction as sound.
     #[must_use]
     pub fn new() -> Self {
-        let set = genesis::run(2, 3, &mut rand_010::rng()).expect("the ceremony runs");
-        let mut committed = Kvp::new();
-        let item = {
-            let mut reported = set.log.verify();
-            let item = reported
-                .next()
-                .expect("the one-entry log reports one item")
-                .expect("the genesis entry verifies");
-            assert!(
-                reported.next().is_none(),
-                "the ceremony log carries one entry",
-            );
-            item
+        let primary = ml_dsa_key();
+        let recovery = ml_dsa_key();
+        let primary_public = public_bytes(&primary);
+        let recovery_public = public_bytes(&recovery);
+        let root_lock = site_lock(&primary_public);
+        let vlad = VladBuilder::default()
+            .with_signing_key(&primary)
+            .with_message(&root_lock.encode())
+            .try_build()
+            .expect("the site VLAD builds");
+
+        // the genesis entry: the two key publications, the root binding,
+        // and the possession proofs of both published keys
+        let ops = vec![
+            data_op(PRIMARY_PATH, &primary_public),
+            data_op(RECOVERY_PATH, &recovery_public),
+        ];
+        let bindings = LockBinding::canonical(vec![
+            LockBinding::new(Key::default(), root_lock.clone()).expect("the root binds"),
+        ])
+        .expect("the single binding canonicalizes");
+        let mut proposed = Kvp::new();
+        for op in &ops {
+            proposed
+                .apply_op(op)
+                .expect("the fixture genesis state applies");
+        }
+
+        let mut signer = Signer::with_keys(vec![primary, recovery.clone()]);
+        let provider = signer.provider(Purpose::EventAuthorization);
+        let input = BuildInputs {
+            bindings: bindings.clone(),
+            governing: Vec::new(),
+            op_signers: vec![Some(primary_public.clone()), Some(recovery_public.clone())],
+            change_signers: BTreeMap::new(),
+            authorization_lock: root_lock.clone(),
+            // the genesis run signs through the `signer` reference of the
+            // prover transcript: the handle of the site's primary key
+            authorization_signer: primary_public,
+            genesis: true,
         };
-        committed
-            .apply_entry_ops(&set.genesis_entry)
-            .expect("the genesis ops apply to the replay state");
-        assert_eq!(item.count, CheckCount::new(0), "a genesis pass counts zero");
+        let genesis_entry = provenance_log::entry::Builder::new()
+            .with_vlad(&vlad)
+            .with_seqno(&SeqNo::FIRST)
+            .with_ops(&ops)
+            .try_build(&Kvp::new(), &proposed, &provider, &input)
+            .expect("the fixture genesis entry builds");
+        drop(provider);
+        signer.absorb();
+
+        let committed = proposed.clone();
+        let mut log = provenance_log::log::Builder::new()
+            .with_vlad(&vlad)
+            .append_entry(&genesis_entry)
+            .try_build()
+            .expect("the site log builds");
+        // the opening ledger: the walk records the one-time leaves the
+        // published proofs spent, so the log the site returns seeds the
+        // next entry's runs from a record that already marks them, like
+        // the ceremony's own log seeds
+        let mut consumed = provenance_log::pairs::OneTimePairs::new();
+        for item in log.verify() {
+            consumed.merge(&item.expect("the site log replays").consumed);
+        }
+        log.consumed_one_time = consumed.export();
         Self {
-            primary_public: published_bytes(&set.genesis_entry, PRIMARY_PATH),
-            set,
+            vlad,
+            log,
             committed,
+            root_binding: bindings
+                .into_iter()
+                .next()
+                .expect("the binding list holds the root"),
+            signer,
+            recovery,
+            recovery_public,
+            root_lock,
         }
     }
 }
@@ -145,27 +277,6 @@ impl Default for Site {
     }
 }
 
-/// the published byte form of one key file op of an entry
-#[must_use]
-pub fn published_bytes(entry: &Entry, path: &str) -> Vec<u8> {
-    let wanted: Key = path
-        .try_into()
-        .unwrap_or_else(|_| panic!("the test path {path} parses as a key path"));
-    for op in entry.ops() {
-        let Op::Update(key, update) = op else {
-            continue;
-        };
-        if key != &wanted {
-            continue;
-        }
-        return match &update.value {
-            Some(Value::Data(bytes)) => bytes.clone(),
-            _ => panic!("the op of {path} carries no key value"),
-        };
-    }
-    panic!("the entry carries no update op for {path}")
-}
-
 /// one stateful build signer
 ///
 /// The signer holds the ring of secret states the build signs with. The
@@ -173,7 +284,11 @@ pub fn published_bytes(entry: &Entry, path: &str) -> Vec<u8> {
 /// and the absorb step folds the successors back into the ring, so the
 /// next build signs with the fresh leaf states and the site never
 /// replays a consumed leaf. The first ring member signs the entry proof,
-/// and any member signs a publication proof by its handle.
+/// and any member signs a possession proof by its handle.
+///
+/// The derived clone shares the successor sink, so one absorbed leaf is
+/// visible through every clone of the signer.
+#[derive(Clone)]
 pub struct Signer {
     keys: Vec<Multikey>,
     sink: Arc<Mutex<BTreeMap<Vec<u8>, Multikey>>>,
@@ -198,7 +313,7 @@ impl Signer {
     /// The provider's purpose is the entry-authorization purpose, and the
     /// signature codecs of the post-quantum allowlist serve both protocol
     /// purposes, so one provider signs the entry proof and every
-    /// publication proof of the build.
+    /// possession proof of the build.
     #[must_use]
     pub fn provider(&self, purpose: Purpose) -> provenance_log::provider::PlogProvider {
         let sink = Arc::clone(&self.sink);
@@ -232,6 +347,15 @@ impl Signer {
         }
     }
 
+    /// carries one key in the ring after the standing members
+    ///
+    /// An appended key serves one possession proof whose handle names
+    /// its public form: the test admits the published key before the
+    /// build that publishes it.
+    pub fn add_key(&mut self, key: Multikey) {
+        self.keys.push(key);
+    }
+
     /// the canonical public-key bytes the first ring member derives
     ///
     /// The byte form stays the root key across the leaf advances, so the
@@ -260,34 +384,52 @@ impl Signer {
     }
 }
 
-/// the build inputs of one appended entry over the standing lock
+/// the build inputs of one appended entry over the root binding
 ///
 /// The signer handle binds the relative name `signer` of the standing
-/// prover transcript.
+/// prover transcript, and the bindings and the governing list name the
+/// full binding sets the build and the replay read. The authorization
+/// lock is the lock of the governing root binding, because the
+/// authorization run of the entry reads the governing list.
 #[must_use]
-pub fn standing_inputs(signer: &Signer, publications: Vec<Publication>) -> BuildInputs {
+pub fn standing_inputs(
+    signer: &Signer,
+    bindings: Vec<LockBinding>,
+    governing: Vec<LockBinding>,
+) -> BuildInputs {
+    let authorization_lock = governing
+        .iter()
+        .find(|binding| *binding.path() == Key::default())
+        .map_or_else(
+            || (*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
+            |binding| binding.lock().clone(),
+        );
     BuildInputs {
-        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_lock,
         authorization_signer: signer.public(),
-        publications,
+        bindings,
+        governing,
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
         genesis: false,
     }
 }
 
 /// the build inputs of a proposal over a custom lock
-///
-/// The signer handle binds the relative name `signer` of the prover
-/// transcript the lock carries.
 #[must_use]
 pub fn inputs_over(
     authorization_lock: Multiproof,
     authorization_signer: Vec<u8>,
-    publications: Vec<Publication>,
+    bindings: Vec<LockBinding>,
+    governing: Vec<LockBinding>,
 ) -> BuildInputs {
     BuildInputs {
         authorization_lock,
         authorization_signer,
-        publications,
+        bindings,
+        governing,
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
         genesis: false,
     }
 }
@@ -362,31 +504,6 @@ pub fn build_entry(
     (entry, proposed)
 }
 
-/// builds one appended entry over the standing lock, without committing it
-///
-/// The proposed state is the caller's committed state over the ops, and
-/// the signer absorbs the successor state the build leaves.
-///
-/// # Panics
-///
-/// Panics when the op application, the provider run, or the build order
-/// reject a fixture the suite treats as well formed.
-#[must_use]
-#[allow(clippy::too_many_arguments)]
-pub fn build_appended_entry(
-    vlad: &Vlad,
-    committed: &Kvp,
-    seqno: SeqNo,
-    prev: &Multihash,
-    lipmaa: &Multihash,
-    ops: &[Op],
-    publications: Vec<Publication>,
-    signer: &mut Signer,
-) -> (Entry, Kvp) {
-    let inputs = standing_inputs(signer, publications);
-    build_entry(vlad, committed, seqno, prev, lipmaa, ops, &inputs, signer)
-}
-
 /// commits one appended entry to the log, and returns the entry
 ///
 /// The commit runs the whole append flow: the replay of the log over the
@@ -420,46 +537,33 @@ pub fn append_entry_over(
     entry
 }
 
-/// commits one appended entry over the standing lock, and returns the
-/// entry
-///
-/// The commit runs the whole append flow over the standing entry
-/// authorization: the build, the replay, the structural gate, and the
-/// links and record advance.
-///
-/// # Panics
-///
-/// Panics when a well formed fixture append rejects, and names the
-/// rejection.
+/// commits one appended entry over the standing root lock, and returns
+/// the entry
 #[must_use]
-pub fn append_entry(
-    log: &mut Log,
-    vlad: &Vlad,
-    committed: &mut Kvp,
+pub fn append_site_entry(
+    site: &mut Site,
     ops: &[Op],
-    publications: Vec<Publication>,
-    signer: &mut Signer,
+    bindings: Vec<LockBinding>,
+    op_signers: Vec<Option<Vec<u8>>>,
 ) -> Entry {
-    let seqno = next_seqno(log);
-    let (prev, lipmaa) = links_of(log, seqno);
-    let (entry, _proposed) = build_appended_entry(
-        vlad,
-        committed,
-        seqno,
-        &prev,
-        &lipmaa,
+    let governing = vec![site.root_binding.clone()];
+    let inputs = BuildInputs {
+        authorization_lock: site.root_lock.clone(),
+        authorization_signer: site.signer.public(),
+        bindings,
+        governing,
+        op_signers,
+        change_signers: BTreeMap::new(),
+        genesis: false,
+    };
+    append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
         ops,
-        publications,
-        signer,
-    );
-    log.try_append(&entry)
-        .unwrap_or_else(|why| panic!("the entry at seqno {} appends: {why}", seqno.as_u64()));
-    for op in ops {
-        committed
-            .apply_op(op)
-            .unwrap_or_else(|why| panic!("the op of {} commits: {why}", op.path().as_str()));
-    }
-    entry
+        &inputs,
+        &mut site.signer,
+    )
 }
 
 /// builds one appended entry over the caller's inputs, without committing
@@ -490,62 +594,29 @@ pub fn stage_appended_entry(
     entry
 }
 
-/// the op that writes one file value under a lock, or creates it there
+/// the op that writes one value at one path
 #[must_use]
-pub fn file_op(path: &str, value: Value, lock: &LockAddress) -> Op {
+pub fn value_op(path: &str, value: Value) -> Op {
     Op::Update(
         path.try_into()
-            .unwrap_or_else(|_| panic!("the test path {path} parses as a key path")),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(value),
-            lock: Some(lock.clone()),
-        },
+            .unwrap_or_else(|why| panic!("the test path {path} parses as a key path: {why}")),
+        value,
     )
 }
 
-/// the op that creates one folder under a lock
+/// the op that writes one byte-string value at one path
 #[must_use]
-pub fn folder_op(path: &str, lock: &LockAddress) -> Op {
-    Op::Update(
+pub fn data_op(path: &str, bytes: &[u8]) -> Op {
+    value_op(path, Value::Data(bytes.to_vec()))
+}
+
+/// the op that deletes one path
+#[must_use]
+pub fn delete_op(path: &str) -> Op {
+    Op::Delete(
         path.try_into()
-            .unwrap_or_else(|_| panic!("the test path {path} parses as a key path")),
-        NodeUpdate {
-            kind: Some(NodeKind::Folder),
-            value: None,
-            lock: Some(lock.clone()),
-        },
+            .unwrap_or_else(|why| panic!("the test path {path} parses as a key path: {why}")),
     )
-}
-
-/// the lock-only update of the standing entry node
-#[must_use]
-pub fn entry_op(lock: &LockAddress) -> Op {
-    Op::Update(
-        "/entry"
-            .try_into()
-            .expect("the entry path parses as a key path"),
-        NodeUpdate {
-            kind: None,
-            value: None,
-            lock: Some(lock.clone()),
-        },
-    )
-}
-
-/// the key publication of one entry: the op, the leaf lock, and the signer
-///
-/// The publication prover signs with the handle of the published key, so
-/// the build provider must hold the secret the published bytes derive.
-#[must_use]
-pub fn publication(path: &str, published: &Multikey) -> Publication {
-    Publication {
-        path: path
-            .try_into()
-            .unwrap_or_else(|_| panic!("the test path {path} parses as a key path")),
-        lock: (*KEY_PUBLICATION_LOCK).clone(),
-        signer: public_bytes(published),
-    }
 }
 
 /// the provider that signs nothing and fails every check
@@ -684,10 +755,18 @@ pub fn kv_entry(ops: &[Op]) -> Entry {
         });
     }
     let provider = NullProvider;
+    let binding = LockBinding::new(
+        Key::default(),
+        (*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
+    )
+    .expect("the root binds");
     let inputs = BuildInputs {
-        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_lock: (*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
         authorization_signer: Vec::from(b"null handle"),
-        publications: Vec::new(),
+        bindings: vec![binding],
+        governing: Vec::new(),
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
         genesis: false,
     };
     provenance_log::entry::Builder::new()
@@ -696,6 +775,42 @@ pub fn kv_entry(ops: &[Op]) -> Entry {
         .with_ops(ops)
         .try_build(&committed, &proposed, &provider, &inputs)
         .unwrap_or_else(|why| panic!("the store-only entry builds: {why}"))
+}
+
+/// one entry over the given raw ops, with the proposed state empty
+///
+/// The replay harness over ops that the store rules reject at the
+/// staging time: the entry builder holds the ops against an empty
+/// proposed state, so the failed prefix of one entry rides the batch
+/// undo tests without a staging panic.
+///
+/// # Panics
+///
+/// Panics when the raw body rejects at its build.
+#[must_use]
+pub fn raw_entry(ops: &[Op]) -> Entry {
+    let committed = Kvp::new();
+    let provider = NullProvider;
+    let binding = LockBinding::new(
+        Key::default(),
+        (*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
+    )
+    .expect("the root binds");
+    let inputs = BuildInputs {
+        authorization_lock: (*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: Vec::from(b"null handle"),
+        bindings: vec![binding],
+        governing: Vec::new(),
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
+        genesis: false,
+    };
+    provenance_log::entry::Builder::new()
+        .with_vlad(&Vlad::default())
+        .with_seqno(&SeqNo::FIRST)
+        .with_ops(ops)
+        .try_build(&committed, &committed, &provider, &inputs)
+        .unwrap_or_else(|why| panic!("the raw entry builds: {why}"))
 }
 
 /// one verifier container over the given values and transcript
@@ -861,27 +976,17 @@ pub fn record_of(key: &[u8], leaf: u64) -> provenance_log::pairs::OneTimePairs {
     record
 }
 
-/// a one-entry store with one folder and one file under it
-///
-/// The store rules of the plain nodes ride through the standing
-/// entry-authorization binding the genesis ceremony installs.
-#[must_use]
-pub fn store_with_folder() -> Kvp {
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let leaf = address_of(&KEY_PUBLICATION_LOCK);
-    let entry = kv_entry(&[
-        folder_op("/store", &standing),
-        file_op("/store/leaf", Value::Str(String::from("data")), &leaf),
-    ]);
-    let mut store = Kvp::new();
-    store
-        .apply_entry_ops(&entry)
-        .expect("the folder fixture applies");
-    store
-}
-
 /// the version constant the suites patch against
 #[must_use]
 pub fn current_version() -> u64 {
     Version::CURRENT.as_u64()
 }
+
+/// re-export the key-publication lock of the standing tables
+#[must_use]
+pub fn key_publication_lock() -> &'static Multiproof {
+    &KEY_PUBLICATION_LOCK
+}
+
+/// the store rejection type the suites match on
+pub type StoreError = PlogError;

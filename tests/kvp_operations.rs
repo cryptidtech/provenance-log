@@ -2,217 +2,66 @@
 
 //! Integration tests for the key-value store rules
 //!
-//! The suite covers the update and delete rules of the plain nodes, the
-//! create needs, the reserved nodes, the context prefix, the standing
-//! entry node, the kind change through a delete and a create, and the
-//! undo batches of one applied entry together with the store reads.
+//! The suite covers the put and delete rules of the name-value pairs,
+//! the reserved names with their subtrees, the standing root, the
+//! context prefix, the ctx-sharing prefix that sits outside the rule,
+//! the value kinds, the delete-then-put replacement, the batch undo of
+//! one applied and one failed entry, and the store reads.
 
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{address_of, entry_op, file_op, folder_op, kv_entry};
-use provenance_log::Key;
+use common::{delete_op, kv_entry, raw_entry, value_op};
 use provenance_log::error::KvpError;
-use provenance_log::node::{LockAddress, NodeKind, NodeUpdate};
-use provenance_log::op::Op;
 use provenance_log::pairs::Kvp;
-use provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK;
 use provenance_log::value::Value;
 
-/// the standing lock address of the fixture stores
-fn standing() -> LockAddress {
-    address_of(&ENTRY_AUTHORIZATION_LOCK)
-}
-
-/// the key-publication lock address of the fixture stores
-fn leaf() -> LockAddress {
-    use provenance_log::transcripts::KEY_PUBLICATION_LOCK;
-    address_of(&KEY_PUBLICATION_LOCK)
-}
-
-/// a key value of one file op
-fn key_value(hint: u8) -> Value {
-    Value::Data(vec![hint; 32])
+/// the data value of one stored name
+fn data_value(hint: u8) -> Value {
+    Value::Data(vec![hint; 8])
 }
 
 #[test]
-fn an_update_changes_only_the_fields_it_carries() {
+fn a_put_writes_and_replaces_the_value_at_one_leaf() {
     let mut store = Kvp::new();
     store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
-    store
-        .apply_op(&file_op("/store/leaf", key_value(1), &leaf()))
-        .expect("the file applies");
-    // the update on an existing file changes the value alone: the kind
-    // and the lock stay stored
-    let op = Op::Update(
-        "/store/leaf".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: None,
-            value: Some(key_value(9)),
-            lock: None,
-        },
-    );
-    store.apply_op(&op).expect("the value update applies");
-    let node = store
-        .node(&"/store/leaf".try_into().expect("the path parses"))
-        .expect("the node stays");
-    assert_eq!(node.value(), Some(&key_value(9)), "the value replaced");
-    assert_eq!(node.kind(), NodeKind::File, "the kind kept");
-    assert_eq!(node.lock(), Some(&leaf()), "the lock kept");
-    let _unused = standing();
-}
-
-#[test]
-fn a_noop_update_keeps_every_field() {
-    let mut store = Kvp::new();
-    store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
-    let noop = Op::Update(
-        "/store".try_into().expect("the path parses"),
-        NodeUpdate::EMPTY,
-    );
-    store.apply_op(&noop).expect("the empty update applies");
+        .apply_op(&value_op("/store", data_value(1)))
+        .expect("the put applies");
     assert_eq!(
-        store.node_lock(&"/store".try_into().expect("the path parses")),
-        Some(&standing()),
-        "the empty update keeps the lock",
+        store.get_value(&"/store".try_into().expect("the path parses")),
+        Some(&data_value(1)),
+        "the put stored the value",
     );
+    // the replace takes the prior value into the undo of the op
+    store
+        .apply_op(&value_op("/store", data_value(9)))
+        .expect("the replace applies");
+    assert_eq!(
+        store.get_value(&"/store".try_into().expect("the path parses")),
+        Some(&data_value(9)),
+        "the replace stored the new value",
+    );
+    assert_eq!(store.undo_len(), 2, "the two ops pushed two batches");
 }
 
 #[test]
-fn an_update_never_changes_the_kind() {
+fn a_folder_path_takes_no_op() {
     let mut store = Kvp::new();
     store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
-    let change = Op::Update(
-        "/store".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: None,
-            lock: None,
-        },
-    );
-    let rejected = store.apply_op(&change);
-    assert!(
-        matches!(&rejected, Err(KvpError::KindChange { path }) if path == "/store"),
-        "the kind change rejects: {rejected:?}",
-    );
-}
-
-#[test]
-fn a_folder_never_takes_a_value() {
-    let mut store = Kvp::new();
-    store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
-    let value = Op::Update(
-        "/store".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: None,
-            value: Some(key_value(1)),
-            lock: None,
-        },
-    );
-    let rejected = store.apply_op(&value);
-    assert!(
-        matches!(&rejected, Err(KvpError::FolderWithValue { path }) if path == "/store"),
-        "the folder value update rejects: {rejected:?}",
-    );
-}
-
-#[test]
-fn the_root_takes_the_ordinary_existing_node_rules() {
-    // the root always exists and is a folder, so its update takes the
-    // existing-node rules: the noop applies, and a value rejects
-    let mut store = Kvp::new();
-    let noop = Op::Update(
-        "/".try_into().expect("the root path parses"),
-        NodeUpdate::EMPTY,
-    );
-    store.apply_op(&noop).expect("the root noop applies");
-    let valued = Op::Update(
-        "/".try_into().expect("the root path parses"),
-        NodeUpdate {
-            kind: None,
-            value: Some(key_value(2)),
-            lock: None,
-        },
-    );
-    let rejected = store.apply_op(&valued);
-    assert!(
-        matches!(&rejected, Err(KvpError::FolderWithValue { path }) if path == "/"),
-        "the valued root update rejects: {rejected:?}",
-    );
-}
-
-#[test]
-fn a_delete_takes_a_file_and_an_emptied_folder() {
-    let mut store = Kvp::new();
-    store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
-    store
-        .apply_op(&file_op("/store/leaf", key_value(1), &leaf()))
-        .expect("the file applies");
-    let remove_file = Op::Delete("/store/leaf".try_into().expect("the path parses"));
-    store
-        .apply_op(&remove_file)
-        .expect("the file delete applies");
-    assert!(
-        store
-            .node(&"/store/leaf".try_into().expect("the path parses"))
-            .is_none(),
-        "the file left the store",
-    );
-    let remove_folder = Op::Delete("/store".try_into().expect("the path parses"));
-    store
-        .apply_op(&remove_folder)
-        .expect("the emptied folder delete applies");
-    assert!(
-        store
-            .node(&"/store".try_into().expect("the path parses"))
-            .is_none(),
-        "the emptied folder left the store",
-    );
-}
-
-#[test]
-fn a_delete_of_a_folder_with_children_rejects() {
-    let mut store = Kvp::new();
-    store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
-    store
-        .apply_op(&file_op("/store/leaf", key_value(1), &leaf()))
-        .expect("the file applies");
-    let remove = Op::Delete("/store".try_into().expect("the path parses"));
-    let rejected = store.apply_op(&remove);
-    assert!(
-        matches!(
-            rejected,
-            Err(KvpError::NonEmptyFolderDelete { ref path, children: 1 })
-                if path == "/store",
-        ),
-        "the nonempty folder delete rejects: {rejected:?}",
-    );
-}
-
-#[test]
-fn a_delete_of_a_missing_path_rejects() {
-    let mut store = Kvp::new();
-    store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
-    let remove = Op::Delete("/store/nothing".try_into().expect("the path parses"));
-    let rejected = store.apply_op(&remove);
-    assert!(
-        matches!(&rejected, Err(KvpError::MissingPath { path }) if path == "/store/nothing"),
-        "the missing delete rejects: {rejected:?}",
-    );
+        .apply_op(&value_op("/store", data_value(1)))
+        .expect("the leaf put applies");
+    // a path with the trailing separator names a folder, which takes no
+    // put and no delete (the standing root is a reserved name, and its
+    // rejection rides the reserved list)
+    for op in [value_op("/store/", data_value(1)), delete_op("/store/")] {
+        let rejected = store.apply_op(&op);
+        assert!(
+            matches!(&rejected, Err(KvpError::FolderOp { path }) if path == op.path().as_str()),
+            "the folder op rejects: {rejected:?}",
+        );
+    }
+    // the name at the leaf stayed stored
+    assert!(store.undo_len() == 1, "the rejected ops pushed no batches");
 }
 
 #[test]
@@ -231,292 +80,174 @@ fn the_reserved_nodes_reject_every_op() {
         "/proofs/entry",
     ] {
         let mut store = Kvp::new();
-        let update = Op::Update(
-            reserved
-                .try_into()
-                .unwrap_or_else(|_| panic!("the reserved path {reserved} parses as a key path")),
-            NodeUpdate::EMPTY,
-        );
+        let update = value_op(reserved, data_value(1));
         let rejected = store.apply_op(&update);
         assert!(
             matches!(&rejected, Err(KvpError::ReservedNodeOp { path }) if path == reserved),
             "the reserved update on {reserved} rejects: {rejected:?}",
         );
-        let remove = Op::Delete(
-            reserved
-                .try_into()
-                .unwrap_or_else(|_| panic!("the reserved path {reserved} parses as a key path")),
-        );
+        let remove = delete_op(reserved);
         let rejected = store.apply_op(&remove);
         assert!(
             matches!(&rejected, Err(KvpError::ReservedNodeOp { path }) if path == reserved),
             "the reserved delete of {reserved} rejects: {rejected:?}",
         );
     }
-}
-
-#[test]
-fn the_root_and_the_entry_node_resist_a_delete() {
+    // the standing root carries the reserved rule on the delete, and
+    // the folder rule on the put: the trailing separator of the root
+    // names the folder the store reads first
     let mut store = Kvp::new();
-    let root = Op::Delete("/".try_into().expect("the root path parses"));
-    let rejected = store.apply_op(&root);
+    let update = value_op("/", data_value(1));
+    let rejected = store.apply_op(&update);
+    assert!(
+        matches!(&rejected, Err(KvpError::FolderOp { path }) if path == "/"),
+        "the root put rejects: {rejected:?}",
+    );
+    let remove = delete_op("/");
+    let rejected = store.apply_op(&remove);
     assert!(
         matches!(&rejected, Err(KvpError::ReservedNodeOp { path }) if path == "/"),
         "the root delete rejects: {rejected:?}",
     );
-    let entry = Op::Delete("/entry".try_into().expect("the path parses"));
-    let rejected = store.apply_op(&entry);
-    assert!(
-        matches!(&rejected, Err(KvpError::ReservedNodeOp { path }) if path == "/entry"),
-        "the entry delete rejects: {rejected:?}",
-    );
 }
 
 #[test]
-fn the_context_prefix_rejects_updates() {
+fn the_ctx_prefix_rejects_puts_and_deletes_find_nothing() {
     for reserved in ["/ctx", "/ctx/entry/body", "/ctx/proposed/keys/primary"] {
         let mut store = Kvp::new();
-        let update = Op::Update(
-            reserved
-                .try_into()
-                .unwrap_or_else(|_| panic!("the context path {reserved} parses as a key path")),
-            NodeUpdate::EMPTY,
-        );
+        let update = value_op(reserved, data_value(1));
         let rejected = store.apply_op(&update);
         assert!(
             matches!(&rejected, Err(KvpError::UnderCtx { path }) if path == reserved),
-            "the context update on {reserved} rejects: {rejected:?}",
+            "the context put on {reserved} rejects: {rejected:?}",
         );
     }
+    // a delete under the context prefix follows the ordinary delete
+    // rules, and it finds no value
+    let mut store = Kvp::new();
+    let remove = delete_op("/ctx/entry/body");
+    let rejected = store.apply_op(&remove);
+    assert!(
+        matches!(&rejected, Err(KvpError::MissingPath { path }) if path == "/ctx/entry/body"),
+        "the missing delete under the context rejects: {rejected:?}",
+    );
     // a plain path that only shares a prefix with the context name sits
     // outside the rule
     let mut store = Kvp::new();
-    let sibling = folder_op("/ctxother", &standing());
+    let sibling = value_op("/ctxother", data_value(2));
     store
         .apply_op(&sibling)
         .expect("the prefix-sharing path outside the context applies");
-    let _unused = leaf();
 }
 
 #[test]
-fn the_entry_node_takes_the_lock_alone() {
-    let standing = standing();
+fn a_delete_takes_the_value_and_a_missing_path_rejects() {
     let mut store = Kvp::new();
     store
-        .apply_op(&entry_op(&standing))
-        .expect("the entry create takes the lock alone");
-    let entry: Key = "/entry".try_into().expect("the path parses");
-    let node = store.node(&entry).expect("the entry node sits");
-    assert!(!node.is_folder(), "the entry node is a file slot");
-    assert_eq!(node.value(), None, "the entry node carries no value");
-    assert_eq!(store.node_lock(&entry), Some(&standing));
-    // the later updates carry the lock alone: a value or a kind rejects
-    let valued = Op::Update(
-        entry.clone(),
-        NodeUpdate {
-            kind: None,
-            value: Some(key_value(3)),
-            lock: None,
-        },
-    );
-    let rejected = store.apply_op(&valued);
+        .apply_op(&value_op("/store", data_value(1)))
+        .expect("the put applies");
+    let remove = delete_op("/store");
+    store.apply_op(&remove).expect("the delete applies");
     assert!(
-        matches!(&rejected, Err(KvpError::EntryNotLockOnly { path }) if path == "/entry"),
-        "the valued entry update rejects: {rejected:?}",
+        store
+            .get_value(&"/store".try_into().expect("the path parses"))
+            .is_none(),
+        "the value left the store",
     );
-    let kinded = Op::Update(
-        entry.clone(),
-        NodeUpdate {
-            kind: Some(NodeKind::Folder),
-            value: None,
-            lock: None,
-        },
-    );
-    let rejected = store.apply_op(&kinded);
+    // the same remove again rejects as a missing path
+    let rejected = store.apply_op(&remove);
     assert!(
-        matches!(&rejected, Err(KvpError::EntryNotLockOnly { path }) if path == "/entry"),
-        "the kinded entry update rejects: {rejected:?}",
-    );
-    // a lock change on /entry stays legal
-    let swapped = Op::Update(
-        entry.clone(),
-        NodeUpdate {
-            kind: None,
-            value: None,
-            lock: Some(leaf()),
-        },
-    );
-    store
-        .apply_op(&swapped)
-        .expect("the entry lock change applies");
-    assert_eq!(store.node_lock(&entry), Some(&leaf()));
-}
-
-#[test]
-fn a_create_under_the_wrong_parent_rejects() {
-    let mut store = Kvp::new();
-    store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
-    store
-        .apply_op(&file_op("/store/leaf", key_value(1), &leaf()))
-        .expect("the file applies");
-    // a create under a missing parent
-    let missing = Op::Update(
-        "/store/missing/leaf".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(key_value(4)),
-            lock: Some(leaf()),
-        },
-    );
-    let rejected = store.clone().apply_op(&missing);
-    assert!(
-        matches!(&rejected, Err(KvpError::MissingParent { path }) if path == "/store/missing/leaf"),
-        "the create under a missing parent rejects: {rejected:?}",
-    );
-    // a create under a file parent
-    let under_file = Op::Update(
-        "/store/leaf/under".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(key_value(4)),
-            lock: Some(leaf()),
-        },
-    );
-    let rejected = store.clone().apply_op(&under_file);
-    assert!(
-        matches!(&rejected, Err(KvpError::ParentNotFolder { path }) if path == "/store/leaf/under"),
-        "the create under a file parent rejects: {rejected:?}",
-    );
-    // a same-kind op on an existing file path is a field replacement: the
-    // kind matches, so the op applies
-    let existing = Op::Update(
-        "/store/leaf".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(key_value(4)),
-            lock: Some(leaf()),
-        },
-    );
-    store
-        .apply_op(&existing)
-        .expect("the same-kind replacement applies");
-    let node = store
-        .node(&"/store/leaf".try_into().expect("the path parses"))
-        .expect("the node sits");
-    assert_eq!(node.value(), Some(&key_value(4)), "the replacement took");
-}
-
-#[test]
-fn a_created_file_and_a_created_node_take_their_needs() {
-    let mut store = Kvp::new();
-    store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
-    // a created file needs a value
-    let valueless = Op::Update(
-        "/store/other".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: None,
-            lock: Some(leaf()),
-        },
-    );
-    let rejected = store.clone().apply_op(&valueless);
-    assert!(
-        matches!(&rejected, Err(KvpError::FileWithoutValue { path }) if path == "/store/other"),
-        "the valueless file create rejects: {rejected:?}",
-    );
-    // a created node needs a lock
-    let lockless_create = Op::Update(
-        "/store/lockless".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: Some(NodeKind::File),
-            value: Some(key_value(5)),
-            lock: None,
-        },
-    );
-    let rejected = store.clone().apply_op(&lockless_create);
-    assert!(
-        matches!(&rejected, Err(KvpError::NodeWithoutLock { path }) if path == "/store/lockless"),
-        "the lockless create rejects: {rejected:?}",
+        matches!(&rejected, Err(KvpError::MissingPath { path }) if path == "/store"),
+        "the missing delete rejects: {rejected:?}",
     );
 }
 
 #[test]
-fn a_kindless_create_makes_a_folder() {
+fn a_delete_then_put_changes_the_value() {
     let mut store = Kvp::new();
     store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
-    let create = Op::Update(
-        "/store/branch".try_into().expect("the path parses"),
-        NodeUpdate {
-            kind: None,
-            value: None,
-            lock: Some(leaf()),
-        },
-    );
-    store
-        .apply_op(&create)
-        .expect("the kindless create applies");
-    let branch: Key = "/store/branch".try_into().expect("the path parses");
-    let node = store.node(&branch).expect("the branch sits");
+        .apply_op(&value_op("/store", data_value(1)))
+        .expect("the put applies");
+    // the value leaves the store, and the put at the same path makes a
+    // new value, so one entry changes the value through two ops
+    let remove = delete_op("/store");
+    let create = value_op("/store", Value::Str(String::from("str")));
+    store.apply_op(&remove).expect("the delete applies");
+    store.apply_op(&create).expect("the put applies");
     assert_eq!(
-        node.kind(),
-        NodeKind::Folder,
-        "the kindless create is a folder"
+        store.get_value(&"/store".try_into().expect("the path parses")),
+        Some(&Value::Str(String::from("str"))),
+        "the re-created value holds",
     );
 }
 
 #[test]
-fn a_delete_then_create_changes_the_kind() {
+fn the_value_kinds_round_trip_the_store() {
     let mut store = Kvp::new();
-    store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
-    store
-        .apply_op(&file_op("/store/leaf", key_value(1), &leaf()))
-        .expect("the file applies");
-    // the file leaves the store, and the create at the same path makes a
-    // folder, so one entry changes the kind through two ops
-    let remove = Op::Delete("/store/leaf".try_into().expect("the path parses"));
-    let create = folder_op("/store/leaf", &leaf());
-    store.apply_op(&remove).expect("the file delete applies");
-    store.apply_op(&create).expect("the folder create applies");
-    let node = store
-        .node(&"/store/leaf".try_into().expect("the path parses"))
-        .expect("the node sits");
-    assert_eq!(node.kind(), NodeKind::Folder, "the re-created kind holds");
+    let ops = [
+        value_op("/nil", Value::Nil),
+        value_op("/str", Value::Str(String::from("text"))),
+        value_op("/data", data_value(3)),
+    ];
+    for op in &ops {
+        store.apply_op(op).expect("the kinded put applies");
+    }
+    assert_eq!(
+        store.get_value(&"/nil".try_into().expect("the path parses")),
+        Some(&Value::Nil),
+    );
+    assert_eq!(
+        store.get_value(&"/str".try_into().expect("the path parses")),
+        Some(&Value::Str(String::from("text"))),
+    );
+    assert_eq!(
+        store.get_value(&"/data".try_into().expect("the path parses")),
+        Some(&data_value(3)),
+    );
 }
 
 #[test]
 fn the_batch_undo_rewinds_one_entry() {
-    let first = kv_entry(&[
-        folder_op("/store", &standing()),
-        file_op("/store/leaf", key_value(1), &leaf()),
-    ]);
+    let first = kv_entry(&[value_op("/store", data_value(1))]);
     let mut store = Kvp::new();
     store.apply_entry_ops(&first).expect("the entry applies");
-    // the entry ops of one store-only entry push one batch, and the
-    // rewind restores the exact prior state
+    // the batch of one entry covers every op, and the rewind restores
+    // the exact prior state
     let before = store.clone();
     let second = kv_entry(&[
-        folder_op("/store", &standing()),
-        file_op("/store/leaf", key_value(7), &leaf()),
-        folder_op("/store/branch", &standing()),
+        value_op("/store", data_value(7)),
+        value_op("/branch", data_value(2)),
+        delete_op("/store"),
     ]);
     let batches = store.undo_len();
     store.apply_entry_ops(&second).expect("the second applies");
     assert_eq!(store.undo_len(), batches + 1, "the entry pushed one batch");
-    let node = store
-        .node(&"/store/leaf".try_into().expect("the path parses"))
-        .expect("the node sits");
-    assert_eq!(node.value(), Some(&key_value(7)), "the entry applied");
     let rewound = store.undo_entry().expect("the rewind runs");
     assert!(rewound.is_some(), "the rewind took one batch");
-    assert_eq!(&store, &before, "the rewind restored the prior state");
+    assert_eq!(store, before, "the rewind restored the prior state");
+}
+
+#[test]
+fn a_failed_entry_keeps_its_applied_prefix_for_one_rewind() {
+    let mut store = Kvp::new();
+    // the entry puts one value and deletes a missing path: the puts
+    // before the failed delete stay applied, and the partial batch is
+    // one rewind away from the prior state
+    let failed = raw_entry(&[value_op("/one", data_value(1)), delete_op("/nothing")]);
+    let before = store.clone();
+    let rejected = store.apply_entry_ops(&failed);
+    assert!(
+        matches!(&rejected, Err(KvpError::MissingPath { path }) if path == "/nothing"),
+        "the failed delete rejects: {rejected:?}",
+    );
+    assert_eq!(
+        store.get_value(&"/one".try_into().expect("the path parses")),
+        Some(&data_value(1)),
+        "the applied prefix stayed",
+    );
+    assert_eq!(store.undo_len(), 1, "the failed entry pushed one batch");
+    store.undo_entry().expect("the rewind runs");
+    assert_eq!(store, before, "the rewind restored the prior state");
 }
 
 #[test]
@@ -526,44 +257,36 @@ fn an_empty_undo_stack_rewinds_to_nothing() {
     let rewound = store.undo_entry();
     assert!(
         matches!(rewound, Ok(None)),
-        "the empty stack rewinds to none"
+        "the empty stack rewinds to none",
     );
-    assert!(
-        !store.is_empty(),
-        "the standing root stays after the rewind"
-    );
+    assert!(store.is_empty(), "the store holds no pairs");
 }
 
 #[test]
-fn the_store_reads_its_nodes_folders_and_root() {
+fn the_store_reads_its_pairs_in_ascending_order() {
     let mut store = Kvp::new();
     store
-        .apply_op(&folder_op("/store", &standing()))
-        .expect("the folder applies");
+        .apply_op(&value_op("/b", data_value(2)))
+        .expect("the b put applies");
     store
-        .apply_op(&file_op("/store/leaf", key_value(1), &leaf()))
-        .expect("the file applies");
-    let store_path: Key = "/store".try_into().expect("the path parses");
-    let children = store.get_children(&store_path).expect("the folder reads");
-    let names: Vec<String> = children
+        .apply_op(&value_op("/a", data_value(1)))
+        .expect("the a put applies");
+    store
+        .apply_op(&value_op("/a/c", data_value(3)))
+        .expect("the c put applies");
+    let names: Vec<String> = store
         .iter()
-        .map(|child| child.as_str().to_string())
+        .map(|(path, _)| path.as_str().to_string())
         .collect();
-    assert_eq!(names, vec!["/store/leaf"], "the children order");
-    let root = store.root().expect("the root reads");
-    let root_names: Vec<String> = root
-        .iter()
-        .map(|child| child.as_str().to_string())
-        .collect();
-    assert_eq!(root_names, vec!["/store"], "the root order");
-    let value = store
-        .get_value(&"/store/leaf".try_into().expect("the path parses"))
-        .expect("the file value reads");
-    assert_eq!(value, &key_value(1), "the file value reads back");
-    assert!(!store.is_empty(), "the store holds nodes");
     assert_eq!(
-        store.iter().count(),
-        3,
-        "the store iterates its three nodes"
+        names,
+        vec![String::from("/a"), String::from("/a/c"), String::from("/b")],
+        "the pairs read in ascending path order",
     );
+    let value = store
+        .get_value(&"/a/c".try_into().expect("the path parses"))
+        .expect("the pair value reads");
+    assert_eq!(value, &data_value(3), "the pair value reads back");
+    assert!(!store.is_empty(), "the store holds pairs");
+    assert_eq!(store.iter().count(), 3, "the store iterates its pairs");
 }

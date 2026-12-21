@@ -75,8 +75,8 @@ pub use guard::SignStateGuard;
 use multi_hash::Multihash;
 use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
 use multi_proof::provider::{CryptoProvider, MpcithInputs, Verdict};
-use multi_trait::{EncodeInto, TryDecodeFrom};
-use multi_util::{CodecInfo, Varbytes};
+use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
+use multi_util::{CodecInfo, Varbytes, Varuint};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -85,6 +85,45 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// The extended-nonce AEAD gives every sealing a fresh 24-byte nonce, so
 /// two sealings under one KEM shared secret never reuse a nonce.
 const SEAL_AEAD_CODEC: multi_codec::Codec = multi_codec::Codec::Xchacha20Poly1305;
+
+/// The domain context of every possession proof of the log
+///
+/// The context rides the provider call of the possession proof, beside
+/// the challenge the body and the op index derive through
+/// [`possession_challenge`].
+pub const POSSESSION_CONTEXT: &[u8] = b"provenance-log/possession-v1";
+
+/// the challenge of the possession proof of one op of an entry
+///
+/// The challenge is the SHA2-256 digest of the domain context, the
+/// varuint op index, and the body of the entry, in that order, as
+/// exactly 32 octets. The build and the verification pass derive the
+/// same challenge from the same staged body, so the proof and its
+/// check bind to the entry they name.
+///
+/// # Errors
+///
+/// Reports the digest-build failures of the SHA2-256 builder through
+/// [`crate::Error`].
+///
+/// # Panics
+///
+/// A SHA2-256 digest is 32 octets, so the 32-octet conversion never
+/// rejects.
+pub fn possession_challenge(body: &[u8], index: usize) -> Result<Vec<u8>, crate::Error> {
+    let mut data = Vec::from(POSSESSION_CONTEXT);
+    Varuint(index).encode_into_buffer(&mut data);
+    data.extend_from_slice(body);
+    let mut builder = multi_hash::Builder::new(multi_codec::Codec::Sha2256)?;
+    builder.update(&data);
+    builder.output_len(32);
+    let digest: [u8; 32] = builder
+        .try_build()?
+        .as_ref()
+        .try_into()
+        .expect("the sha2-256 digest holds 32 octets");
+    Ok(digest.to_vec())
+}
 
 /// The pass or fail outcome of one check
 ///
@@ -260,10 +299,17 @@ pub enum ProviderError {
     #[error("the key material could not serve the method: {0}")]
     KeyMaterial(String),
 
-    /// the lock set of the log carries no possession instruction, so no
-    /// provider of the log makes or checks a proof of possession
-    #[error("no provider of the log makes or checks a proof of possession")]
-    PossessionUnavailable,
+    /// the codec carries no proof of possession this build makes
+    ///
+    /// The ML-KEM suites prove possession through the KKW18 run of the
+    /// `mpcith` feature, and the signature keys through their own
+    /// signature form. Every other registered KEM codec carries no
+    /// implemented proof of possession, so its publication fails closed.
+    #[error("the {codec} key carries no proof of possession this build makes")]
+    PossessionUnsupported {
+        /// the codec of the key whose possession could not be proved
+        codec: multi_codec::Codec,
+    },
 
     /// the digest length does not match the output length of its
     /// function
@@ -562,21 +608,50 @@ impl CryptoProvider for PlogProvider {
 
     fn prove_possession(
         &self,
-        _context: &[u8],
-        _challenge: &[u8],
-        _key_handle: &[u8],
+        context: &[u8],
+        challenge: &[u8],
+        key_handle: &[u8],
     ) -> Result<Vec<u8>, Self::Error> {
-        Err(ProviderError::PossessionUnavailable)
+        let Some(key) = self.keys.get(key_handle) else {
+            return Err(ProviderError::UnknownHandle);
+        };
+        // a signature key proves possession with its own signature form
+        // over the challenge, through the sign path of the run, whose
+        // purpose allowlist and one-time ledger the possession proof
+        // honors like any other signature
+        if signature::signing_codec_for_secret_key(key.codec()).is_some() {
+            return self.sign(context, challenge, key_handle);
+        }
+        // every other codec proves possession through the proof
+        // machinery this build carries: the ML-KEM suites under the
+        // `mpcith` feature through the KKW18 run of the key-generation
+        // circuit, and every other codec fails closed
+        #[cfg(not(feature = "mpcith"))]
+        return Err(ProviderError::PossessionUnsupported { codec: key.codec() });
+        #[cfg(feature = "mpcith")]
+        return mpcith::prove_kem_possession(key, key_handle, challenge);
     }
 
     fn check_possession(
         &self,
         _context: &[u8],
-        _proof: &[u8],
-        _message: &[u8],
-        _public_key: &[u8],
+        proof: &[u8],
+        message: &[u8],
+        public_key: &[u8],
     ) -> Result<Self::Check, Self::Error> {
-        Err(ProviderError::PossessionUnavailable)
+        let recipient = Multikey::try_from(public_key)
+            .map_err(|_| ProviderError::CodecDecode("possession public key"))?;
+        // a KEM public key checks through the proof machinery this build
+        // carries, and a signature key through its own signature form
+        if allowlist::is_kem_codec(recipient.codec()) {
+            #[cfg(feature = "mpcith")]
+            return mpcith::check_kem_possession(proof, message, public_key);
+            #[cfg(not(feature = "mpcith"))]
+            return Err(ProviderError::PossessionUnsupported {
+                codec: recipient.codec(),
+            });
+        }
+        self.check_signature(proof, public_key, Some(message), false)
     }
 
     #[cfg(not(feature = "mpcith"))]

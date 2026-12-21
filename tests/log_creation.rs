@@ -6,52 +6,53 @@
 //! genesis shape rule of the replay, the sequence-number identity and
 //! VLAD rules the pass enforces, single and multi-entry log creation,
 //! the entry builder's own version gate, and the fork model through two
-//! independent ceremonies: the parent records the fork at its plain
-//! paths, the child records its parent, and no prev link crosses logs.
+//! independent sites: the parent records the fork at its plain paths,
+//! the child records its parent, and no prev link crosses logs.
 
 #[path = "common/mod.rs"]
 mod common;
 
 use common::{
-    NullProvider, Signer, Site, address_of, append_entry, build_appended_entry, digest_of,
-    entry_op, file_op, folder_op, public_bytes, publication, stage_appended_entry, stateful_key,
+    NullProvider, Site, append_site_entry, build_entry, data_op, delete_op, digest_of, links_of,
+    ml_dsa_key_of, next_seqno, public_bytes, site_lock, standing_inputs, value_op,
 };
 use multi_hash::Multihash;
 use multi_trait::EncodeInto as _;
 use multi_vlad::Vlad;
 use provenance_log::Kvp;
 use provenance_log::Log;
-use provenance_log::entry::{BuildInputs, ENTRY_PROOF_NAME};
+use provenance_log::entry::BuildInputs;
 use provenance_log::error::{EntryError, Error, LogError};
-use provenance_log::genesis::Genesis;
-use provenance_log::node::NodeUpdate;
-use provenance_log::op::Op;
-use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
+use provenance_log::lock::{LockBinding, ProofName};
 use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;
+use std::collections::BTreeMap;
 
 #[test]
 fn the_log_builder_assembles_and_fills_the_links() {
     let site = Site::new();
-    let Genesis { log, vlad, .. } = site.set;
     // the builder fills the foot and the head from the entries the
     // caller leaves unset, and the caller-given links win
     let rebuilt = provenance_log::log::Builder::new()
-        .with_vlad(&vlad)
-        .with_entries(&log.entries)
+        .with_vlad(&site.vlad)
+        .with_entries(&site.log.entries)
         .try_build()
         .expect("the log rebuilds from its entries");
-    assert_eq!(rebuilt.vlad, log.vlad, "the vlad carries over");
-    assert_eq!(rebuilt.foot, log.foot, "the foot fills");
-    assert_eq!(rebuilt.head, log.head, "the head fills");
+    assert_eq!(rebuilt.vlad, site.log.vlad, "the vlad carries over");
+    assert_eq!(rebuilt.foot, site.log.foot, "the foot fills");
+    assert_eq!(rebuilt.head, site.log.head, "the head fills");
     let explicit = provenance_log::log::Builder::new()
-        .with_vlad(&vlad)
+        .with_vlad(&site.vlad)
         .with_foot(&rebuilt.foot)
-        .with_head(&replayed_head(&log))
-        .with_entries(&log.entries)
+        .with_head(&replayed_head(&site.log))
+        .with_entries(&site.log.entries)
         .try_build()
         .expect("the explicit links build");
-    assert_eq!(explicit.head, replayed_head(&log), "the explicit head wins");
+    assert_eq!(
+        explicit.head,
+        replayed_head(&site.log),
+        "the explicit head wins"
+    );
 }
 
 /// the head link the wire stores for one log, through the codec round
@@ -71,41 +72,32 @@ fn the_log_builder_rejects_a_missing_or_null_vlad() {
         .try_build();
     assert!(rejected.is_err(), "the null-vlad build rejects");
     let site = Site::new();
-    let Genesis { log, .. } = site.set;
     let rebuilt = provenance_log::log::Builder::new()
-        .with_vlad(&log.vlad)
-        .with_entries(&log.entries)
+        .with_vlad(&site.log.vlad)
+        .with_entries(&site.log.entries)
         .try_build();
     assert!(rebuilt.is_ok(), "the vlad-bearing build accepts");
 }
 
 #[test]
 fn the_pass_rejects_a_log_whose_genesis_is_stripped() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
+    let mut site = Site::new();
     // one appended entry over the site's own state, and the genesis
     // link stripped: the first processed entry is no genesis, so the
     // pass refuses the replay
-    let mut signer = Signer::new(primary_key);
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let entry = stage_appended_entry(
-        &log,
-        &vlad,
-        &site.committed,
-        &[folder_op("/notes", &standing)],
-        &common::standing_inputs(&signer, Vec::new()),
-        &mut signer,
+    let bindings = vec![site.root_binding.clone()];
+    let entry = append_site_entry(
+        &mut site,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        bindings,
+        Vec::new(),
     );
-    let genesis_link = log.foot.clone();
-    log.entries.remove(&genesis_link);
+    let genesis_link = site.log.foot.clone();
+    let mut stripped = site.log;
+    stripped.entries.remove(&genesis_link);
     let link = entry.address().clone();
-    log.entries.insert(link, entry);
-    let mut reported = log.verify();
+    stripped.entries.insert(link, entry);
+    let mut reported = stripped.verify();
     match reported.next() {
         Some(Err(Error::Log(LogError::VerifyFailed { msg, .. }))) => assert!(
             msg.contains("genesis"),
@@ -115,30 +107,34 @@ fn the_pass_rejects_a_log_whose_genesis_is_stripped() {
     }
 }
 
+/// one signer over a fresh copy of the given site signer's ring head
+///
+/// The copy keeps its own sink, so the copies of one test sign without
+/// touching the site signer's state.
+#[must_use]
+fn signer_of(site: &Site) -> common::Signer {
+    common::Signer::new(site.signer.key().clone())
+}
+
 #[test]
 fn the_pass_rejects_a_seqno_gap() {
     let site = Site::new();
-    let Genesis {
-        log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
     // one entry at seqno two over the site's own vlad: the prev link is
     // the head, and the missing seqno one rejects the pass
-    let mut signer = Signer::new(primary_key);
-    let (gap, _proposed) = build_appended_entry(
-        &vlad,
+    let governing = vec![site.root_binding.clone()];
+    let inputs = standing_inputs(&site.signer, governing.clone(), governing);
+    let (gap, _proposed) = build_entry(
+        &site.vlad,
         &site.committed,
         SeqNo::new(2),
-        &log.head,
+        &site.log.head,
         &Multihash::default(),
         &[],
-        Vec::new(),
-        &mut signer,
+        &inputs,
+        &mut signer_of(&site),
     );
     let link = gap.address().clone();
-    let mut pending = log;
+    let mut pending = site.log;
     pending.entries.insert(link, gap);
     let pass: Result<Vec<_>, Error> = pending.verify().collect();
     assert!(
@@ -149,34 +145,27 @@ fn the_pass_rejects_a_seqno_gap() {
 
 #[test]
 fn the_pass_rejects_an_entry_of_another_vlad() {
-    let site = Site::new();
+    let mut site = Site::new();
     let other = Site::new();
-    let Genesis { mut log, .. } = site.set;
-    // a stage of the other ceremony over its own state rides the other
+    // a stage of the other site over its own state rides the other
     // VLAD: the pass keeps this log's genesis and rejects the outsider
     // entry's identity before every chain check
-    let Genesis {
-        vlad: foreign_vlad,
-        genesis_entry: foreign_genesis,
-        primary_key: foreign_primary,
-        ..
-    } = other.set;
-    let foreign_committed = other.committed;
-    let mut foreign_signer = Signer::new(foreign_primary);
-    let foreign = build_appended_entry(
-        &foreign_vlad,
-        &foreign_committed,
+    let foreign_governing = vec![other.root_binding.clone()];
+    let foreign_inputs =
+        standing_inputs(&other.signer, foreign_governing.clone(), foreign_governing);
+    let (foreign, _proposed) = build_entry(
+        &other.vlad,
+        &other.committed,
         SeqNo::new(1),
-        foreign_genesis.address(),
+        &other.log.head,
         &Multihash::default(),
         &[],
-        Vec::new(),
-        &mut foreign_signer,
-    )
-    .0;
+        &foreign_inputs,
+        &mut signer_of(&other),
+    );
     let link = foreign.address().clone();
-    log.entries.insert(link, foreign);
-    let mut reported = log.verify();
+    site.log.entries.insert(link, foreign);
+    let mut reported = site.log.verify();
     assert!(
         reported.next().expect("the first item yields").is_ok(),
         "this log's own genesis verifies",
@@ -192,89 +181,79 @@ fn the_pass_rejects_an_entry_of_another_vlad() {
 
 #[test]
 fn a_multi_entry_log_appends_in_order_and_advances() {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let leaf = address_of(&KEY_PUBLICATION_LOCK);
-    // the first entry replaces the primary key with a fresh two-leaf
-    // key: the signer ring carries the primary for the entry proof and
-    // the fresh key for its publication proof
-    let fresh = stateful_key();
-    let mut signer = Signer::with_keys(Vec::from([primary_key, fresh.clone()]));
+    let mut site = Site::new();
+    // the first entry replaces the primary key with a fresh key: the
+    // build carries the possession proof of the published key, and the
+    // entry proof rides the standing root lock over the site signer
+    let fresh = ml_dsa_key_of(33);
+    let fresh_public = public_bytes(&fresh);
+    // the signer admits the fresh key, so the build proves the
+    // possession of the key it publishes
+    site.signer.add_key(fresh);
     let ops = vec![
-        Op::Update(
-            "/keys/primary".try_into().expect("the path parses"),
-            NodeUpdate {
-                kind: None,
-                value: Some(Value::Data(public_bytes(&fresh))),
-                lock: Some(leaf),
-            },
-        ),
-        folder_op("/notes", &standing),
-        file_op("/notes/hello", Value::Str(String::from("hello")), &standing),
+        data_op("/keys/primary", &fresh_public),
+        value_op("/notes/hello", Value::Str(String::from("hello"))),
     ];
-    let replaced = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
+    let bindings = vec![site.root_binding.clone()];
+    let replaced = append_site_entry(
+        &mut site,
         &ops,
-        Vec::from([publication("/keys/primary", &fresh)]),
-        &mut signer,
+        bindings,
+        Vec::from([Some(fresh_public.clone())]),
     );
-    // the publication proof rides the trimmed name, and the entry proof
-    // rides the standing name
-    assert!(replaced.proof(ENTRY_PROOF_NAME).is_some());
-    assert!(replaced.proof("keys/primary").is_some());
+    // the possession proof rides the op-indexed name, and the entry
+    // proof rides the standing name
+    assert!(replaced.proof(&ProofName::entry()).is_some());
+    assert!(replaced.proof(&ProofName::op_possession(0)).is_some());
     assert_eq!(replaced.seqno(), SeqNo::new(1));
-    // the replaced key signs the next entry: the ring advanced past the
-    // publication leaf, so the next ring state signs the entry proof
-    let mut signer = Signer::new(signer.key_of(1).clone());
-    let second = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &[file_op(
-            "/notes/again",
-            Value::Str(String::from("again")),
-            &standing,
-        )],
+    // the site signer keeps the authorization over the constant root
+    // lock, so the next entry signs through the same ring head
+    let second_bindings = vec![site.root_binding.clone()];
+    let second = append_site_entry(
+        &mut site,
+        &[value_op("/notes/again", Value::Str(String::from("again")))],
+        second_bindings,
         Vec::new(),
-        &mut signer,
     );
     assert_eq!(second.seqno(), SeqNo::new(2));
-    let counts: Vec<CheckCount> = log
+    let counts: Vec<CheckCount> = site
+        .log
         .verify()
         .map(|item| item.expect("the log verifies").count)
         .collect();
     assert_eq!(
         counts,
-        vec![CheckCount::new(0), CheckCount::new(1), CheckCount::new(1)],
+        vec![CheckCount::new(0), CheckCount::new(0), CheckCount::new(0)],
+        "genesis, two appends",
     );
-    assert_eq!(log.head, *second.address(), "the head advanced");
-    assert_eq!(log.iter().count(), 3, "the log carries three entries");
+    assert_eq!(site.log.head, *second.address(), "the head advanced");
+    assert_eq!(site.log.iter().count(), 3, "the log carries three entries");
+    assert_eq!(
+        site.committed
+            .get_value(&"/keys/primary".try_into().expect("the path parses"))
+            .cloned(),
+        Some(Value::Data(fresh_public)),
+    );
 }
 
 #[test]
 fn the_entry_builder_rejects_an_unsupported_version() {
     let site = Site::new();
-    let Genesis { vlad, .. } = site.set;
     // the builder stages the caller's version, and an unsupported one
     // rejects at the build, before any prover run
+    let governing = vec![site.root_binding.clone()];
     let inputs = BuildInputs {
-        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_lock: site.root_lock.clone(),
         authorization_signer: Vec::from(b"the version rejects first"),
-        publications: Vec::new(),
+        bindings: governing.clone(),
+        governing,
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
         genesis: false,
     };
     let rejected = provenance_log::entry::Builder::new()
         .with_version(Version::new(2))
-        .with_vlad(&vlad)
+        .with_vlad(&site.vlad)
         .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &inputs);
     assert!(
         matches!(rejected, Err(Error::Entry(EntryError::InvalidVersion(2)))),
@@ -283,76 +262,52 @@ fn the_entry_builder_rejects_an_unsupported_version() {
 }
 
 #[test]
-fn the_fork_model_rides_two_ceremonies_and_plain_nodes() {
+fn the_fork_model_rides_two_sites_and_plain_paths() {
     // the parent log records the fork at its plain paths, and the child
-    // log runs its own canonical genesis: two independent VLADs and two
-    // canonical genesis entries that share no link
-    let parent = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = parent.set;
-    let mut committed = parent.committed;
+    // log runs its own site build: two independent VLADs and two
+    // genesis entries that share no link
+    let mut parent = Site::new();
     let child = Site::new();
-    let Genesis {
-        vlad: child_vlad,
-        genesis_entry: child_genesis,
-        primary_key: child_primary,
-        ..
-    } = child.set;
-    let mut signer = Signer::new(primary_key);
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    // the fork record stores the child key's fingerprint, not its raw
-    // public bytes: an update op whose written value decodes as a public
-    // key classifies as a key publication, so a foreign key at a plain
-    // path rejects at the leaf-purpose rule
-    let child_public = public_bytes(&child_primary);
+    // the fork record stores the child key's digest: the keys rule
+    // binds every multikey value to /keys/, so a plain path carries a
+    // digest and not the key bytes
+    let child_public = public_bytes(child.signer.key());
     let ops = vec![
-        folder_op("/forks", &standing),
-        folder_op("/forks/child", &standing),
-        file_op(
-            "/forks/child/vlad",
-            Value::Data(child_vlad.encode_into()),
-            &standing,
-        ),
-        file_op(
+        value_op("/forks/child/vlad", Value::Data(child.vlad.encode_into())),
+        value_op(
             "/forks/child/pubkey",
             Value::Data(Vec::from(&digest_of(&child_public))),
-            &standing,
         ),
     ];
-    let _forked = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &ops,
-        Vec::new(),
-        &mut signer,
-    );
-    let counts: Vec<CheckCount> = log
+    let parent_bindings = vec![parent.root_binding.clone()];
+    let _forked = append_site_entry(&mut parent, &ops, parent_bindings, Vec::new());
+    let counts: Vec<CheckCount> = parent
+        .log
         .verify()
         .map(|item| item.expect("the parent log verifies").count)
         .collect();
-    assert_eq!(counts, vec![CheckCount::new(0), CheckCount::new(1)]);
+    assert_eq!(counts, vec![CheckCount::new(0), CheckCount::new(0)]);
     // the child genesis stands on its own VLAD, with the null prev link
-    // of every canonical genesis
+    // of every genesis entry
+    let child_genesis_link = child.log.foot.clone();
+    let child_genesis = &child.log.entries[&child_genesis_link];
     assert!(child_genesis.is_genesis());
     assert_eq!(
         child_genesis.prev_bytes(),
         Vec::from(&Multihash::default()).as_slice(),
     );
-    assert_ne!(child_vlad.encode_into(), vlad.encode_into());
-    // the parent records the fork names over its plain nodes
+    assert_ne!(child.vlad.encode_into(), parent.vlad.encode_into());
+    // the parent records the fork names over its plain paths
     assert_eq!(
-        committed
+        parent
+            .committed
             .get_value(&"/forks/child/vlad".try_into().expect("the path parses"))
             .cloned(),
-        Some(Value::Data(child_vlad.encode_into())),
+        Some(Value::Data(child.vlad.encode_into())),
     );
     assert_eq!(
-        committed
+        parent
+            .committed
             .get_value(&"/forks/child/pubkey".try_into().expect("the path parses"))
             .cloned(),
         Some(Value::Data(Vec::from(&digest_of(&child_public)))),
@@ -362,100 +317,133 @@ fn the_fork_model_rides_two_ceremonies_and_plain_nodes() {
 #[test]
 fn the_child_records_its_parent_at_its_plain_path() {
     // the child's first non-genesis entry records the parent's VLAD at
-    // its plain /parent path, under the child's own standing lock
+    // its plain /parent path, under the child's own root binding
     let parent = Site::new();
-    let child = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = child.set;
-    let mut committed = child.committed;
-    let mut signer = Signer::new(primary_key);
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let ops = vec![file_op(
-        "/parent",
-        Value::Data(parent.set.vlad.encode_into()),
-        &standing,
-    )];
-    let entry = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &ops,
-        Vec::new(),
-        &mut signer,
-    );
+    let mut child = Site::new();
+    let ops = vec![value_op("/parent", Value::Data(parent.vlad.encode_into()))];
+    let child_bindings = vec![child.root_binding.clone()];
+    let entry = append_site_entry(&mut child, &ops, child_bindings, Vec::new());
     assert!(!entry.is_genesis());
     assert_eq!(entry.locks().len(), 1);
     assert_eq!(
-        address_of(&entry.locks()[0]),
-        standing,
-        "the child entry carries its own standing lock",
+        entry.locks()[0].lock(),
+        &child.root_lock,
+        "the child entry carries its own root binding",
     );
-    // the plain /parent path stays an ordinary node inside the child
+    // the plain /parent path stays an ordinary value inside the child
     assert_eq!(
-        committed
+        child
+            .committed
             .get_value(&"/parent".try_into().expect("the path parses"))
             .cloned(),
-        Some(Value::Data(parent.set.vlad.encode_into())),
+        Some(Value::Data(parent.vlad.encode_into())),
     );
-    // the child binding stays the standing lock the genesis bound, and
-    // no prev link crosses the logs
-    assert_eq!(
-        committed.node_lock(&"/entry".try_into().expect("the path parses")),
-        Some(&standing),
-    );
+    // the child binding stays the root lock the genesis bound, and no
+    // prev link crosses the logs
+    assert_eq!(child.root_binding.path().as_str(), "/");
 }
 
 #[test]
-fn an_entry_rebinding_the_entry_node_appends() {
-    // an entry that rebinds /entry over the standing lock carries the
-    // standing container, and the append rides the gate's exact set
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let fresh = stateful_key();
-    let mut signer = Signer::with_keys(Vec::from([primary_key, fresh.clone()]));
-    let ops = vec![
-        Op::Update(
-            "/keys/primary".try_into().expect("the path parses"),
-            NodeUpdate {
-                kind: None,
-                value: Some(Value::Data(common::public_bytes(&fresh))),
-                lock: Some(address_of(&KEY_PUBLICATION_LOCK)),
-            },
-        ),
-        entry_op(&address_of(&ENTRY_AUTHORIZATION_LOCK)),
+fn an_entry_adding_a_secondary_binding_appends() {
+    // an entry whose binding list adds one delegate lock at a branch
+    // path appends: the root authorization covers the binding list, and
+    // no per-target bind run exists for a collection whose only cover
+    // is the root binding
+    let mut site = Site::new();
+    let delegate = site_lock(&public_bytes(site.signer.key()));
+    let bindings = vec![
+        site.root_binding.clone(),
+        LockBinding::new(
+            "/notes/".try_into().expect("the branch path parses"),
+            delegate,
+        )
+        .expect("the branch binds"),
     ];
-    let entry = append_entry(
-        &mut log,
-        &vlad,
-        &mut committed,
-        &ops,
-        Vec::from([publication("/keys/primary", &fresh)]),
-        &mut signer,
+    let entry = append_site_entry(
+        &mut site,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        bindings,
+        Vec::new(),
     );
     assert_eq!(entry.locks().len(), 2);
-    assert_eq!(
-        address_of(&entry.locks()[0]),
-        address_of(&ENTRY_AUTHORIZATION_LOCK),
-        "the authorization lock rides first",
-    );
-    assert_eq!(
-        address_of(&entry.locks()[1]),
-        address_of(&KEY_PUBLICATION_LOCK),
-        "the publication lock rides at the published path",
-    );
-    let counts: Vec<CheckCount> = log
+    assert!(entry.proof(&ProofName::entry()).is_some());
+    let counts: Vec<CheckCount> = site
+        .log
         .verify()
         .map(|item| item.expect("the log verifies").count)
         .collect();
-    assert_eq!(counts, vec![CheckCount::new(0), CheckCount::new(1)]);
+    assert_eq!(counts, vec![CheckCount::new(0), CheckCount::new(0)]);
+}
+
+#[test]
+fn the_links_follow_the_lipmaa_rule() {
+    let mut site = Site::new();
+    let one_bindings = vec![site.root_binding.clone()];
+    let _one = append_site_entry(
+        &mut site,
+        &[value_op("/notes/one", Value::Str(String::from("one")))],
+        one_bindings,
+        Vec::new(),
+    );
+    // the second append and the third: the lipmaa link of one lipmaa
+    // position names its target, and a plain position carries the null
+    // link
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    assert_eq!(prev, site.log.head.clone(), "the prev link heads");
+    let two = if seqno.is_lipmaa() {
+        lipmaa
+    } else {
+        Multihash::default()
+    };
+    let second_bindings = vec![site.root_binding.clone()];
+    let second = append_site_entry(
+        &mut site,
+        &[value_op("/notes/two", Value::Str(String::from("two")))],
+        second_bindings,
+        Vec::new(),
+    );
+    assert_eq!(
+        second.lipmaa_bytes(),
+        Vec::from(&two).as_slice(),
+        "the lipmaa link follows the rule",
+    );
+    let count = site
+        .log
+        .verify()
+        .inspect(|item| {
+            item.as_ref().expect("the log verifies");
+        })
+        .count();
+    assert_eq!(count, 3, "three entries verify");
+}
+
+#[test]
+fn a_delete_op_removes_one_value() {
+    let mut site = Site::new();
+    let one_bindings = vec![site.root_binding.clone()];
+    let _one = append_site_entry(
+        &mut site,
+        &[data_op("/notes/one", b"one")],
+        one_bindings,
+        Vec::new(),
+    );
+    let del_bindings = vec![site.root_binding.clone()];
+    let _removed = append_site_entry(
+        &mut site,
+        &[delete_op("/notes/one")],
+        del_bindings,
+        Vec::new(),
+    );
+    let key = "/notes/one".try_into().expect("the path parses");
+    assert_eq!(site.committed.get_value(&key), None, "the delete lands");
+    let counts: Vec<CheckCount> = site
+        .log
+        .verify()
+        .map(|item| item.expect("the log verifies").count)
+        .collect();
+    assert_eq!(
+        counts,
+        vec![CheckCount::new(0), CheckCount::new(0), CheckCount::new(0)]
+    );
 }

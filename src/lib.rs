@@ -140,7 +140,11 @@ pub use engine::{LockInstruction, PlogEngine};
 
 /// Provenance log entry related functions
 pub mod entry;
-pub use entry::{BuildInputs, EncodedEntry, Entry, Publication};
+pub use entry::{BuildInputs, EncodedEntry, Entry};
+
+/// The binding list of an entry and the canonical locks of the log
+pub mod lock;
+pub use lock::{LockBinding, ProofName};
 
 /// The winner ladder of competing entries
 pub mod ladder;
@@ -200,7 +204,6 @@ pub use types::{CheckCount, Pass, SeqNo, StackValue, Version};
 
 /// The canonical locks of the log
 pub mod transcripts;
-pub use transcripts::{prove, verify_genesis_lock, verify_lock};
 
 /// Prelude module for convenient imports
 ///

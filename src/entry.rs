@@ -4,16 +4,24 @@
 //!
 //! An entry is one authenticated state change of the log. The fields sit
 //! in the wire in one order: the version, the VLAD, the previous link, the
-//! lipmaa link, the sequence number, the operations, the locks, and the
-//! proofs.
+//! lipmaa link, the sequence number, the operations, the lock bindings,
+//! and the proofs.
+//!
+//! The lock bindings are the full binding set of the log after the entry,
+//! in ascending path order, with one binding per path. The binding at the
+//! root is the standing entry-authorization binding, and the other
+//! bindings are the per-path verifier containers the governing lists
+//! bind. The proofs are the proof data of the runs the acceptance gate
+//! evaluates, keyed by one validated [`ProofName`](crate::lock::ProofName).
 //!
 //! Three canonical encodings serve the runs of the log:
 //!
 //! - [`Entry::encode_canonical`] is the complete wire, including the
 //!   proofs.
 //! - [`Entry::encode_without_proof`] drops one named proof from the
-//!   proofs map. The `/entry` value is this wire with
-//!   [`crate::entry::ENTRY_PROOF_NAME`] dropped.
+//!   proofs map. The `/entry` value is this wire with the
+//!   [`ENTRY_PROOF_NAME`] name dropped, so the entry proof commits to
+//!   every other proof without committing to itself.
 //! - [`Entry::encode_body`] stops before the proofs section. The
 //!   `/ctx/entry/body` value is this wire.
 //!
@@ -23,26 +31,27 @@
 //! the null multihash.
 //!
 //! The build order of one entry runs at
-//! `Builder::try_build`: stage the body, run the prover transcript of
-//! each key publication lock, and run the entry-authorization prover
-//! transcript over the
-//! `/entry` value that includes the publication proofs.
+//! `Builder::try_build`: the possession proof of each key-writing op,
+//! then the op and binding runs of the governing bindings, then the
+//! entry-authorization prover run over the entry that carries every
+//! other proof.
 
 use crate::error::{EntryError, Error};
 use crate::key::Key;
 use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY, MAX_PROOF_SIZE, MAX_PROOFS_PER_ENTRY};
+use crate::lock::{LockBinding, ProofName};
 use crate::op::Op;
 use crate::pairs::Kvp;
 use crate::proof::Multiproof;
-use crate::provider::PassDetailled;
-use crate::transcripts;
+use crate::proposal;
+use crate::provider::{self, PassDetailled};
 use crate::types::{SeqNo, Version};
 use core::cmp::Ordering;
 use core::fmt;
 use multi_base::Base;
 use multi_codec::Codec;
 use multi_hash::{Builder as MultihashBuilder, Multihash};
-use multi_proof::CryptoProvider;
+use multi_proof::{Context, CryptoProvider, Stack};
 use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
 use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varbytes};
 use multi_vlad::Vlad;
@@ -66,14 +75,14 @@ pub const ENTRY_PROOF_NAME: &str = "entry";
 
 /// An Entry holds one authenticated state change of a provenance log
 ///
-/// The operations apply to the name-path namespace. The locks hold
-/// exactly the containers the entry evaluates: the committed entry
-/// authorization, and the leaf lock of each key publication. The
-/// proofs map holds the proof data of those runs, named after the reserved
-/// node the proof serves.
+/// The operations apply to the name-value store. The lock bindings are
+/// the full binding set of the log after the entry, one binding per name
+/// path, in ascending path order. The proofs map holds the proof data of
+/// the runs the acceptance gate evaluates, named after the run forms of
+/// [`ProofName`](crate::lock::ProofName).
 ///
-/// The locks of an entry and the proofs of an entry never name keys or
-/// handles of the provider, so a complete entry is public data.
+/// The bindings and the proofs of an entry never name keys or handles of
+/// the provider, so a complete entry is public data.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Entry {
     /// the entry wire version
@@ -87,13 +96,13 @@ pub struct Entry {
     pub(crate) lipmaa: Vec<u8>,
     /// sequence numbering of entries
     pub(crate) seqno: SeqNo,
-    /// operations on the namespace in this entry
+    /// operations on the name-value store in this entry
     pub(crate) ops: Vec<Op>,
-    /// the containers the entry evaluates, in evaluation order
-    pub(crate) locks: Vec<Multiproof>,
-    /// the proof data of the evaluated locks, named after the reserved
-    /// node each proof serves
-    pub(crate) proofs: BTreeMap<String, Vec<u8>>,
+    /// the full binding set of the log after the entry, in ascending
+    /// path order
+    pub(crate) locks: Vec<LockBinding>,
+    /// the proof data of the runs, keyed by one validated proof name
+    pub(crate) proofs: BTreeMap<ProofName, Vec<u8>>,
     /// the entry address of the complete canonical wire
     pub(crate) address: Multihash,
 }
@@ -159,8 +168,8 @@ impl EncodeIntoBuffer for Entry {
         wire_count(self.proofs.len()).encode_into_buffer(v);
         // add in the proofs, in ascending name order
         for (name, proof_bytes) in &self.proofs {
-            wire_count(name.len()).encode_into_buffer(v);
-            v.extend_from_slice(name.as_bytes());
+            wire_count(name.as_str().len()).encode_into_buffer(v);
+            v.extend_from_slice(name.as_str().as_bytes());
             wire_count(proof_bytes.len()).encode_into_buffer(v);
             v.extend_from_slice(proof_bytes);
         }
@@ -194,7 +203,9 @@ impl<'a> TryDecodeFrom<'a> for Entry {
         if sigil != SIGIL {
             return Err(EntryError::MissingSigil.into());
         }
-        // decode the version
+        // decode the version: the wire of an earlier version carries a
+        // different lock section, so every version outside the current
+        // one rejects closed
         let (version_raw, ptr) = u64::try_decode_from(ptr)?;
         let version = Version::new(version_raw);
         if !version.is_supported() {
@@ -221,38 +232,66 @@ impl<'a> TryDecodeFrom<'a> for Entry {
             ops.push(op);
             ptr = rest;
         }
-        // decode the number of lock containers and the containers
+        // decode the number of lock bindings and the bindings, in
+        // ascending path order
         let (num_locks, rest) = u64::try_decode_from(ptr)?;
         let num_locks = wire_len(num_locks, MAX_LOCKS_PER_ENTRY)
             .map_err(|count| EntryError::TooManyLocks(count, MAX_LOCKS_PER_ENTRY))?;
         let mut ptr = rest;
-        let mut locks = Vec::new();
+        let mut locks: Vec<LockBinding> = Vec::new();
         for _ in 0..num_locks {
-            // each container rides one length-framed lock: the container
-            // decode is strict, so the frame bounds its slice
-            let (frame, rest) = Varbytes::try_decode_from(ptr)?;
-            let inner = frame.to_inner();
-            let (lock, _) = Multiproof::try_decode_from(inner.as_slice())?;
-            locks.push(lock);
+            let (path, rest) = Key::try_decode_from(ptr)?;
+            // the canonical binding list encodes in ascending path order
+            // with one binding per path, so a descent, a repeat, and a
+            // duplicate path all reject
+            if let Some(previous) = locks.last()
+                && &path <= previous.path()
+            {
+                return Err(EntryError::UnsortedBindings.into());
+            }
+            // the frame bounds the container, whose strict decode fills
+            // the slice, and the constructor rejects the reserved paths
+            let (container, rest) = container_of_frame(rest)?;
+            let binding = LockBinding::new(path, container)?;
+            locks.push(binding);
             ptr = rest;
         }
-        // decode the number of proofs and the proofs
+        // decode the number of proofs and the proofs, in ascending name
+        // order
         let (num_proofs, rest) = u64::try_decode_from(ptr)?;
         let num_proofs = wire_len(num_proofs, MAX_PROOFS_PER_ENTRY)
             .map_err(|count| EntryError::TooManyProofs(count, MAX_PROOFS_PER_ENTRY))?;
         let mut ptr = rest;
         let mut proofs = BTreeMap::new();
-        let mut previous_name: Option<String> = None;
+        let mut previous_name: Option<ProofName> = None;
         for _ in 0..num_proofs {
             let (name_bytes, rest) = Varbytes::try_decode_from(ptr)?;
             let name = String::from_utf8(name_bytes.to_inner())?;
-            if name.is_empty() {
-                return Err(EntryError::InvalidProofName.into());
-            }
+            // every name is one validated proof-name form
+            let name = ProofName::parse(&name).map_err(|_| EntryError::InvalidProofName)?;
+            // the names encode in ascending name order
             if let Some(previous) = previous_name.as_ref()
-                && name.as_bytes() <= previous.as_bytes()
+                && &name <= previous
             {
                 return Err(EntryError::UnorderedProofs.into());
+            }
+            // the op index and the added binding index name the entry, so
+            // an index outside the entry rejects
+            if let Some(index) = name.op_index()
+                && index >= num_ops
+            {
+                return Err(EntryError::ProofIndexOutOfRange {
+                    name: name.as_str().to_owned(),
+                }
+                .into());
+            }
+            if let Some(index) = name.bind_index()
+                && index >= num_locks
+            {
+                return Err(EntryError::ProofIndexOutOfRange {
+                    name: name.as_str().to_owned(),
+                }
+                .into());
             }
             previous_name = Some(name.clone());
             let (proof_bytes, rest) = Varbytes::try_decode_from(rest)?;
@@ -281,6 +320,20 @@ impl<'a> TryDecodeFrom<'a> for Entry {
             ptr,
         ))
     }
+}
+
+/// the framed lock container that follows one binding path, with the
+/// decoding rest
+///
+/// # Errors
+///
+/// Returns the decode error of the container, whose strict decode bounds
+/// its own slice inside the frame.
+fn container_of_frame(bytes: &[u8]) -> Result<(Multiproof, &[u8]), Error> {
+    let (frame, rest) = Varbytes::try_decode_from(bytes)?;
+    let inner = frame.to_inner();
+    let (lock, _) = Multiproof::try_decode_from(inner.as_slice())?;
+    Ok((lock, rest))
 }
 
 /// the varuint count of one capped wire section
@@ -371,34 +424,34 @@ impl Entry {
 
     /// the canonical wire with one proof dropped from the proofs map
     ///
-    /// The `/entry` value of the reserve names is this wire with
-    /// [`ENTRY_PROOF_NAME`] dropped, so the entry proof commits to the
-    /// publication proofs without committing to itself.
+    /// The `/entry` value of the reserve names is this wire with the
+    /// [`ENTRY_PROOF_NAME`] name dropped, so the entry proof commits to
+    /// the other proofs without committing to itself.
     #[must_use]
-    pub fn encode_without_proof(&self, exclude: Option<&str>) -> Vec<u8> {
+    pub fn encode_without_proof(&self, exclude: Option<&ProofName>) -> Vec<u8> {
         let mut out = Vec::new();
         let proofs = self
             .proofs
             .iter()
-            .filter(|(name, _)| Some(name.as_str()) != exclude);
+            .filter(|(name, _)| Some(*name) != exclude);
         let counts = proofs.clone().count();
         self.encode_body_into(&mut out);
         wire_count(counts).encode_into_buffer(&mut out);
         for (name, proof_bytes) in proofs {
-            wire_count(name.len()).encode_into_buffer(&mut out);
-            out.extend_from_slice(name.as_bytes());
+            wire_count(name.as_str().len()).encode_into_buffer(&mut out);
+            out.extend_from_slice(name.as_str().as_bytes());
             wire_count(proof_bytes.len()).encode_into_buffer(&mut out);
             out.extend_from_slice(proof_bytes);
         }
         out
     }
 
-    /// the canonical wire to and including the locks, with no proofs
+    /// the canonical wire to and including the bindings, with no proofs
     /// section
     ///
     /// The `/ctx/entry/body` value is this wire. It carries the version,
     /// the VLAD, the links, the sequence number, the operations, and the
-    /// locks.
+    /// lock bindings.
     #[must_use]
     pub fn encode_body(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -423,10 +476,12 @@ impl Entry {
         // add in the number of ops and the ops, in entry order
         wire_count(self.ops.len()).encode_into_buffer(out);
         self.ops.iter().for_each(|op| op.encode_into_buffer(out));
-        // add in the number of locks and the framed containers
+        // add in the number of bindings and the bindings, in ascending
+        // path order
         wire_count(self.locks.len()).encode_into_buffer(out);
-        self.locks.iter().for_each(|lock| {
-            let container = lock.encode();
+        self.locks.iter().for_each(|binding| {
+            binding.path().encode_into_buffer(out);
+            let container = binding.lock().encode();
             wire_count(container.len()).encode_into_buffer(out);
             out.extend_from_slice(&container);
         });
@@ -470,28 +525,31 @@ impl Entry {
         &self.ops
     }
 
-    /// the containers the entry evaluates, in evaluation order
+    /// the lock bindings of the entry, in ascending path order
+    ///
+    /// The list is the full binding set of the log after the entry, so
+    /// every list carries the binding at the root.
     #[must_use]
-    pub fn locks(&self) -> &[Multiproof] {
+    pub fn locks(&self) -> &[LockBinding] {
         &self.locks
     }
 
     /// the proof data of one named proof
     #[must_use]
-    pub fn proof(&self, name: &str) -> Option<&[u8]> {
+    pub fn proof(&self, name: &ProofName) -> Option<&[u8]> {
         self.proofs.get(name).map(Vec::as_slice)
     }
 
     /// the named proofs of the entry, in ascending name order
-    pub fn proofs(&self) -> impl Iterator<Item = (&str, &[u8])> {
+    pub fn proofs(&self) -> impl Iterator<Item = (&ProofName, &[u8])> {
         self.proofs
             .iter()
-            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .map(|(name, bytes)| (name, bytes.as_slice()))
     }
 
-    /// the proof names of the entry, in ascending order
-    pub fn proof_names(&self) -> impl Iterator<Item = &str> {
-        self.proofs.keys().map(String::as_str)
+    /// the proof names of the entry, in ascending name order
+    pub fn proof_names(&self) -> impl Iterator<Item = &ProofName> {
+        self.proofs.keys()
     }
 
     /// the entry address of the complete canonical wire
@@ -521,7 +579,7 @@ impl Entry {
         lipmaa: Vec<u8>,
         seqno: SeqNo,
         ops: Vec<Op>,
-        locks: Vec<Multiproof>,
+        locks: Vec<LockBinding>,
     ) -> Self {
         Self {
             version,
@@ -537,7 +595,7 @@ impl Entry {
     }
 
     /// add one named proof to a staged entry
-    pub(crate) fn insert_proof(&mut self, name: String, proof_bytes: Vec<u8>) {
+    pub(crate) fn insert_proof(&mut self, name: ProofName, proof_bytes: Vec<u8>) {
         self.proofs.insert(name, proof_bytes);
     }
 
@@ -554,27 +612,47 @@ impl Entry {
 
 /// the canonical build inputs of one entry
 ///
-/// The build runs the prover transcript of the entry-authorization lock
-/// at the `/proofs/entry` name, and the prover transcript of each
-/// publication lock at the `/proofs/<path>` name of its path. The caller
-/// stages the operations first and computes the proposed state with
-/// those operations applied, because a publication prover resolves the
-/// published key against the proposed state.
+/// The build runs, in order: the possession proof of every key-writing
+/// op, the runs of the governing bindings over the op and binding
+/// targets, and the authorization run of the binding at `/` over the
+/// entry, with the proof `entry`. The caller stages the operations first
+/// and computes the proposed state with those operations applied, because
+/// a run resolves the written keys against the proposed state.
 #[derive(Clone)]
 pub struct BuildInputs {
+    /// the new binding set: the full binding set of the log after the
+    /// entry, whose canonical form sorts by path and rejects one path
+    /// twice
+    pub bindings: Vec<LockBinding>,
+    /// the governing binding set: the `locks` list of the previous
+    /// entry, which every run of the entry reads
+    ///
+    /// A genesis entry passes an empty list, because the genesis lock of
+    /// the VLAD plays the binding role at `/` through
+    /// `authorization_lock`.
+    pub governing: Vec<LockBinding>,
+    /// the key handles of the key-writing ops, indexed by op position
+    ///
+    /// One handle per op position, with `None` for every op that writes
+    /// no key. A missing handle on a key-writing op rejects the build.
+    pub op_signers: Vec<Option<Vec<u8>>>,
+    /// the key handles of the governing binding holders, indexed by the
+    /// binding position of the governing list
+    ///
+    /// The run of governing binding `j` over one target signs with this
+    /// handle. A run whose handle is missing rejects the build.
+    pub change_signers: BTreeMap<usize, Vec<u8>>,
     /// the authorization lock of the entry
     ///
-    /// The build carries it in `locks`, unless `genesis` is set: the VLAD
-    /// carries the genesis lock, so a genesis entry does not. The prover
-    /// transcript of the lock produces the entry proof.
+    /// The lock of the binding at `/` of the governing list, or the
+    /// genesis lock of the VLAD on a genesis entry. The prover transcript
+    /// of the lock produces the entry proof.
     pub authorization_lock: Multiproof,
     /// the key handle the authorization prover signs with
     ///
     /// The handle binds the relative name `signer` of the prover
     /// transcript.
     pub authorization_signer: Vec<u8>,
-    /// the key publications of the entry, in entry order
-    pub publications: Vec<Publication>,
     /// whether the authorization is the genesis lock of the VLAD
     pub genesis: bool,
 }
@@ -582,38 +660,22 @@ pub struct BuildInputs {
 impl fmt::Debug for BuildInputs {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("BuildInputs")
+            .field("bindings", &self.bindings.len())
+            .field("governing", &self.governing.len())
+            .field("op_signers", &self.op_signers.len())
+            .field("change_signers", &self.change_signers.len())
             .field("authorization_carried", &!self.genesis)
-            .field("publications", &self.publications.len())
             .field("genesis", &self.genesis)
             .finish_non_exhaustive()
     }
 }
 
-/// one key publication of an entry
-///
-/// A key publication is one operation that stores the published key,
-/// together with the leaf lock whose prover transcript produces the
-/// publication proof.
-#[derive(Clone, Debug)]
-pub struct Publication {
-    /// the name-path of the published key, for example `/keys/primary`
-    pub path: Key,
-    /// the leaf lock the publication runs
-    pub lock: Multiproof,
-    /// the key handle the publication prover signs with
-    ///
-    /// The handle binds the relative name `signer` of the prover
-    /// transcript, and it is the canonical byte form of the published
-    /// key.
-    pub signer: Vec<u8>,
-}
-
 /// Builder for Entry objects
 ///
 /// The builder carries the body fields of the entry. The build order runs
-/// in `Builder::try_build`: the build stages the body, runs the prover
-/// of each publication, and runs the entry-authorization prover over the
-/// `/entry` value that includes the publication proofs.
+/// in `Builder::try_build`: the possession proofs, the op and binding
+/// proof runs, and the entry-authorization run over the entry that
+/// carries every other proof.
 #[derive(Debug, Default)]
 pub struct Builder {
     version: Option<Version>,
@@ -686,19 +748,20 @@ impl Builder {
 
     /// Build the entry in the canonical build order
     ///
-    /// The build stages the body, runs the prover transcript of each
-    /// publication lock, and runs the entry-authorization prover
-    /// transcript over the entry that carries the
-    /// publication proofs. The proofs map of the staged entry fills in
-    /// that order, so the `/entry` value the authorization prover absorbs
-    /// commits to every publication proof. The build then seals the
-    /// complete entry with its address.
+    /// The build stages the body, runs the possession proof of every
+    /// key-writing op, runs the governing bindings over the op and
+    /// binding targets, and runs the authorization prover last over the
+    /// entry that carries every other proof, so the entry proof commits
+    /// to every other proof. The build then seals the complete entry with
+    /// its address.
     ///
     /// # Errors
     ///
     /// Returns [`EntryError::MissingVlad`] when no VLAD is staged, the
-    /// entry cap errors when a staged section exceeds its cap, and the
-    /// evaluation errors of the prover runs through [`Error::Eval`].
+    /// entry cap errors when a staged section exceeds its cap, the
+    /// canonical binding list errors, the keys-rule rejections of the
+    /// staged operations, and the evaluation errors of the prover runs
+    /// through [`Error::Eval`].
     pub fn try_build<C>(
         self,
         committed: &Kvp,
@@ -717,66 +780,124 @@ impl Builder {
         }
         let vlad = self.vlad.ok_or(EntryError::MissingVlad)?;
         let seqno = self.seqno.unwrap_or(SeqNo::FIRST);
-        let prev = self.prev.map_or_else(null_link, |link| Vec::from(&link));
-        let lipmaa = self.lipmaa.map_or_else(null_link, |link| Vec::from(&link));
+        let prev = self.prev.map_or_else(null_link, Vec::from);
+        let lipmaa = self.lipmaa.map_or_else(null_link, Vec::from);
         if self.ops.len() > MAX_OPS_PER_ENTRY {
             return Err(EntryError::TooManyOps(self.ops.len(), MAX_OPS_PER_ENTRY).into());
         }
-        if inputs.publications.len() > MAX_PROOFS_PER_ENTRY {
+        if inputs.bindings.len() > MAX_LOCKS_PER_ENTRY {
             return Err(
-                EntryError::TooManyProofs(inputs.publications.len(), MAX_PROOFS_PER_ENTRY).into(),
+                EntryError::TooManyLocks(inputs.bindings.len(), MAX_LOCKS_PER_ENTRY).into(),
             );
         }
-        // stage the locks: the authorization, then the publication leaves
-        let mut locks: Vec<Multiproof> = Vec::new();
-        if !inputs.genesis {
-            locks.push(inputs.authorization_lock.clone());
-        }
-        for publication in &inputs.publications {
-            let carried = locks
-                .iter()
-                .any(|lock| lock.encode() == publication.lock.encode());
-            if !carried {
-                locks.push(publication.lock.clone());
-            }
-        }
-        if locks.len() > MAX_LOCKS_PER_ENTRY {
-            return Err(EntryError::TooManyLocks(locks.len(), MAX_LOCKS_PER_ENTRY).into());
-        }
+        // the keys rule holds over the staged operations
+        let ops = self.ops;
+        proposal::check_keys_rule(&ops)?;
+        // the canonical binding list: one binding per path, ascending
+        let bindings = LockBinding::canonical(inputs.bindings.clone())?;
         // stage the body, with the empty proofs map
-        let mut staged = Entry::staged(version, vlad, prev, lipmaa, seqno, self.ops, locks);
-        // run the prover transcript of each publication lock, in entry
-        // order
-        for publication in &inputs.publications {
-            let name = publication.path.as_str().trim_start_matches('/');
-            if name.is_empty() {
-                return Err(EntryError::InvalidProofName.into());
+        let mut staged = Entry::staged(version, vlad, prev, lipmaa, seqno, ops.clone(), bindings);
+        // the body the possession challenges derive from never changes
+        // after the staging, because the body carries no proof
+        let body = staged.encode_body();
+        // every run starts from the empty stack the run owns: the
+        // interpreter replaces the caller stack with an empty one
+        let mut stack = Stack::new();
+        // run the possession proof of every key publication, in op order
+        for (index, op) in ops.iter().enumerate() {
+            if proposal::key_publication(op).is_none() {
+                continue;
             }
-            let bytes = transcripts::prove(
-                &publication.lock,
+            let Some(handle) = inputs.op_signers.get(index).and_then(Option::as_ref) else {
+                return Err(crate::context::EvalError::UnresolvedReference {
+                    name: String::from("signer"),
+                }
+                .into());
+            };
+            let challenge = provider::possession_challenge(&body, index)?;
+            let proof_bytes = provider
+                .prove_possession(provider::POSSESSION_CONTEXT, &challenge, handle)
+                .map_err(|error| crate::context::EvalError::Provider {
+                    source: Box::new(error),
+                })?;
+            staged.insert_proof(ProofName::op_possession(index), proof_bytes);
+        }
+        // run the governing bindings over the op and binding targets
+        for run in proposal::required_runs(staged.ops(), &inputs.governing, staged.locks()) {
+            let signer = inputs.change_signers.get(&run.binding).cloned();
+            let op = run.op.and_then(|index| staged.ops().get(index));
+            let context = crate::context::BindingContext::new(
+                &mut stack,
                 committed,
                 proposed,
                 &staged,
+                inputs.governing[run.binding].lock(),
+                run.name.clone(),
+                op,
                 provider,
-                Some(publication.path.as_str()),
-                &publication.signer,
+                multi_transcript::TranscriptRole::Prover,
+                signer,
             )?;
-            staged.insert_proof(String::from(name), bytes);
+            let proof_bytes = proof_of(context)?;
+            staged.insert_proof(run.name, proof_bytes);
         }
-        // run the entry-authorization prover transcript over the
-        // complete /entry value
-        let bytes = transcripts::prove(
-            &inputs.authorization_lock,
-            committed,
-            proposed,
-            &staged,
-            provider,
-            None,
-            &inputs.authorization_signer,
-        )?;
-        staged.insert_proof(String::from(ENTRY_PROOF_NAME), bytes);
+        // run the authorization prover last, over the entry that carries
+        // every other proof
+        let signer = Some(inputs.authorization_signer.clone());
+        let outcome = if inputs.genesis {
+            let vlad_multisig = proposal::vlad_multisig_bytes(&staged.vlad_bytes())?;
+            crate::context::GenesisContext::new(
+                &mut stack,
+                committed,
+                proposed,
+                &staged,
+                &inputs.authorization_lock,
+                vlad_multisig,
+                provider,
+                multi_transcript::TranscriptRole::Prover,
+                signer,
+            )?
+            .evaluate()
+        } else {
+            crate::context::EntryContext::new(
+                &mut stack,
+                committed,
+                proposed,
+                &staged,
+                &inputs.authorization_lock,
+                provider,
+                multi_transcript::TranscriptRole::Prover,
+                signer,
+            )?
+            .evaluate()
+        };
+        let proof_bytes = proof_bytes_of(outcome)?;
+        staged.insert_proof(ProofName::entry(), proof_bytes);
         // seal the complete entry with its address
         staged.seal()
+    }
+}
+
+/// the proof byte string of one prover run outcome
+fn proof_bytes_of(
+    outcome: Result<crate::context::EvalOutcome, crate::context::EvalError>,
+) -> Result<Vec<u8>, Error> {
+    match outcome? {
+        crate::context::EvalOutcome::Proof(bytes) => Ok(bytes),
+        crate::context::EvalOutcome::Verified(_) => {
+            Err(crate::context::EvalError::ProofData.into())
+        }
+    }
+}
+
+/// run one context of the engine to its proof byte string
+fn proof_of<X>(mut context: X) -> Result<Vec<u8>, crate::context::EvalError>
+where
+    X: Context<crate::engine::PlogEngine, Name = String, Value = Vec<u8>>,
+{
+    match context.evaluate()? {
+        crate::context::EvalOutcome::Proof(bytes) => Ok(bytes),
+        crate::context::EvalOutcome::Verified(_) => Err(crate::context::EvalError::ProofData),
     }
 }
 
@@ -784,17 +905,20 @@ impl Builder {
 mod tests {
     use super::{
         BuildInputs, Builder, ENTRY_ADDRESS_LEN, ENTRY_PROOF_NAME, Entry, canonical_address,
-        entry_link, null_link,
+        entry_link, null_link, wire_count,
     };
     use crate::error::Error;
+    use crate::key::Key;
+    use crate::lock::{LockBinding, ProofName};
     use crate::pairs::Kvp;
+    use crate::proof::{Family, Multiproof, Purpose};
     use crate::transcripts::ENTRY_AUTHORIZATION_LOCK;
     use crate::types::{SeqNo, Version};
     use core::fmt;
     use multi_codec::Codec;
     use multi_hash::Multihash;
-    use multi_proof::{CryptoProvider, MpcithInputs, Verdict};
-    use multi_trait::TryDecodeFrom;
+    use multi_proof::{CryptoProvider, MpcithInputs, PublicValue, Verdict};
+    use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
     use multi_vlad::Vlad;
 
     /// the error of the null provider
@@ -917,8 +1041,28 @@ mod tests {
         }
     }
 
-    /// one build with no publications under the null provider
-    fn test_entry(genesis: bool) -> Result<Entry, Error> {
+    /// the container of one plain test lock, for the binding tests
+    fn test_lock() -> Multiproof {
+        multi_proof::Builder::<Purpose, Family, crate::engine::PlogEngine>::engine(
+            Purpose::EventAuthorization,
+            Family::Signature,
+        )
+        .public_values(vec![
+            PublicValue::Bytes(b"one".to_vec()),
+            PublicValue::Bytes(b"two".to_vec()),
+        ])
+        .verifier(vec![
+            crate::engine::LockInstruction::Push(multi_transcript::ValueIndex::new(0)),
+            crate::engine::LockInstruction::Push(multi_transcript::ValueIndex::new(1)),
+            crate::engine::LockInstruction::CheckEqVerify,
+        ])
+        .try_build()
+        .expect("the test lock compiles")
+    }
+
+    /// one entry built under the null provider, with no ops and the
+    /// bindings the test stages
+    fn test_entry(bindings: Vec<LockBinding>) -> Result<Entry, Error> {
         Builder::default()
             .with_vlad(&Vlad::default())
             .with_seqno(&SeqNo::FIRST)
@@ -927,39 +1071,104 @@ mod tests {
                 &Kvp::new(),
                 &NullProvider,
                 &BuildInputs {
+                    bindings,
+                    governing: Vec::new(),
+                    op_signers: Vec::new(),
+                    change_signers: std::collections::BTreeMap::new(),
                     authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
                     authorization_signer: vec![7u8; 8],
-                    publications: Vec::new(),
-                    genesis,
+                    genesis: false,
                 },
             )
     }
 
-    /// the built entry carries the authorization lock, the entry proof,
-    /// and the address of its complete canonical wire
+    /// the wire form of one entry the test hand-builds, with the binding
+    /// and proof sections the test names
+    fn hand_wire(
+        version: u64,
+        bindings: &[(&str, Multiproof)],
+        proofs: &[(&str, &[u8])],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        // the sigil and the version
+        u64::from(Codec::ProvenanceLogEntry).encode_into_buffer(&mut out);
+        version.encode_into_buffer(&mut out);
+        // the vlad and the null links
+        out.extend(Vlad::default().encode_into());
+        out.extend_from_slice(&null_link());
+        out.extend_from_slice(&null_link());
+        // the seqno and the empty ops
+        SeqNo::FIRST.as_u64().encode_into_buffer(&mut out);
+        wire_count(0).encode_into_buffer(&mut out);
+        // the bindings, in the order the test carries
+        wire_count(bindings.len()).encode_into_buffer(&mut out);
+        for (path, lock) in bindings {
+            let path = Key::try_from(*path).expect("the test path builds");
+            path.encode_into_buffer(&mut out);
+            let container = lock.encode();
+            wire_count(container.len()).encode_into_buffer(&mut out);
+            out.extend_from_slice(&container);
+        }
+        // the proofs, in the order the test carries
+        wire_count(proofs.len()).encode_into_buffer(&mut out);
+        for (name, proof_bytes) in proofs {
+            wire_count(name.len()).encode_into_buffer(&mut out);
+            out.extend_from_slice(name.as_bytes());
+            wire_count(proof_bytes.len()).encode_into_buffer(&mut out);
+            out.extend_from_slice(proof_bytes);
+        }
+        out
+    }
+
+    /// a built entry carries the entry proof and the address of its
+    /// complete canonical wire
     #[test]
     fn test_build_carries_the_locks_and_the_address() {
-        let entry = test_entry(false).expect("the build carries the entry proof");
-        assert_eq!(entry.locks().len(), 1);
-        assert_eq!(entry.proof(ENTRY_PROOF_NAME), Some(&[0xaa, 0xbb][..]));
+        let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
+        assert_eq!(entry.locks().len(), 0);
+        assert_eq!(entry.proof(&ProofName::entry()), Some(&[0xaa, 0xbb][..]));
         assert_eq!(entry.ops().len(), 0);
-        assert!(entry.proof("keys/primary").is_none());
+        assert!(entry.proof(&ProofName::op_possession(0)).is_none());
         // the entry address covers every field, including the proofs
         let address = canonical_address(&entry.encode_canonical())
             .expect("the address of a built entry digests");
         assert_eq!(*entry.address(), address);
-        // the genesis build carries no authorization lock
-        let genesis = test_entry(true).expect("the genesis build carries no lock");
-        assert_eq!(genesis.locks().len(), 0);
-        assert!(genesis.is_genesis());
+    }
+
+    /// a built entry carries the binding list in ascending path order,
+    /// and the wire form frames the path and the container
+    #[test]
+    fn test_build_carries_the_binding_list() {
+        let binding = LockBinding::new(
+            Key::try_from("/keys/").expect("the path builds"),
+            test_lock(),
+        )
+        .expect("the binding builds");
+        let entry = test_entry(vec![
+            LockBinding::new(Key::default(), (*ENTRY_AUTHORIZATION_LOCK).clone())
+                .expect("the root binding builds"),
+            binding,
+        ])
+        .expect("the build stages the binding list");
+        assert_eq!(entry.locks().len(), 2);
+        assert_eq!(entry.locks()[0].path(), &Key::default());
+        assert_eq!(
+            entry.locks()[1].path(),
+            &Key::try_from("/keys/").expect("the keys folder builds")
+        );
+        // the canonical wire decodes back to the same entry
+        let wire = entry.encode_canonical();
+        let (decoded, rest) = Entry::try_decode_from(&wire).expect("the wire decodes");
+        assert_eq!(rest.len(), 0);
+        assert_eq!(decoded, entry);
     }
 
     /// the composable encodings of one entry compose
     #[test]
     fn test_composable_encodings() {
-        let entry = test_entry(false).expect("the build carries the entry proof");
+        let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
         let canonical = entry.encode_canonical();
-        let without = entry.encode_without_proof(Some(ENTRY_PROOF_NAME));
+        let without = entry.encode_without_proof(Some(&ProofName::entry()));
         let body = entry.encode_body();
         // the body is a prefix of both, and the proofs section of the
         // /entry value holds no entry proof
@@ -974,7 +1183,7 @@ mod tests {
     /// one entry round-trips through the wire
     #[test]
     fn test_wire_round_trip() {
-        let entry = test_entry(false).expect("the build carries the entry proof");
+        let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
         let wire = entry.encode_canonical();
         let (decoded, rest) = Entry::try_decode_from(&wire).expect("the wire decodes");
         assert_eq!(rest.len(), 0);
@@ -986,7 +1195,7 @@ mod tests {
     /// order
     #[test]
     fn test_sorted_proofs_encodings() {
-        // one staged entry builds its proofs in one name order...
+        // one staged entry builds its proofs in one insert order...
         let mut entry = Entry::staged(
             Version::CURRENT,
             Vlad::default(),
@@ -996,11 +1205,11 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        entry.insert_proof(String::from(ENTRY_PROOF_NAME), Vec::new());
-        entry.insert_proof(String::from("keys/recovery"), Vec::new());
-        entry.insert_proof(String::from("keys/primary"), Vec::new());
+        entry.insert_proof(ProofName::entry(), Vec::new());
+        entry.insert_proof(ProofName::op_possession(0), Vec::new());
+        entry.insert_proof(ProofName::op_lock(0, 1), Vec::new());
         let one = entry.seal().expect("the sealed entry digests");
-        // ...and its double builds them in the reverse name order
+        // ...and its double builds them in the reverse order
         let mut double = Entry::staged(
             Version::CURRENT,
             Vlad::default(),
@@ -1010,27 +1219,180 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        double.insert_proof(String::from(ENTRY_PROOF_NAME), Vec::new());
-        double.insert_proof(String::from("keys/primary"), Vec::new());
-        double.insert_proof(String::from("keys/recovery"), Vec::new());
+        double.insert_proof(ProofName::op_lock(0, 1), Vec::new());
+        double.insert_proof(ProofName::op_possession(0), Vec::new());
+        double.insert_proof(ProofName::entry(), Vec::new());
         let double = double.seal().expect("the sealed entry digests");
         // both encode the same canonical bytes in ascending name order
         assert_eq!(one.encode_canonical(), double.encode_canonical());
-        let names: Vec<&str> = one.proof_names().collect();
+        let names: Vec<String> = one
+            .proof_names()
+            .map(|name| String::from(name.as_str()))
+            .collect();
         assert_eq!(
             names,
-            vec![ENTRY_PROOF_NAME, "keys/primary", "keys/recovery"]
+            vec![
+                ProofName::entry().to_string(),
+                ProofName::op_lock(0, 1).to_string(),
+                ProofName::op_possession(0).to_string(),
+            ]
         );
         assert_eq!(
-            one.proofs().map(|(name, _)| name).collect::<Vec<&str>>(),
+            one.proofs()
+                .map(|(name, _)| String::from(name.as_str()))
+                .collect::<Vec<String>>(),
             names
+        );
+    }
+
+    /// the wire of the version 5 model rejects an earlier version
+    #[test]
+    fn test_version_4_wire_rejects() {
+        let wire = hand_wire(4, &[], &[]);
+        let why = Entry::try_from(&wire[..]).expect_err("the version 4 wire rejects");
+        assert!(
+            matches!(
+                why,
+                Error::Entry(crate::error::EntryError::InvalidVersion(4))
+            ),
+            "the version 4 wire rejects: {why:?}"
+        );
+    }
+
+    /// the binding list of the wire rejects a descent and a duplicate
+    /// path
+    #[test]
+    fn test_unsorted_and_duplicate_bindings_reject() {
+        let lock = test_lock();
+        // one descent, which the ascending order rejects
+        let wire = hand_wire(
+            5,
+            &[("/keys/b", lock.clone()), ("/keys/a", lock.clone())],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the descending list rejects");
+        assert!(
+            matches!(
+                why,
+                Error::Entry(crate::error::EntryError::UnsortedBindings)
+            ),
+            "the descending list rejects: {why:?}"
+        );
+        // one repeated path, which the same order check rejects
+        let wire = hand_wire(
+            5,
+            &[("/keys/a", lock.clone()), ("/keys/a", lock.clone())],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the repeated path rejects");
+        assert!(
+            matches!(
+                why,
+                Error::Entry(crate::error::EntryError::UnsortedBindings)
+            ),
+            "the repeated path rejects: {why:?}"
+        );
+    }
+
+    /// the binding list of the wire rejects a binding on a reserved path
+    #[test]
+    fn test_reserved_binding_path_rejects() {
+        let lock = test_lock();
+        for path in ["/version/one", "/ctx/one", "/ops/0"] {
+            let wire = hand_wire(5, &[(path, lock.clone())], &[]);
+            let why = Entry::try_from(&wire[..]).expect_err("the reserved path rejects");
+            let Error::Entry(crate::error::EntryError::ReservedBindingPath { path: reserved }) =
+                why
+            else {
+                panic!("the reserved path rejects with its own error: {why:?}");
+            };
+            assert_eq!(reserved, *path);
+        }
+    }
+
+    /// the proof names of the wire reject a name outside the proof-name
+    /// forms, and an index outside the entry
+    #[test]
+    fn test_proof_name_forms_and_ranges_reject() {
+        let lock = test_lock();
+        // a leading zero names no form
+        let wire = hand_wire(5, &[("/keys/", lock.clone())], &[("bind/01/lock/0", b"")]);
+        let why = Entry::try_from(&wire[..]).expect_err("the leading zero rejects");
+        assert!(
+            matches!(
+                why,
+                Error::Entry(crate::error::EntryError::InvalidProofName)
+            ),
+            "the leading zero rejects: {why:?}"
+        );
+        // an unknown form rejects
+        let wire = hand_wire(5, &[("/keys/", lock.clone())], &[("keys/primary", b"")]);
+        let why = Entry::try_from(&wire[..]).expect_err("the unknown form rejects");
+        assert!(
+            matches!(
+                why,
+                Error::Entry(crate::error::EntryError::InvalidProofName)
+            ),
+            "the unknown form rejects: {why:?}"
+        );
+        // a possession name of an op outside the entry rejects
+        let wire = hand_wire(5, &[("/keys/", lock.clone())], &[("op/7/possession", b"")]);
+        let why = Entry::try_from(&wire[..]).expect_err("the op index rejects");
+        let Error::Entry(crate::error::EntryError::ProofIndexOutOfRange { name }) = why else {
+            panic!("the op index rejects with its own error: {why:?}");
+        };
+        assert_eq!(name, "op/7/possession");
+        // a bind index outside the bindings rejects
+        let wire = hand_wire(5, &[("/keys/", lock.clone())], &[("bind/1/lock/0", b"")]);
+        let why = Entry::try_from(&wire[..]).expect_err("the bind index rejects");
+        assert!(
+            matches!(
+                why,
+                Error::Entry(crate::error::EntryError::ProofIndexOutOfRange { .. })
+            ),
+            "the bind index rejects: {why:?}"
+        );
+    }
+
+    /// the proofs map of the wire rejects a descent and a repeat in the
+    /// name order
+    #[test]
+    fn test_unordered_proofs_reject() {
+        let lock = test_lock();
+        // one descent: entry names sort before the bind names
+        let wire = hand_wire(
+            5,
+            &[("/keys/", lock.clone())],
+            &[
+                (ProofName::entry().as_str(), b""),
+                (ProofName::bind_lock(0, 0).as_str(), b""),
+            ],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the descending names reject");
+        assert!(
+            matches!(why, Error::Entry(crate::error::EntryError::UnorderedProofs)),
+            "the descending names reject: {why:?}"
+        );
+        // one repeated name rejects on the same order rule
+        let wire = hand_wire(
+            5,
+            &[("/keys/", lock.clone())],
+            &[
+                (ProofName::entry().as_str(), b""),
+                (ProofName::entry().as_str(), b""),
+            ],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the repeated name rejects");
+        assert!(
+            matches!(why, Error::Entry(crate::error::EntryError::UnorderedProofs)),
+            "the repeated name rejects: {why:?}"
         );
     }
 
     /// the address form carries the two prefix octets and the digest
     #[test]
     fn test_address_form() {
-        let entry = test_entry(false).expect("the build carries the entry proof");
+        let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
         assert_ne!(*entry.address(), Multihash::default());
         assert_eq!(Vec::from(entry.address()).len(), ENTRY_ADDRESS_LEN);
     }
@@ -1053,5 +1415,28 @@ mod tests {
             .try_build()
             .expect("the blake3-256 multihash builds");
         assert!(entry_link(&short).is_err());
+    }
+
+    /// the proof names parse in the five name forms
+    #[test]
+    fn test_proof_name_forms_parse() {
+        assert_eq!(ProofName::entry().as_str(), ENTRY_PROOF_NAME);
+        assert_eq!(ProofName::op_lock(2, 3).as_str(), "op/2/lock/3");
+        assert_eq!(ProofName::op_possession(2).as_str(), "op/2/possession");
+        assert_eq!(ProofName::bind_lock(1, 3).as_str(), "bind/1/lock/3");
+        assert_eq!(ProofName::unbind_lock(4, 0).as_str(), "unbind/4/lock/0");
+        // the parse accepts the canonical forms and rejects the rest
+        for name in [
+            "entry",
+            "op/2/lock/3",
+            "op/2/possession",
+            "bind/1/lock/3",
+            "unbind/4/lock/0",
+        ] {
+            ProofName::parse(name).expect("the canonical form parses");
+        }
+        assert!(ProofName::parse("op/0/lock").is_err());
+        assert!(ProofName::parse("entry/x").is_err());
+        assert!(ProofName::parse("op/00/lock/0").is_err());
     }
 }

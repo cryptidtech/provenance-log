@@ -4,103 +4,60 @@
 //!
 //! The suite walks entry chains over their public builders and checks
 //! the chain properties: the appended order, the foot and head
-//! bracketing, the address and link identity, and the pass stability
-//! across replays.
+//! bracketing, the address and link identity, the replay stability
+//! across passes, and the name-value store the chain leaves behind.
 
 #[path = "../common/mod.rs"]
 mod common;
 
-use common::{Signer, Site, address_of, append_entry, file_op, folder_op, stateful_key};
+use common::{Site, append_site_entry, value_op};
+use multi_hash::Multihash;
 use multi_trait::EncodeInto as _;
-use provenance_log::Log;
-use provenance_log::genesis::Genesis;
-use provenance_log::node::NodeUpdate;
-use provenance_log::op::Op;
-use provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK;
+use provenance_log::pairs::Kvp;
 use provenance_log::value::Value;
+use provenance_log::{Key, Log};
 
-/// an appended chain over one site, with one note per entry
+/// one appended chain over one site, with its landed store
 #[must_use]
 struct Chain {
+    /// the assembled log
     log: Log,
-    links: Vec<multi_hash::Multihash>,
+    /// the store the genesis entry and the chain ops leave
+    committed: Kvp,
+    /// the addresses in chain order, the genesis head first
+    links: Vec<Multihash>,
+}
+
+/// inserts the string form of one note into the distinct-note set
+fn noted_insert(seen: &mut std::collections::BTreeSet<String>, value: &Value) -> bool {
+    let Value::Str(text) = value else {
+        return false;
+    };
+    seen.insert(text.clone())
 }
 
 /// appends one chain of `length` entries over one site
 ///
-/// The ceremony primary holds one leaf past its ceremony signatures, so
-/// every entry before the last publishes the next two-leaf key at the
-/// primary path: the published key signs its own publication at the
-/// entry that carries it, and its fresh leaf signs the following entry.
+/// Every entry writes one distinct note at its name and re-declares the
+/// standing root binding, so the chain rides the append flow the crate
+/// serves, and the store ends with every note at its name.
 fn chain(length: usize) -> Chain {
-    let site = Site::new();
-    let Genesis {
-        mut log,
-        vlad,
-        primary_key,
-        ..
-    } = site.set;
-    let mut committed = site.committed;
-    let standing = address_of(&ENTRY_AUTHORIZATION_LOCK);
-    let key_lock = address_of(&provenance_log::transcripts::KEY_PUBLICATION_LOCK);
-    let mut links = Vec::from([log.head.clone()]);
-    // the folded state of the key the current entry signs with, and the
-    // key the current entry publishes for the entry after it
-    let mut ea_state: Option<multi_key::Multikey> = None;
-    let mut next_target = if length > 1 {
-        Some(stateful_key())
-    } else {
-        None
-    };
+    let mut site = Site::new();
+    let mut links = Vec::from([site.log.head.clone()]);
+    let binding = site.root_binding.clone();
     for index in 0..length {
-        let last = index + 1 == length;
-        let mut ops = Vec::new();
-        if index == 0 {
-            ops.push(folder_op("/notes", &standing));
-        }
-        let note = format!("/notes/entry-{index}");
-        ops.push(file_op(
-            &note,
+        let note = value_op(
+            &format!("/notes/entry-{index}"),
             Value::Str(format!("value-{index}")),
-            &standing,
-        ));
-        let target = if last { None } else { next_target.take() };
-        let publications = target.as_ref().map_or_else(Vec::new, |key| {
-            ops.push(Op::Update(
-                "/keys/primary".try_into().expect("the path parses"),
-                NodeUpdate {
-                    kind: None,
-                    value: Some(Value::Data(common::public_bytes(key))),
-                    lock: Some(key_lock.clone()),
-                },
-            ));
-            Vec::from([common::publication("/keys/primary", key)])
-        });
-        let mut ring = match (&target, &ea_state) {
-            (Some(key), None) => Signer::with_keys(Vec::from([primary_key.clone(), key.clone()])),
-            (Some(key), Some(state)) => Signer::with_keys(Vec::from([state.clone(), key.clone()])),
-            (None, Some(state)) => Signer::new(state.clone()),
-            (None, None) => Signer::new(primary_key.clone()),
-        };
-        let entry = append_entry(
-            &mut log,
-            &vlad,
-            &mut committed,
-            &ops,
-            publications,
-            &mut ring,
         );
+        let entry = append_site_entry(&mut site, &[note], Vec::from([binding.clone()]), Vec::new());
         links.push(entry.address().clone());
-        if target.is_some() {
-            // the key signed its publication at its first leaf, so its
-            // folded state signs the next entry at its fresh leaf
-            ea_state = Some(ring.key_of(1).clone());
-            if index + 2 < length {
-                next_target = Some(stateful_key());
-            }
-        }
     }
-    Chain { log, links }
+    Chain {
+        log: site.log,
+        committed: site.committed.clone(),
+        links,
+    }
 }
 
 #[test]
@@ -134,7 +91,7 @@ fn the_foot_and_head_bracket_the_chain() {
         );
         assert_eq!(chain.log.iter().count(), length + 1, "the count brackets");
     }
-    // the empty chain of one genesis entry brackets at itself
+    // the chain of length zero brackets at itself
     let zero = chain(0);
     assert_eq!(zero.log.foot, zero.log.head, "the genesis log brackets");
 }
@@ -160,21 +117,18 @@ fn the_prev_link_walks_the_chain_backwards() {
 }
 
 #[test]
-fn the_pass_counts_stay_stable_across_replays() {
+fn the_replays_report_the_same_counts() {
     for length in [0_usize, 1, 3, 8] {
         let chain = chain(length);
         // every replay of the same chain walks the same order and the
-        // same counts, so the pass is a pure read of the log
-        let first: Vec<u64> = chain
-            .log
-            .iter()
-            .map(|entry| entry.seqno().as_u64())
-            .collect();
-        let second: Vec<u64> = chain
-            .log
-            .iter()
-            .map(|entry| entry.seqno().as_u64())
-            .collect();
+        // same check counts, so the replay is a pure read of the log
+        let counts = |log: &Log| -> Vec<u32> {
+            log.verify()
+                .map(|item| item.expect("the chain replays").count.as_u32())
+                .collect()
+        };
+        let first = counts(&chain.log);
+        let second = counts(&chain.log);
         assert_eq!(first, second, "the count walk is stable");
         assert_eq!(first.len(), length + 1);
         // the wire round trip keeps the chain
@@ -185,31 +139,31 @@ fn the_pass_counts_stay_stable_across_replays() {
 }
 
 #[test]
-fn the_notes_of_the_chain_keep_their_values() {
-    // the four note ops of the chain stay distinct, the rotation ops at
-    // the primary path ride beside them, and the folder op rides first
+fn the_notes_of_the_chain_hold_their_values() {
+    // the note ops of the chain stay distinct, and every note lands at
+    // its name with its value
     let chain = chain(4);
-    let mut notes = std::collections::BTreeSet::new();
-    let mut first = None;
-    // the genesis ops of the log ride ahead of the chain ops
-    for item in chain.log.iter().skip(1) {
-        for op in item.ops() {
-            let path = op.path().as_str().to_string();
-            if first.is_none() {
-                first = Some(path.clone());
-            }
-            if path.starts_with("/notes/") {
-                assert!(
-                    notes.insert(path.clone()),
-                    "the note path of every note op stays distinct: {path}",
-                );
-            }
-        }
+    let mut seen = std::collections::BTreeSet::new();
+    for index in 0..4 {
+        let name =
+            Key::try_from(format!("/notes/entry-{index}").as_str()).expect("the note name parses");
+        let noted = chain
+            .committed
+            .get_value(&name)
+            .expect("the note lands at its name");
+        let expected = Value::Str(format!("value-{index}"));
+        let inserted = noted_insert(&mut seen, noted);
+        assert!(
+            inserted,
+            "the note value of every note stays distinct at {name}",
+        );
+        assert_eq!(noted, &expected, "the note at {name} keeps its value");
     }
-    assert_eq!(notes.len(), 4, "the chain ops cover four notes");
-    assert_eq!(
-        first.as_deref(),
-        Some("/notes"),
-        "the folder op rides the first append",
+    assert_eq!(seen.len(), 4, "the chain ops cover four notes");
+    // the genesis keys of the site stay beside the notes
+    let primary = Key::try_from("/keys/primary").expect("the key name parses");
+    assert!(
+        chain.committed.get_value(&primary).is_some(),
+        "the genesis primary key stays",
     );
 }

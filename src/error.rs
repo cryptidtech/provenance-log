@@ -16,7 +16,8 @@
 /// Many errors indicate problems that can be fixed:
 ///
 /// - [`EntryError::MissingVlad`]: Ensure you call `with_vlad()` on the builder
-/// - [`ProposalError::AuthorizationLockThin`]: Check that the entry-authorization lock offers at least two signer paths
+/// - [`ProposalError::MissingRootBinding`]: stage the binding at the root, whose
+///   lock the entry proof runs
 /// - [`KeyError::PathTooLong`]: Use shorter key paths or increase limits
 ///
 /// See individual error variant documentation for specific recovery suggestions.
@@ -112,17 +113,50 @@ pub enum EntryError {
     /// The proofs map of the wire is not in ascending name order
     #[error("the proofs map of the wire is not in ascending name order")]
     UnorderedProofs,
+    /// The binding list of the wire is not in ascending path order
+    ///
+    /// The canonical binding list of an entry encodes in ascending path
+    /// order with one binding per path, so a descent, a repeat, and a
+    /// duplicate path all reject at decode.
+    #[error("the binding list of the wire is not in ascending path order")]
+    UnsortedBindings,
+    /// Two bindings of one list carry one path
+    #[error("the binding list carries two bindings on path {path:?}")]
+    DuplicateBindingPath {
+        /// the doubled binding path
+        path: String,
+    },
+    /// A binding names a reserved node of the entry mapping
+    ///
+    /// The binding paths reject on the reserved names of the entry
+    /// mapping and their subtrees, and on the `/ctx` prefix of the run
+    /// state.
+    #[error("the binding path {path:?} names a reserved node or the ctx prefix")]
+    ReservedBindingPath {
+        /// the reserved binding path
+        path: String,
+    },
+    /// A proof name names an index outside the entry
+    ///
+    /// The op index of an `op/<i>` name and the binding index of a
+    /// `bind/<k>` name point into the entry, and a name outside the
+    /// ranges of the decoded entry rejects at decode.
+    #[error("the proof name {name:?} names an index outside the entry")]
+    ProofIndexOutOfRange {
+        /// the proof name with the out-of-range index
+        name: String,
+    },
     /// Too many operations in entry
     #[error("entry has {0} operations, maximum allowed is {1}")]
     TooManyOps(usize, usize),
-    /// Too many lock containers in entry
-    #[error("entry has {0} lock containers, maximum allowed is {1}")]
+    /// Too many lock bindings in entry
+    #[error("entry has {0} lock bindings, maximum allowed is {1}")]
     TooManyLocks(usize, usize),
     /// Proof size exceeds limit
     #[error("proof size {0} bytes exceeds maximum {1} bytes")]
     ProofTooLarge(usize, usize),
-    /// Invalid proof name (empty)
-    #[error("invalid proof name: proof names must not be empty")]
+    /// Invalid proof name (no form of the proof-name set)
+    #[error("invalid proof name: the name must take one of the proof-name forms")]
     InvalidProofName,
     /// Too many proofs in entry
     #[error("entry has {0} proofs, maximum allowed is {1}")]
@@ -150,85 +184,45 @@ pub enum KeyError {
     PathTooDeep(usize, usize),
 }
 
-/// Errors the name-path node state of the log reports
+/// Errors the name-value state of the log reports
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum KvpError {
-    /// The undo stack is empty
-    #[error("empty undo stack")]
-    EmptyUndoStack,
-    /// A `create` names a parent path that does not exist
-    #[error("create under missing parent path {path:?}")]
-    MissingParent {
-        /// the created path whose parent is missing
-        path: String,
-    },
-    /// A `create` names a parent path that is a file
-    #[error("create under file parent path {path:?}")]
-    ParentNotFolder {
-        /// the created path whose parent is a file
-        path: String,
-    },
-    /// An op names a path that does not exist
-    #[error("no node at path {path:?}")]
-    MissingPath {
-        /// the missing path
-        path: String,
-    },
-    /// A `create` names a path that already exists
-    #[error("create on existing path {path:?}")]
-    CreateOnExistingPath {
-        /// the existing path
-        path: String,
-    },
     /// An op targets a reserved node of the entry mapping
+    ///
+    /// The reserved names are `/version`, `/vlad`, `/prev`, `/lipmaa`,
+    /// `/seqno`, `/ops`, `/locks`, and `/proofs` with their subtrees, and
+    /// the standing root `/` itself: no op puts, changes, or removes a
+    /// reserved name.
     #[error("reserved node op on path {path:?}")]
     ReservedNodeOp {
         /// the reserved path the op touched
         path: String,
     },
-    /// An op creates or changes a node under the `/ctx` prefix
+    /// An op puts a value under the `/ctx` prefix
+    ///
+    /// The run state of one entry lives under the `/ctx` prefix, and no
+    /// op of a well-formed entry writes there. The deletes under the
+    /// prefix follow the ordinary delete rules, and they find no value.
     #[error("op under the ctx prefix on path {path:?}")]
     UnderCtx {
         /// the path under `/ctx`
         path: String,
     },
-    /// A created or updated folder carries a value
-    #[error("folder carries a value on path {path:?}")]
-    FolderWithValue {
-        /// the folder path with the value
+    /// An op names a folder path, which carries no stored value
+    ///
+    /// The store holds names and values alone, and a folder of the
+    /// namespace is a prefix of the stored names. A path with a trailing
+    /// separator names a folder, and a folder takes no op of the store.
+    #[error("folder op on path {path:?}")]
+    FolderOp {
+        /// the folder path the op touched
         path: String,
     },
-    /// A created file carries no value
-    #[error("created file without a value on path {path:?}")]
-    FileWithoutValue {
-        /// the file path without the value
-        path: String,
-    },
-    /// A created node carries no lock
-    #[error("created node without a lock on path {path:?}")]
-    NodeWithoutLock {
-        /// the node path without the lock
-        path: String,
-    },
-    /// An update changes the kind of an existing node
-    #[error("kind change on path {path:?}")]
-    KindChange {
-        /// the path whose kind changed
-        path: String,
-    },
-    /// A delete removes a folder that has children
-    #[error("delete of folder with {children} children on path {path:?}")]
-    NonEmptyFolderDelete {
-        /// the folder path
-        path: String,
-        /// the count of children the delete would orphan
-        children: usize,
-    },
-    /// An update on the standing `/entry` node carries a kind or a value
-    #[error("non lock-only update on {path:?}")]
-    EntryNotLockOnly {
-        /// the `/entry` path of the update
+    /// An op names a path that does not exist
+    #[error("no value at path {path:?}")]
+    MissingPath {
+        /// the missing path
         path: String,
     },
 }
@@ -439,59 +433,124 @@ pub enum ProposalError {
         msg: String,
     },
 
-    /// An `EventAuthorization` lock offers fewer than two signer paths
+    /// The binding list of the entry carries no binding at the root
     ///
-    /// A plain signature check is one signer path, and a threshold
-    /// check over `n` signers is one path at `n` one and two paths at
-    /// two or more. A verify form is no path. The entry-authorization
-    /// rule rejects a lock whose run offers fewer than two paths.
+    /// The root binding is the standing entry-authorization binding: the
+    /// decision rule holds every binding list to carry one, because the
+    /// binding at `/` sits in every collection and its run is the proof
+    /// of authorization of the entry.
     ///
-    /// **Recovery**: build the entry-authorization lock over a
-    /// transcript that carries two signature checks, or one threshold
-    /// check over two or more signers.
-    #[error(
-        "the event-authorization lock offers only {paths} signer paths, fewer than the required two"
-    )]
-    AuthorizationLockThin {
-        /// the number of signer paths the lock offers
-        paths: usize,
+    /// **Recovery**: stage the binding at `/`, whose lock is the standing
+    /// entry-authorization lock.
+    #[error("the binding list of the entry carries no binding at the root")]
+    MissingRootBinding,
+
+    /// The binding at the root carries a purpose other than
+    /// `EventAuthorization`
+    ///
+    /// The decision rule holds the binding at `/` to the
+    /// `EventAuthorization` purpose, because its run is the proof of
+    /// authorization of the entry.
+    ///
+    /// **Recovery**: build the root binding over a lock of the
+    /// `EventAuthorization` purpose.
+    #[error("the binding at the root carries a purpose other than event-authorization")]
+    RootBindingNotEventAuthorization,
+
+    /// The binding at the root carries no grant in its verifier
+    /// transcript
+    ///
+    /// A grant is a lock whose verifier transcript holds at least one
+    /// combined-signature, detached-signature, threshold, or possession
+    /// check. The decision rule holds the binding at `/` to a grant, so
+    /// every collection of the gate holds one.
+    ///
+    /// **Recovery**: build the root binding over a transcript that
+    /// carries a signature, threshold, or possession check.
+    #[error("the binding at the root carries no grant in its verifier transcript")]
+    RootBindingNotGrant,
+
+    /// The genesis entry carries a root binding other than the genesis
+    /// lock of the VLAD
+    ///
+    /// The genesis lock plays the binding role at `/` of a genesis
+    /// entry: an entry whose root binding carries a foreign lock would
+    /// approve its own installation, because the decision rule of the
+    /// genesis entry reads the genesis lock of the VLAD alone.
+    ///
+    /// **Recovery**: stage the genesis lock that `vlad.message()`
+    /// carries.
+    #[error("the genesis entry carries a root binding other than the genesis lock of the VLAD")]
+    RootNotGenesisLock,
+
+    /// The entry carries no proof the exact-proofs rule requires
+    ///
+    /// The decision rule holds `Entry.proofs` to exactly the proof
+    /// names the runs of the entry require: the `entry` run, the op and
+    /// binding runs of the governing bindings, and the possession proof
+    /// of every key-writing op.
+    ///
+    /// **Recovery**: build the entry with the full set of runs the
+    /// decision rule computes.
+    #[error("the entry carries no proof {name} the decision rule requires")]
+    MissingProof {
+        /// the proof name the entry carries not
+        name: String,
     },
 
-    /// The leaf lock of a key-publishing op carries a foreign purpose
+    /// The entry carries a proof the exact-proofs rule does not require
     ///
-    /// The key-publication rule requires the purpose `KeyPublication` on
-    /// the lock of every key-publishing op.
+    /// The decision rule holds `Entry.proofs` to exactly the proof
+    /// names the runs of the entry require, so a proof outside the set
+    /// rejects, and a stale proof rejects on the same rule.
     ///
-    /// **Recovery**: check that the lock the published node binds was
-    /// built with the `KeyPublication` purpose.
-    #[error("the leaf lock of a key-publishing op carries a purpose other than key-publication")]
-    LeafPurposeNotKeyPublication,
-
-    /// The entry evaluates a lock no carried container resolves
-    ///
-    /// The state binds a content address the entry's locks list fills
-    /// with no container: the entry misses an evaluated lock, an op
-    /// publishes at a node the proposed state binds no lock at, or the
-    /// genesis container of the VLAD does not decode.
-    ///
-    /// **Recovery**: carry the container whose content address the state
-    /// binds, and check the op binds the lock of the container it carries.
-    #[error("the entry evaluates a lock no carried container resolves: {msg}")]
-    MissingEvaluatedLock {
-        /// The rule failure
-        msg: String,
+    /// **Recovery**: build the entry with the full set of runs the
+    /// decision rule computes, and carry no proof of an earlier build.
+    #[error("the entry carries the proof {name} the decision rule does not require")]
+    ExtraProof {
+        /// the proof name the rule does not require
+        name: String,
     },
 
-    /// The entry carries a lock container it does not evaluate
+    /// A `Multikey` value sits outside the `/keys/` prefix
     ///
-    /// The locks rule holds `Entry.locks` to exactly the evaluated locks,
-    /// so a container outside the resolution's set rejects.
+    /// The keys rule holds every published key to the `/keys/` prefix: an
+    /// update whose value decodes as a `Multikey` must put the key under
+    /// `/keys/`, and a key value anywhere else rejects.
     ///
-    /// **Recovery**: remove every container the entry does not evaluate.
-    #[error("the entry carries a lock container it does not evaluate: {msg}")]
-    ExtraEvaluatedLock {
-        /// The rule failure
-        msg: String,
+    /// **Recovery**: put the key at a path under `/keys/`.
+    #[error("the multikey value at {path:?} sits outside the /keys/ prefix")]
+    MultikeyOutsideKeysPath {
+        /// the path of the key outside `/keys/`
+        path: String,
+    },
+
+    /// An update under `/keys/` carries a value that is no public
+    /// `Multikey`
+    ///
+    /// The keys rule holds every update under `/keys/` to a public
+    /// `Multikey` value: a string, a binary value that decodes to no
+    /// `Multikey`, and a nil value all reject on the rule.
+    ///
+    /// **Recovery**: encode the published key as one public `Multikey`.
+    #[error("the update on {path:?} under /keys/ carries a value that is no public multikey")]
+    KeysPathNotMultikey {
+        /// the path of the non-key update
+        path: String,
+    },
+
+    /// A `Multikey` under `/keys/` carries private key material
+    ///
+    /// The keys rule holds the store to public keys alone: a `Multikey`
+    /// whose codec names a private key codec, or whose attributes carry
+    /// private key material, rejects on the rule.
+    ///
+    /// **Recovery**: publish the public key of the pair, and keep the
+    /// private key in the provider.
+    #[error("the multikey at {path:?} carries private key material")]
+    KeysPathPrivateKey {
+        /// the path of the private key
+        path: String,
     },
 }
 

@@ -11,7 +11,6 @@ mod common;
 
 use common::Site;
 use multi_trait::EncodeInto as _;
-use provenance_log::genesis::Genesis;
 use provenance_log::{Entry, Kvp, Log, OneTimePairs};
 use std::sync::{Arc, Barrier};
 
@@ -32,8 +31,7 @@ fn the_log_types_are_send_and_sync() {
 #[test]
 fn the_shared_log_reads_concurrently() {
     let site = Site::new();
-    let Genesis { log, .. } = site.set;
-    let shared = Arc::new(log);
+    let shared = Arc::new(site.log);
     let head = shared.head.clone();
     let expected = Vec::from(&head);
     let barrier = Arc::new(Barrier::new(4));
@@ -72,11 +70,10 @@ fn the_shared_log_reads_concurrently() {
 #[test]
 fn the_cloned_and_shared_entries_match_across_threads() {
     let site = Site::new();
-    let Genesis { genesis_entry, .. } = site.set;
+    let genesis_entry = site.log.entries[&site.log.foot].clone();
     // the clone and the Arc share read the same address and the same
     // canonical wire bytes
-    let cloned = genesis_entry.clone();
-    let shared = Arc::new(cloned);
+    let shared = Arc::new(genesis_entry.clone());
     let wired = genesis_entry.encode_canonical();
     let barrier = Arc::new(Barrier::new(4));
     let readers: Vec<_> = (0..4)
@@ -99,8 +96,7 @@ fn the_cloned_and_shared_entries_match_across_threads() {
 #[test]
 fn the_concurrent_verification_of_one_log_is_deterministic() {
     let site = Site::new();
-    let Genesis { log, .. } = site.set;
-    let shared = Arc::new(log);
+    let shared = Arc::new(site.log);
     let barrier = Arc::new(Barrier::new(4));
     let verifiers: Vec<_> = (0..4)
         .map(|_| {
@@ -132,8 +128,7 @@ fn the_concurrent_verification_of_one_log_is_deterministic() {
 fn the_store_reads_of_one_state_race_safely() {
     let site = Site::new();
     let committed = Arc::new(site.committed);
-    let paths: Arc<Vec<&'static str>> =
-        Arc::new(Vec::from(["/keys/primary", "/keys/recovery", "/entry"]));
+    let paths: Arc<Vec<&'static str>> = Arc::new(Vec::from(["/keys/primary", "/keys/recovery"]));
     let barrier = Arc::new(Barrier::new(4));
     let readers: Vec<_> = (0..4)
         .map(|_| {
@@ -146,7 +141,7 @@ fn the_store_reads_of_one_state_race_safely() {
                 for path in paths.as_ref() {
                     let key: provenance_log::Key =
                         (*path).try_into().expect("the store path parses");
-                    if committed.node(&key).is_some() {
+                    if committed.get_value(&key).is_some() {
                         locks += 1;
                     }
                 }
@@ -157,7 +152,7 @@ fn the_store_reads_of_one_state_race_safely() {
     for reader in readers {
         assert_eq!(
             reader.join().expect("the reader joins"),
-            3,
+            2,
             "every store reader sees every node",
         );
     }

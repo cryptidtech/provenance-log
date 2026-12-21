@@ -52,10 +52,14 @@
 //! the proof commits to. A proof verifies only when its creator built its
 //! own engine over the identical pair.
 
-use multi_mpcith::{Circuit, Gate, Kkw18, KkwParams};
+use multi_key::{AttrId, Multikey};
+use multi_mpcith::{
+    Circuit, Gate, Kkw18, KkwParams, MlKemCircuit, MlKemSuite, SEED_BYTES, evaluate_keygen,
+};
 use multi_proof::provider::MpcithInputs;
 use multi_trait::TryDecodeFrom;
-use multi_util::Varuint;
+use multi_util::{CodecInfo, Varuint};
+use zeroize::Zeroizing;
 
 use super::{Check, ProviderError};
 
@@ -530,6 +534,148 @@ pub(super) fn check_mpcith(inputs: &MpcithInputs<'_>) -> Result<Check, ProviderE
     .map_err(|e| ProviderError::Mpcith(e.to_string()))?;
     let bits = committed_bits(inputs.public_key);
     Ok(if engine.verify(inputs.proof, &bits).is_ok() {
+        Check::pass(None)
+    } else {
+        Check::fail()
+    })
+}
+
+// ===== the KEM proof of possession =====
+
+/// the ML-KEM suite of one ML-KEM key codec
+///
+/// The key-generation circuit suite of the build covers the ML-KEM-768
+/// and ML-KEM-1024 suites over their public and secret key codecs. Every
+/// other registered KEM codec carries no circuit machinery, so its
+/// publication fails closed.
+fn suite_for_kem_codec(codec: multi_codec::Codec) -> Option<MlKemSuite> {
+    match codec {
+        multi_codec::Codec::Mlkem768Pub | multi_codec::Codec::Mlkem768Priv => {
+            Some(MlKemSuite::MlKem768)
+        }
+        multi_codec::Codec::Mlkem1024Pub | multi_codec::Codec::Mlkem1024Priv => {
+            Some(MlKemSuite::MlKem1024)
+        }
+        _ => None,
+    }
+}
+
+/// the proof bytes of one KEM possession proof
+///
+/// The held key's seed pair `d || z` is the witness of the ML-KEM
+/// key-generation circuit, and the published public key is the
+/// statement. The proof binds to the Fiat-Shamir seed of the challenge
+/// and to the committed-relation digest of the statement octets, so a
+/// verify over the same challenge and the same published key accepts
+/// exactly the proof the held seed pair derives.
+///
+/// The engine parameters are the canonical sound set
+/// [`KkwParams::picnic3_l1`], whose proof size stays inside the
+/// container cap of the registered suite.
+///
+/// # Errors
+///
+/// Reports [`ProviderError::PossessionUnsupported`] for a key codec
+/// whose suite the build carries no circuit machinery for, and
+/// [`ProviderError::KeyMaterial`] for a held key whose seed octets miss
+/// the circuit frame or whose derivation misses the published key, and
+/// [`ProviderError::CodecDecode`] for a handle whose public key does
+/// not parse, and [`ProviderError::Mpcith`] for a challenge outside its
+/// 32-octet frame and for every engine rejection.
+pub(super) fn prove_kem_possession(
+    key: &Multikey,
+    key_handle: &[u8],
+    challenge: &[u8],
+) -> Result<Vec<u8>, ProviderError> {
+    let Some(suite) = suite_for_kem_codec(key.codec()) else {
+        return Err(ProviderError::PossessionUnsupported { codec: key.codec() });
+    };
+    // the witness: the seed pair of the held key, exactly 64 octets
+    let Some(seed) = key.attributes.get(&AttrId::KeyData) else {
+        return Err(ProviderError::KeyMaterial(
+            "the held KEM key carries no key data".to_string(),
+        ));
+    };
+    if seed.len() != SEED_BYTES {
+        return Err(ProviderError::KeyMaterial(format!(
+            "the held KEM key's seed carries {} octets, and the key-generation circuit takes {SEED_BYTES}",
+            seed.len()
+        )));
+    }
+    // the statement: the published public key the handle names
+    let public = Multikey::try_from(key_handle)
+        .map_err(|_| ProviderError::CodecDecode("possession public key"))?;
+    let Some(ek) = public.attributes.get(&AttrId::KeyData) else {
+        return Err(ProviderError::KeyMaterial(
+            "the published KEM key carries no key data".to_string(),
+        ));
+    };
+    // the seed pair regenerates the published key: a held key whose
+    // derivation misses the statement is a wrong-key case
+    let circuit = MlKemCircuit::new(suite);
+    let derived = evaluate_keygen(&circuit, seed.as_slice())
+        .map_err(|error| ProviderError::KeyMaterial(error.to_string()))?;
+    if derived.as_slice() != ek.as_slice() {
+        return Err(ProviderError::KeyMaterial(
+            "the held KEM key's derivation does not re-derive the published key".to_string(),
+        ));
+    }
+    // the binding pair: the challenge is the 32-octet FS seed, and the
+    // committed-relation digest rules over the published octets
+    let seed_fs = <[u8; 32]>::try_from(challenge).map_err(|_| {
+        ProviderError::Mpcith("the possession challenge is not 32 octets".to_string())
+    })?;
+    let committed_digest = material_digest(ek.as_slice())?;
+    let engine = Kkw18::new(KkwParams::picnic3_l1(), &circuit, seed_fs, committed_digest)
+        .map_err(|error| ProviderError::Mpcith(error.to_string()))?;
+    let witness = Zeroizing::new(committed_bits(seed.as_slice()));
+    let statement = committed_bits(ek.as_slice());
+    engine
+        .prove(&witness, &statement)
+        .map_err(|error| ProviderError::Mpcith(error.to_string()))
+}
+
+/// the check of one KEM possession proof
+///
+/// The check re-installs the key-generation circuit of the published
+/// key's suite and verifies the proof over the published octets as its
+/// statement, with the challenge as the Fiat-Shamir seed and the
+/// committed-relation digest rule over the published octets as its
+/// binding. A KEM codec whose suite carries no circuit machinery
+/// reports the unsupported error.
+///
+/// # Errors
+///
+/// Reports [`ProviderError::PossessionUnsupported`] for a key codec
+/// whose suite the build carries no circuit machinery for, and
+/// [`ProviderError::Mpcith`] for a challenge outside its 32-octet
+/// frame, for a failed engine install, and for a failed digest build.
+pub(super) fn check_kem_possession(
+    proof: &[u8],
+    challenge: &[u8],
+    public_key: &[u8],
+) -> Result<Check, ProviderError> {
+    let public = Multikey::try_from(public_key)
+        .map_err(|_| ProviderError::CodecDecode("possession public key"))?;
+    let Some(suite) = suite_for_kem_codec(public.codec()) else {
+        return Err(ProviderError::PossessionUnsupported {
+            codec: public.codec(),
+        });
+    };
+    let Some(ek) = public.attributes.get(&AttrId::KeyData) else {
+        return Err(ProviderError::KeyMaterial(
+            "the published KEM key carries no key data".to_string(),
+        ));
+    };
+    let seed_fs = <[u8; 32]>::try_from(challenge).map_err(|_| {
+        ProviderError::Mpcith("the possession challenge is not 32 octets".to_string())
+    })?;
+    let circuit = MlKemCircuit::new(suite);
+    let committed_digest = material_digest(ek.as_slice())?;
+    let engine = Kkw18::new(KkwParams::picnic3_l1(), &circuit, seed_fs, committed_digest)
+        .map_err(|error| ProviderError::Mpcith(error.to_string()))?;
+    let statement = committed_bits(ek.as_slice());
+    Ok(if engine.verify(proof, &statement).is_ok() {
         Check::pass(None)
     } else {
         Check::fail()
