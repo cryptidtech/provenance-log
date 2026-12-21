@@ -373,13 +373,24 @@ pub fn stateful_leaf_index(codec: Codec, ms: &Multisig) -> Result<u64, ProviderE
 ///
 /// The Multisig decodes completely, its framing carries no trailing
 /// bytes, and the decoded object re-encodes to exactly the input bytes,
-/// which rejects every non-canonical framing the decoder tolerates.
+/// which rejects every non-canonical framing the decoder tolerates. The
+/// sealed VBARE message opens through the sealed conversion and re-seals
+/// to exactly the input bytes.
 ///
 /// # Errors
 ///
 /// Reports [`ProviderError::CodecDecode`] for a malformed, trailing, or
 /// non-canonical signature framing.
 pub fn decode_multisig(bytes: &[u8]) -> Result<Multisig, ProviderError> {
+    #[cfg(feature = "vbare")]
+    if crate::wire::is_sealed_header(bytes) {
+        let ms = <Multisig as multi_util::serde::vbare::VbareValue>::open(bytes)
+            .map_err(|_| ProviderError::CodecDecode("signature framing"))?;
+        if <Multisig as multi_util::serde::vbare::VbareValue>::seal(&ms) != bytes {
+            return Err(ProviderError::CodecDecode("signature framing"));
+        }
+        return Ok(ms);
+    }
     let (ms, rest) = Multisig::try_decode_from(bytes)
         .map_err(|_| ProviderError::CodecDecode("signature framing"))?;
     if !rest.is_empty() {
@@ -389,6 +400,23 @@ pub fn decode_multisig(bytes: &[u8]) -> Result<Multisig, ProviderError> {
         return Err(ProviderError::CodecDecode("signature framing"));
     }
     Ok(ms)
+}
+
+/// the wire bytes of one signature object, in the form the build
+/// enables
+///
+/// The `sign` outputs of the provider ride one wire form: the canonical
+/// multiformats sigil frame under the `multiformats` feature, and the
+/// sealed VBARE message under the `vbare` feature.
+pub fn multisig_wire_bytes(ms: &Multisig) -> Vec<u8> {
+    match crate::wire::DEFAULT_WIRE_FORM {
+        #[cfg(feature = "multiformats")]
+        crate::wire::WireForm::Multiformats => Vec::<u8>::from(ms),
+        #[cfg(feature = "vbare")]
+        crate::wire::WireForm::Vbare => {
+            <Multisig as multi_util::serde::vbare::VbareValue>::seal(ms)
+        }
+    }
 }
 
 /// the cryptographic verify of a signature object against a public key

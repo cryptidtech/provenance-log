@@ -73,6 +73,10 @@ pub enum Error {
     /// Multiutil Error
     #[error(transparent)]
     Multiutil(#[from] multi_util::Error),
+    /// Sealed form error
+    #[cfg(feature = "vbare")]
+    #[error(transparent)]
+    Vbare(#[from] multi_util::serde::vbare::WireError),
 
     /// Utf8 error
     #[error(transparent)]

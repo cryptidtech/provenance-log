@@ -107,6 +107,23 @@
     unused_qualifications
 )]
 
+// The `Serialize` and `Deserialize` impls of the wire types do not depend
+// on the wire form, so they need exactly one wire form: a build with
+// `serde` and neither or both of `multiformats` and `vbare` does not
+// compile.
+#[cfg(all(
+    feature = "serde",
+    not(any(feature = "multiformats", feature = "vbare"))
+))]
+compile_error!(
+    "the `serde` feature needs one wire form: enable the `multiformats` or the `vbare` feature"
+);
+
+#[cfg(all(feature = "serde", feature = "multiformats", feature = "vbare"))]
+compile_error!(
+    "the `serde` feature takes one wire form: enable the `multiformats` or the `vbare` feature, not both"
+);
+
 /// Resource limits for security
 pub mod limits {
     /// Maximum number of operations permitted per entry
@@ -133,6 +150,12 @@ pub mod limits {
 
 /// The shared interpreter of the three validation kinds
 pub mod context;
+
+/// The wire form record of the crate's wire types
+pub mod wire;
+
+/// The wire forms and the serde traits of the crate's wire types
+pub mod serde;
 
 /// The instruction set and the engine of the locks of the log
 pub mod engine;

@@ -83,6 +83,11 @@ pub fn ml_dsa_key_of(seed: u8) -> Multikey {
 }
 
 /// the canonical public-key bytes one secret key derives
+///
+/// The bytes ride the wire form of the build: the sealed VBARE message
+/// under the `vbare` feature, and the multiformats frame otherwise, so
+/// every published-key value, key handle, and provider ring key speaks
+/// the same form.
 #[must_use]
 pub fn public_bytes(secret: &Multikey) -> Vec<u8> {
     let public = ViewBuilder::new(secret)
@@ -91,7 +96,7 @@ pub fn public_bytes(secret: &Multikey) -> Vec<u8> {
         .expect("the public key view dispatches")
         .to_public_key()
         .expect("the public key derives");
-    Vec::from(&public)
+    provenance_log::wire::DEFAULT_WIRE_FORM.key_bytes(&public)
 }
 
 /// the multihash of one byte string, over the entry-address codec
@@ -197,7 +202,10 @@ impl Site {
         let root_lock = site_lock(&primary_public);
         let vlad = VladBuilder::default()
             .with_signing_key(&primary)
-            .with_message(&root_lock.encode())
+            .with_message(
+                &provenance_log::wire::vlad_message_bytes(&root_lock)
+                    .expect("the root lock of the fixture wires"),
+            )
             .try_build()
             .expect("the site VLAD builds");
 

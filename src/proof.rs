@@ -12,8 +12,11 @@
 
 use crate::engine::PlogEngine;
 use multi_trait::{EncodeInto, TryDecodeFrom};
+#[cfg(any(feature = "serde", feature = "multiformats"))]
 use serde::de::{Deserializer, Visitor};
+#[cfg(any(feature = "serde", feature = "multiformats"))]
 use serde::ser::Serializer;
+#[cfg(any(feature = "serde", feature = "multiformats"))]
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -101,6 +104,7 @@ impl FromStr for Purpose {
     }
 }
 
+#[cfg(any(feature = "serde", feature = "multiformats"))]
 impl Serialize for Purpose {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
@@ -111,6 +115,7 @@ impl Serialize for Purpose {
     }
 }
 
+#[cfg(any(feature = "serde", feature = "multiformats"))]
 impl<'de> Deserialize<'de> for Purpose {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct PurposeVisitor;
@@ -139,7 +144,15 @@ impl<'de> Deserialize<'de> for Purpose {
             }
         }
 
-        deserializer.deserialize_any(PurposeVisitor)
+        // the readable forms carry names, and the binary forms carry
+        // wire bytes, so the deserializer drives the bytes form without
+        // the self-describing `deserialize_any` the binary formats
+        // cannot serve
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_any(PurposeVisitor)
+        } else {
+            deserializer.deserialize_byte_buf(PurposeVisitor)
+        }
     }
 }
 
@@ -226,6 +239,7 @@ impl FromStr for Family {
     }
 }
 
+#[cfg(any(feature = "serde", feature = "multiformats"))]
 impl Serialize for Family {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
@@ -236,6 +250,7 @@ impl Serialize for Family {
     }
 }
 
+#[cfg(any(feature = "serde", feature = "multiformats"))]
 impl<'de> Deserialize<'de> for Family {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct FamilyVisitor;
@@ -264,7 +279,15 @@ impl<'de> Deserialize<'de> for Family {
             }
         }
 
-        deserializer.deserialize_any(FamilyVisitor)
+        // the readable forms carry names, and the binary forms carry
+        // wire bytes, so the deserializer drives the bytes form without
+        // the self-describing `deserialize_any` the binary formats
+        // cannot serve
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_any(FamilyVisitor)
+        } else {
+            deserializer.deserialize_byte_buf(FamilyVisitor)
+        }
     }
 }
 
@@ -297,7 +320,7 @@ pub type Multiproof = multi_proof::Multiproof<Purpose, Family, PlogEngine>;
 
 #[cfg(test)]
 mod tests {
-    use super::{Family, InvalidTypeError, Multiproof, Purpose};
+    use super::{Family, InvalidTypeError, Purpose};
     use crate::engine::{LockInstruction, PlogEngine};
     use multi_trait::{EncodeInto, TryDecodeFrom};
     use multi_transcript::ValueIndex;
@@ -320,8 +343,9 @@ mod tests {
             LockInstruction::CheckDetachedSignature,
         ])
         .try_build()
+        .map(|container| crate::wire::container_wire(&container))
         .unwrap()
-        .encode()
+        .expect("the container of the test wires")
     }
 
     #[test]
@@ -378,7 +402,7 @@ mod tests {
     #[test]
     fn test_container_wire_carries_purpose_and_family() {
         let bytes = container_wire();
-        let decoded = Multiproof::try_from(bytes.as_slice()).unwrap();
+        let decoded = crate::wire::container_from_wire(bytes.as_slice()).unwrap();
         assert_eq!(decoded.purpose(), &Purpose::EventAuthorization);
         assert_eq!(decoded.family(), &Family::Signature);
         assert_eq!(

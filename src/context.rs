@@ -335,7 +335,14 @@ impl<C> RunCore<'_, C> {
         }
         let index = rest.parse::<usize>().ok()?;
         let op = ops.get(index)?;
-        Some(op.encode_into())
+        // the op bytes ride the wire form of the entry: the
+        // multiformats op frame, or the sealed op message
+        match self.entry.wire_form() {
+            #[cfg(feature = "multiformats")]
+            crate::wire::WireForm::Multiformats => Some(EncodeInto::encode_into(op)),
+            #[cfg(feature = "vbare")]
+            crate::wire::WireForm::Vbare => Some(crate::serde::vbare::op::seal(op)),
+        }
     }
 
     /// the values of the reserved `/locks` folder, by binding path
@@ -361,7 +368,7 @@ impl<C> RunCore<'_, C> {
         bindings
             .iter()
             .find(|binding| binding.path() == &path)
-            .map(|binding| binding.lock().encode())
+            .and_then(|binding| crate::wire::container_wire(binding.lock()).ok())
     }
 
     /// the values of the reserved `/proofs` folder, by proof name
@@ -556,11 +563,12 @@ impl<'a, C> RunCore<'a, C> {
             Some(PublicValue::Bytes(bytes)) => bytes.clone(),
             _ => return Err(EvalError::UnsupportedHash { code: 0 }),
         };
-        let (codec, rest) = Codec::try_decode_from(&sigil_bytes)
+        let (code, rest) = u64::try_decode_from(&sigil_bytes)
             .map_err(|_| EvalError::UnsupportedHash { code: 0 })?;
         if !rest.is_empty() {
             return Err(EvalError::UnsupportedHash { code: 0 });
         }
+        let codec = Codec::try_from(code).map_err(|_| EvalError::UnsupportedHash { code: 0 })?;
         if cfg!(feature = "fips") && codec != SHA2_512_SIGIL {
             return Err(EvalError::UnsupportedHash {
                 code: u64::from(codec),
@@ -960,10 +968,23 @@ impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
                     let public_key = self.pop_bytes(tag)?;
                     let proof = self.pop_bytes(tag)?;
                     let message = self.pop_bytes(tag)?;
-                    // the proof operand is a canonical sigil: the
+                    // the proof operand is a canonical form: the
                     // leading codec varuint names the proof form the
-                    // provider checks the payload through
-                    if Codec::try_decode_from(proof.as_slice()).is_err() {
+                    // provider checks the payload through, and the
+                    // sealed form carries its own canonical header
+                    #[cfg(feature = "vbare")]
+                    let sealed = crate::wire::is_sealed_header(proof.as_slice());
+                    #[cfg(not(feature = "vbare"))]
+                    let sealed = false;
+                    #[cfg(feature = "multiformats")]
+                    if !sealed && Codec::try_decode_from(proof.as_slice()).is_err() {
+                        return Err(EvalError::InvalidOperand { tag });
+                    }
+                    // no build carries the multiformats codec sigil
+                    // decode behind the `vbare` feature alone, where the
+                    // sealed header is the only canonical proof form
+                    #[cfg(not(feature = "multiformats"))]
+                    if !sealed {
                         return Err(EvalError::InvalidOperand { tag });
                     }
                     let check = self
@@ -1041,8 +1062,9 @@ impl<'a, C> GenesisContext<'a, C> {
     /// The `role` selects the transcript of the genesis lock the run
     /// evaluates, and a prover run binds the relative name `signer` to
     /// the key handle it carries. The byte string of the inner Multisig
-    /// of the VLAD binds `/ctx/vlad/multisig`, and the canonical bytes of
-    /// the genesis lock container bind `/ctx/container`.
+    /// of the VLAD binds `/ctx/vlad/multisig`, and the message bytes the
+    /// VLAD carries, which the combined signature checks, bind
+    /// `/ctx/container`.
     ///
     /// # Errors
     ///
@@ -1060,7 +1082,10 @@ impl<'a, C> GenesisContext<'a, C> {
         role: TranscriptRole,
         signer: Option<Vec<u8>>,
     ) -> Result<Self, EvalError> {
-        let container = genesis.encode();
+        let container =
+            crate::wire::vlad_message_bytes(genesis).map_err(|why| EvalError::Provider {
+                source: Box::new(why),
+            })?;
         Ok(Self {
             core: RunCore::new(
                 stack,

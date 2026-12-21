@@ -603,7 +603,7 @@ pub(super) fn prove_kem_possession(
         )));
     }
     // the statement: the published public key the handle names
-    let public = Multikey::try_from(key_handle)
+    let public = crate::serde::decode_multikey(key_handle)
         .map_err(|_| ProviderError::CodecDecode("possession public key"))?;
     let Some(ek) = public.attributes.get(&AttrId::KeyData) else {
         return Err(ProviderError::KeyMaterial(
@@ -655,7 +655,7 @@ pub(super) fn check_kem_possession(
     challenge: &[u8],
     public_key: &[u8],
 ) -> Result<Check, ProviderError> {
-    let public = Multikey::try_from(public_key)
+    let public = crate::serde::decode_multikey(public_key)
         .map_err(|_| ProviderError::CodecDecode("possession public key"))?;
     let Some(suite) = suite_for_kem_codec(public.codec()) else {
         return Err(ProviderError::PossessionUnsupported {

@@ -1,0 +1,18 @@
+# The canonical byte string of a nested value rides as BARE `data`.
+
+# One record of the entry map: the entry link of the map key, and the
+# sealed entry of the map value.
+type LogRecord struct {
+    link: data
+    entry: data
+}
+
+# The log: the version, the VLAD, the foot and head links, and the
+# entries in the canonical key order of the BARE `map` type.
+type Log struct {
+    version: uint
+    vlad: data
+    foot: data
+    head: data
+    entries: list<LogRecord>
+}

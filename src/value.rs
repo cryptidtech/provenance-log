@@ -172,29 +172,77 @@ impl AsRef<[u8]> for Value {
 
 impl From<Value> for Vec<u8> {
     fn from(val: Value) -> Self {
-        let mut v = Vec::default();
-        val.encode_into_buffer(&mut v);
-        v
+        val.frame()
+    }
+}
+
+/// the canonical frame bytes of one value: the id byte, then the
+/// payload envelope of the payload-carrying ids
+///
+/// The frame is the body of the standalone sealed form of the value,
+/// and the payload bytes that ride one update op in both wire forms,
+/// so its bytes are form-free.
+pub(crate) fn value_frame(value: &Value) -> Vec<u8> {
+    let mut frame = Vec::new();
+    // add in the operation
+    u8::from(ValueId::from(value)).encode_into_buffer(&mut frame);
+    match value {
+        Value::Nil => {}
+        Value::Str(s) => {
+            // add in the string
+            s.len().encode_into_buffer(&mut frame);
+            frame.extend_from_slice(s.as_bytes());
+        }
+        Value::Data(b) => {
+            // add in the data
+            b.len().encode_into_buffer(&mut frame);
+            frame.extend_from_slice(b);
+        }
+    }
+    frame
+}
+
+/// the value of one canonical frame, and the bytes after it
+///
+/// The frame is the shared one-frame body of the value: it rides the
+/// update op of every form, and the sealed form carries it behind the
+/// schema version header.
+///
+/// # Errors
+///
+/// Returns the rejections of the value id and the payload envelope.
+pub(crate) fn frame_decode(bytes: &[u8]) -> Result<(Value, &[u8]), Error> {
+    // decode the value id
+    let (id, ptr) = ValueId::try_decode_from(bytes)?;
+    let (v, ptr) = match id {
+        ValueId::Nil => (Value::Nil, ptr),
+        ValueId::Str => {
+            let (s, ptr) = Varbytes::try_decode_from(ptr)?;
+            let s = String::from_utf8(s.to_inner())?;
+            (Value::Str(s), ptr)
+        }
+        ValueId::Data => {
+            let (b, ptr) = Varbytes::try_decode_from(ptr)?;
+            (Value::Data(b.to_inner()), ptr)
+        }
+    };
+    Ok((v, ptr))
+}
+
+impl Value {
+    /// the canonical frame bytes of the value
+    ///
+    /// The frame is the id byte, then for the payload-carrying ids the
+    /// payload length and the payload.
+    pub(crate) fn frame(&self) -> Vec<u8> {
+        value_frame(self)
     }
 }
 
 impl EncodeIntoBuffer for Value {
     fn encode_into_buffer(&self, output: &mut Vec<u8>) {
-        // add in the operation
-        u8::from(ValueId::from(self)).encode_into_buffer(output);
-        match self {
-            Value::Nil => {}
-            Value::Str(s) => {
-                // add in the string
-                s.len().encode_into_buffer(output);
-                output.extend_from_slice(s.as_bytes());
-            }
-            Value::Data(b) => {
-                // add in the data
-                b.len().encode_into_buffer(output);
-                output.extend_from_slice(b);
-            }
-        }
+        let frame = value_frame(self);
+        output.extend_from_slice(&frame);
     }
 }
 
@@ -210,22 +258,25 @@ impl<'a> TryFrom<&'a [u8]> for Value {
 impl<'a> TryDecodeFrom<'a> for Value {
     type Error = Error;
 
+    /// The decoder reads the form of the bytes. The frame of the empty
+    /// string value is exactly the two-byte sealed header, and the body
+    /// behind the header is the frame itself, so the sealed decode of
+    /// those bytes opens the same empty string value both forms write.
+    /// A build with the multiformats form falls through to the frame
+    /// decode when the bytes open no sealed value, and the sealed form
+    /// alone rejects there.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        // decode the value id
-        let (id, ptr) = ValueId::try_decode_from(bytes)?;
-        let (v, ptr) = match id {
-            ValueId::Nil => (Self::Nil, ptr),
-            ValueId::Str => {
-                let (s, ptr) = Varbytes::try_decode_from(ptr)?;
-                let s = String::from_utf8(s.to_inner())?;
-                (Self::Str(s), ptr)
-            }
-            ValueId::Data => {
-                let (b, ptr) = Varbytes::try_decode_from(ptr)?;
-                (Self::Data(b.to_inner()), ptr)
-            }
-        };
-        Ok((v, ptr))
+        #[cfg(feature = "vbare")]
+        if crate::wire::is_sealed_header(bytes) {
+            return match crate::serde::vbare::value::open(bytes) {
+                Ok(value) => Ok((value, &[])),
+                #[cfg(feature = "multiformats")]
+                Err(_) => frame_decode(bytes),
+                #[cfg(not(feature = "multiformats"))]
+                Err(error) => Err(error.into()),
+            };
+        }
+        frame_decode(bytes)
     }
 }
 

@@ -25,7 +25,7 @@
 //! 5. Each collection holds a grant, because the binding at `/` is a
 //!    grant. The check stays explicit in `check_binding_list`.
 //! 6. A grant is a lock whose verifier transcript carries at least one
-//!    signature, threshold, or possession check ([`is_grant`](crate::lock::is_grant)).
+//!    signature, threshold, or possession check ([grant check](crate::lock::is_grant)).
 //! 7. An op that writes a public `Multikey` under `/keys/` needs the
 //!    possession proof `op/<i>/possession`, whose challenge the entry
 //!    body and the op index derive.
@@ -52,8 +52,9 @@ use crate::pairs::Kvp;
 use crate::proof::{Multiproof, Purpose};
 use crate::value::Value;
 use multi_codec::Codec;
-use multi_key::Multikey;
+#[cfg(feature = "multiformats")]
 use multi_sig::Multisig;
+#[cfg(feature = "multiformats")]
 use multi_trait::TryDecodeFrom;
 use multi_util::CodecInfo;
 use multi_vlad::Vlad;
@@ -112,22 +113,50 @@ pub(crate) enum RunAuthority {
 /// Reports [`LogError::VerifyFailed`] for a VLAD wire form that does not
 /// decode into a canonical inner multisig.
 pub(crate) fn vlad_multisig_bytes(vlad_bytes: &[u8]) -> Result<Vec<u8>, crate::Error> {
-    let (_, rest) = Codec::try_decode_from(vlad_bytes)?;
-    let (multisig, tail) =
-        Multisig::try_decode_from(rest).map_err(|why| LogError::VerifyFailed {
-            msg: format!("the VLAD wire form carries no decodable inner multisig: {why}"),
-            seqno: None,
-            entry_link: None,
-        })?;
-    if !tail.is_empty() {
-        return Err(LogError::VerifyFailed {
-            msg: "the VLAD wire form carries bytes after its inner multisig".to_string(),
+    #[cfg(feature = "vbare")]
+    if crate::wire::is_sealed_header(vlad_bytes) {
+        let vlad =
+            <Vlad as multi_util::serde::vbare::VbareValue>::open(vlad_bytes).map_err(|why| {
+                LogError::VerifyFailed {
+                    msg: format!("the VLAD wire form carries no decodable inner multisig: {why}"),
+                    seqno: None,
+                    entry_link: None,
+                }
+            })?;
+        // the sealed body of the VLAD carries the sealed bytes of its
+        // inner multisig, which the genesis lock binds verbatim
+        return Ok(multi_util::serde::vbare::VbareValue::seal(vlad.multisig()));
+    }
+    #[cfg(feature = "multiformats")]
+    {
+        let (_, rest) = Codec::try_decode_from(vlad_bytes)?;
+        let (multisig, tail) =
+            Multisig::try_decode_from(rest).map_err(|why| LogError::VerifyFailed {
+                msg: format!("the VLAD wire form carries no decodable inner multisig: {why}"),
+                seqno: None,
+                entry_link: None,
+            })?;
+        if !tail.is_empty() {
+            return Err(LogError::VerifyFailed {
+                msg: "the VLAD wire form carries bytes after its inner multisig".to_string(),
+                seqno: None,
+                entry_link: None,
+            }
+            .into());
+        }
+        Ok(Vec::from(&multisig))
+    }
+    #[cfg(not(feature = "multiformats"))]
+    {
+        // the sealed build carries the sealed VLAD form alone, whose
+        // sealed header led the first read of this function
+        Err(LogError::VerifyFailed {
+            msg: "the VLAD wire form carries no sealed header".to_string(),
             seqno: None,
             entry_link: None,
         }
-        .into());
+        .into())
     }
-    Ok(Vec::from(&multisig))
 }
 
 /// whether one binding path sits in the collection of one target path
@@ -160,7 +189,7 @@ pub(crate) fn key_publication(op: &Op) -> Option<&Key> {
     let Value::Data(blob) = value else {
         return None;
     };
-    let Ok(key) = Multikey::try_from(blob.as_slice()) else {
+    let Ok(key) = crate::serde::decode_multikey(blob.as_slice()) else {
         return None;
     };
     if is_private_codec(key.codec()) {
@@ -225,7 +254,7 @@ pub(crate) fn check_keys_rule(ops: &[Op]) -> Result<(), crate::Error> {
             }
             continue;
         };
-        let Ok(key) = Multikey::try_from(blob.as_slice()) else {
+        let Ok(key) = crate::serde::decode_multikey(blob.as_slice()) else {
             if under_keys_path(path) {
                 return Err(ProposalError::KeysPathNotMultikey {
                     path: path.to_string(),
@@ -365,7 +394,7 @@ pub(crate) fn check_binding_list(
         return Err(ProposalError::RootBindingNotGrant.into());
     }
     if let Some(genesis) = genesis_lock
-        && lock.encode() != genesis.encode()
+        && lock != genesis
     {
         return Err(ProposalError::RootNotGenesisLock.into());
     }
@@ -470,26 +499,43 @@ pub(crate) fn check_exact_proofs(
 pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<Runs, crate::Error> {
     let authorization = if entry.is_genesis() {
         let vlad_wire = entry.vlad_bytes();
-        let (vlad, tail) =
-            Vlad::try_decode_from(vlad_wire.as_slice()).map_err(|why| LogError::VerifyFailed {
+        let vlad = match crate::wire::DEFAULT_WIRE_FORM {
+            #[cfg(feature = "multiformats")]
+            crate::wire::WireForm::Multiformats => {
+                let (vlad, tail) = Vlad::try_decode_from(vlad_wire.as_slice()).map_err(|why| {
+                    LogError::VerifyFailed {
+                        msg: format!("the genesis entry carries no decodable VLAD: {why}"),
+                        seqno: Some(entry.seqno().as_u64()),
+                        entry_link: Some(entry.address().clone()),
+                    }
+                })?;
+                if !tail.is_empty() {
+                    return Err(LogError::VerifyFailed {
+                        msg: "the genesis entry carries bytes after its VLAD".to_string(),
+                        seqno: Some(entry.seqno().as_u64()),
+                        entry_link: Some(entry.address().clone()),
+                    }
+                    .into());
+                }
+                vlad
+            }
+            #[cfg(feature = "vbare")]
+            crate::wire::WireForm::Vbare => <Vlad as multi_util::serde::vbare::VbareValue>::open(
+                vlad_wire.as_slice(),
+            )
+            .map_err(|why| LogError::VerifyFailed {
                 msg: format!("the genesis entry carries no decodable VLAD: {why}"),
                 seqno: Some(entry.seqno().as_u64()),
                 entry_link: Some(entry.address().clone()),
-            })?;
-        if !tail.is_empty() {
-            return Err(LogError::VerifyFailed {
-                msg: "the genesis entry carries bytes after its VLAD".to_string(),
-                seqno: Some(entry.seqno().as_u64()),
-                entry_link: Some(entry.address().clone()),
-            }
-            .into());
-        }
-        let genesis =
-            Multiproof::try_from(vlad.message()).map_err(|why| LogError::VerifyFailed {
+            })?,
+        };
+        let genesis = crate::wire::container_from_message(vlad.message()).map_err(|why| {
+            LogError::VerifyFailed {
                 msg: format!("the genesis lock of the VLAD does not decode: {why}"),
                 seqno: Some(entry.seqno().as_u64()),
                 entry_link: Some(entry.address().clone()),
-            })?;
+            }
+        })?;
         RunAuthority::Genesis(genesis, vlad_multisig_bytes(&vlad_wire)?)
     } else {
         let root = Key::default();

@@ -20,7 +20,7 @@
 //!   proofs.
 //! - [`Entry::encode_without_proof`] drops one named proof from the
 //!   proofs map. The `/entry` value is this wire with the
-//!   [`ENTRY_PROOF_NAME`](crate::entry::ENTRY_PROOF_NAME) name dropped, so the entry proof commits to
+//!   [`ENTRY_PROOF_NAME`](crate::entry::ENTRY_PROOF_NAME) name is dropped, so the entry proof commits to
 //!   every other proof without committing to itself.
 //! - [`Entry::encode_body`] stops before the proofs section. The
 //!   `/ctx/entry/body` value is this wire.
@@ -37,8 +37,7 @@
 //! other proof.
 
 use crate::error::{EntryError, Error};
-use crate::key::Key;
-use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY, MAX_PROOF_SIZE, MAX_PROOFS_PER_ENTRY};
+use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY};
 use crate::lock::{LockBinding, ProofName};
 use crate::op::Op;
 use crate::pairs::Kvp;
@@ -53,7 +52,9 @@ use multi_codec::Codec;
 use multi_hash::{Builder as MultihashBuilder, Multihash};
 use multi_proof::{Context, CryptoProvider, Stack};
 use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
-use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varbytes};
+#[cfg(feature = "multiformats")]
+use multi_util::Varbytes;
+use multi_util::{BaseEncoded, CodecInfo, EncodingInfo};
 use multi_vlad::Vlad;
 use std::collections::BTreeMap;
 
@@ -83,8 +84,11 @@ pub const ENTRY_PROOF_NAME: &str = "entry";
 ///
 /// The bindings and the proofs of an entry never name keys or handles of
 /// the provider, so a complete entry is public data.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct Entry {
+    /// the wire form of the entry, whose bytes the address, the lock
+    /// containers, and the proof challenges hash
+    pub(crate) form: crate::wire::WireForm,
     /// the entry wire version
     pub(crate) version: Version,
     /// long lived address for this provenance log
@@ -106,6 +110,49 @@ pub struct Entry {
     /// the entry address of the complete canonical wire
     pub(crate) address: Multihash,
 }
+
+/// the multihash one stored link frame carries
+///
+/// The frame bytes of an entry link ride the form of the entry, so the
+/// comparison of two links decodes each frame in the form its entry
+/// carries. The frames of the in-memory entries carry exactly one
+/// multihash, so the decode carries no rejection path.
+#[cfg(any(feature = "multiformats", feature = "vbare"))]
+fn link_of(bytes: &[u8], form: crate::wire::WireForm) -> Option<Multihash> {
+    match form {
+        #[cfg(feature = "multiformats")]
+        crate::wire::WireForm::Multiformats => {
+            let (multihash, rest) = <Multihash as TryDecodeFrom>::try_decode_from(bytes).ok()?;
+            rest.is_empty().then_some(multihash)
+        }
+        #[cfg(feature = "vbare")]
+        crate::wire::WireForm::Vbare => {
+            <Multihash as multi_util::serde::vbare::VbareValue>::open(bytes).ok()
+        }
+    }
+}
+
+impl PartialEq for Entry {
+    /// Equality compares the content of the entry, not the wire records
+    /// of the form: the two links compare through the multihashes their
+    /// frames carry, each in the form its entry carries, and the two
+    /// fields the wire does not carry — the in-memory form record of
+    /// the entry, and the address, whose digest reads the canonical
+    /// bytes of the entry's own form — stay out of the comparison
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.vlad == other.vlad
+            && link_of(&self.prev, self.form).as_ref() == link_of(&other.prev, other.form).as_ref()
+            && link_of(&self.lipmaa, self.form).as_ref()
+                == link_of(&other.lipmaa, other.form).as_ref()
+            && self.seqno == other.seqno
+            && self.ops == other.ops
+            && self.locks == other.locks
+            && self.proofs == other.proofs
+    }
+}
+
+impl Eq for Entry {}
 
 impl CodecInfo for Entry {
     /// Return that we are a ProvenanceEntry object
@@ -163,24 +210,19 @@ impl From<Entry> for Vec<u8> {
 
 impl EncodeIntoBuffer for Entry {
     fn encode_into_buffer(&self, v: &mut Vec<u8>) {
-        self.encode_body_into(v);
-        // add in the number of proofs
-        wire_count(self.proofs.len()).encode_into_buffer(v);
-        // add in the proofs, in ascending name order
-        for (name, proof_bytes) in &self.proofs {
-            wire_count(name.as_str().len()).encode_into_buffer(v);
-            v.extend_from_slice(name.as_str().as_bytes());
-            wire_count(proof_bytes.len()).encode_into_buffer(v);
-            v.extend_from_slice(proof_bytes);
-        }
+        let wire = self.encode_into();
+        v.extend_from_slice(&wire);
     }
 }
 
 impl EncodeInto for Entry {
     fn encode_into(&self) -> Vec<u8> {
-        let mut buffer = Vec::new();
-        self.encode_into_buffer(&mut buffer);
-        buffer
+        match self.form {
+            #[cfg(feature = "multiformats")]
+            crate::wire::WireForm::Multiformats => crate::serde::multiformats::entry::encode(self),
+            #[cfg(feature = "vbare")]
+            crate::wire::WireForm::Vbare => crate::serde::vbare::entry::seal(self),
+        }
     }
 }
 
@@ -196,129 +238,25 @@ impl TryFrom<&[u8]> for Entry {
 impl<'a> TryDecodeFrom<'a> for Entry {
     type Error = Error;
 
+    /// The decoder reads the form of the bytes. Every multiformats
+    /// sigil frame opens with the sigil varuint, whose first byte
+    /// carries the multiformats continuation bit, and every sealed
+    /// message opens with the schema version header, whose bytes carry
+    /// none, so one form's bytes reject in the other form's decoder.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        let total = bytes.len();
-        // decode the sigil
-        let (sigil, ptr) = Codec::try_decode_from(bytes)?;
-        if sigil != SIGIL {
-            return Err(EntryError::MissingSigil.into());
+        #[cfg(feature = "vbare")]
+        if crate::wire::is_sealed_header(bytes) {
+            let entry = crate::serde::vbare::entry::open(bytes)?;
+            return Ok((entry, &[]));
         }
-        // decode the version: the wire of an earlier version carries a
-        // different lock section, so every version outside the current
-        // one rejects closed
-        let (version_raw, ptr) = u64::try_decode_from(ptr)?;
-        let version = Version::new(version_raw);
-        if !version.is_supported() {
-            return Err(EntryError::InvalidVersion(version_raw as usize).into());
+        #[cfg(feature = "multiformats")]
+        {
+            crate::serde::multiformats::entry::parse(bytes)
         }
-        // decode the vlad
-        let (vlad, ptr) = Vlad::try_decode_from(ptr)?;
-        // decode the links and validate their form
-        let (prev, ptr) = Multihash::try_decode_from(ptr)?;
-        let prev = entry_link(&prev)?;
-        let (lipmaa, ptr) = Multihash::try_decode_from(ptr)?;
-        let lipmaa = entry_link(&lipmaa)?;
-        // decode the seqno
-        let (seqno, ptr) = u64::try_decode_from(ptr)?;
-        let seqno = SeqNo::new(seqno);
-        // decode the number of ops and the ops
-        let (num_ops, rest) = u64::try_decode_from(ptr)?;
-        let num_ops = wire_len(num_ops, MAX_OPS_PER_ENTRY)
-            .map_err(|count| EntryError::TooManyOps(count, MAX_OPS_PER_ENTRY))?;
-        let mut ptr = rest;
-        let mut ops = Vec::new();
-        for _ in 0..num_ops {
-            let (op, rest) = Op::try_decode_from(ptr)?;
-            ops.push(op);
-            ptr = rest;
+        #[cfg(not(feature = "multiformats"))]
+        {
+            Err(EntryError::MissingSigil.into())
         }
-        // decode the number of lock bindings and the bindings, in
-        // ascending path order
-        let (num_locks, rest) = u64::try_decode_from(ptr)?;
-        let num_locks = wire_len(num_locks, MAX_LOCKS_PER_ENTRY)
-            .map_err(|count| EntryError::TooManyLocks(count, MAX_LOCKS_PER_ENTRY))?;
-        let mut ptr = rest;
-        let mut locks: Vec<LockBinding> = Vec::new();
-        for _ in 0..num_locks {
-            let (path, rest) = Key::try_decode_from(ptr)?;
-            // the canonical binding list encodes in ascending path order
-            // with one binding per path, so a descent, a repeat, and a
-            // duplicate path all reject
-            if let Some(previous) = locks.last()
-                && &path <= previous.path()
-            {
-                return Err(EntryError::UnsortedBindings.into());
-            }
-            // the frame bounds the container, whose strict decode fills
-            // the slice, and the constructor rejects the reserved paths
-            let (container, rest) = container_of_frame(rest)?;
-            let binding = LockBinding::new(path, container)?;
-            locks.push(binding);
-            ptr = rest;
-        }
-        // decode the number of proofs and the proofs, in ascending name
-        // order
-        let (num_proofs, rest) = u64::try_decode_from(ptr)?;
-        let num_proofs = wire_len(num_proofs, MAX_PROOFS_PER_ENTRY)
-            .map_err(|count| EntryError::TooManyProofs(count, MAX_PROOFS_PER_ENTRY))?;
-        let mut ptr = rest;
-        let mut proofs = BTreeMap::new();
-        let mut previous_name: Option<ProofName> = None;
-        for _ in 0..num_proofs {
-            let (name_bytes, rest) = Varbytes::try_decode_from(ptr)?;
-            let name = String::from_utf8(name_bytes.to_inner())?;
-            // every name is one validated proof-name form
-            let name = ProofName::parse(&name).map_err(|_| EntryError::InvalidProofName)?;
-            // the names encode in ascending name order
-            if let Some(previous) = previous_name.as_ref()
-                && &name <= previous
-            {
-                return Err(EntryError::UnorderedProofs.into());
-            }
-            // the op index and the added binding index name the entry, so
-            // an index outside the entry rejects
-            if let Some(index) = name.op_index()
-                && index >= num_ops
-            {
-                return Err(EntryError::ProofIndexOutOfRange {
-                    name: name.as_str().to_owned(),
-                }
-                .into());
-            }
-            if let Some(index) = name.bind_index()
-                && index >= num_locks
-            {
-                return Err(EntryError::ProofIndexOutOfRange {
-                    name: name.as_str().to_owned(),
-                }
-                .into());
-            }
-            previous_name = Some(name.clone());
-            let (proof_bytes, rest) = Varbytes::try_decode_from(rest)?;
-            let proof_bytes = proof_bytes.to_inner();
-            if proof_bytes.len() > MAX_PROOF_SIZE {
-                return Err(EntryError::ProofTooLarge(proof_bytes.len(), MAX_PROOF_SIZE).into());
-            }
-            proofs.insert(name, proof_bytes);
-            ptr = rest;
-        }
-        // digest the complete consumed span into the entry address
-        let consumed = total - ptr.len();
-        let address = entry_address(&bytes[..consumed])?;
-        Ok((
-            Self {
-                version,
-                vlad,
-                prev,
-                lipmaa,
-                seqno,
-                ops,
-                locks,
-                proofs,
-                address,
-            },
-            ptr,
-        ))
     }
 }
 
@@ -329,7 +267,8 @@ impl<'a> TryDecodeFrom<'a> for Entry {
 ///
 /// Returns the decode error of the container, whose strict decode bounds
 /// its own slice inside the frame.
-fn container_of_frame(bytes: &[u8]) -> Result<(Multiproof, &[u8]), Error> {
+#[cfg(feature = "multiformats")]
+pub(crate) fn container_of_frame(bytes: &[u8]) -> Result<(Multiproof, &[u8]), Error> {
     let (frame, rest) = Varbytes::try_decode_from(bytes)?;
     let inner = frame.to_inner();
     let (lock, _) = Multiproof::try_decode_from(inner.as_slice())?;
@@ -340,12 +279,14 @@ fn container_of_frame(bytes: &[u8]) -> Result<(Multiproof, &[u8]), Error> {
 ///
 /// The counts that enter the wire sit at or under the section caps in
 /// both wire directions, so the fallback never carries a real section.
-fn wire_count(len: usize) -> u64 {
+#[cfg(feature = "multiformats")]
+pub(crate) fn wire_count(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
 /// the section length under one cap, or the count that exceeded it
-fn wire_len(count: u64, cap: usize) -> Result<usize, usize> {
+#[cfg(feature = "multiformats")]
+pub(crate) fn wire_len(count: u64, cap: usize) -> Result<usize, usize> {
     let len = usize::try_from(count).map_err(|_| usize::MAX)?;
     if len > cap {
         return Err(len);
@@ -362,7 +303,7 @@ fn wire_len(count: u64, cap: usize) -> Result<usize, usize> {
 /// # Errors
 ///
 /// Returns the multihash rejection of the builder.
-fn entry_address(canonical: &[u8]) -> Result<Multihash, multi_hash::Error> {
+pub(crate) fn entry_address(canonical: &[u8]) -> Result<Multihash, multi_hash::Error> {
     #[cfg(feature = "fips")]
     {
         let mut builder = MultihashBuilder::new(Codec::Sha2512)?;
@@ -393,30 +334,28 @@ pub fn canonical_address(canonical: &[u8]) -> Result<Multihash, Error> {
 
 /// the entry link form, or a rejection
 ///
-/// A link is either the null link, or the entry address form of
-/// [`ENTRY_ADDRESS_LEN`] bytes. The returned vector holds the framed
-/// multihash bytes the wire carries.
+/// A link is either the null multihash, or the entry address form of
+/// [`ENTRY_ADDRESS_LEN`] wire content bytes. The check reads the
+/// multihash value, whose null form and digest length carry no wire
+/// frame, so the forms of the build validate the same link value.
 ///
 /// # Errors
 ///
-/// Returns [`EntryError::InvalidLink`] for every other byte length.
-fn entry_link(multihash: &Multihash) -> Result<Vec<u8>, EntryError> {
-    let canonical = Vec::from(multihash);
-    if canonical == null_link() || canonical.len() == ENTRY_ADDRESS_LEN {
-        return Ok(canonical);
+/// Returns [`EntryError::InvalidLink`] for every other multihash.
+pub(crate) fn check_link(multihash: &Multihash) -> Result<(), EntryError> {
+    if multihash == &Multihash::default() || multihash.as_ref().len() == ENTRY_ADDRESS_DIGEST_LEN {
+        return Ok(());
     }
-    Err(EntryError::InvalidLink(canonical.len()))
-}
-
-/// the byte form of the null link
-fn null_link() -> Vec<u8> {
-    Vec::from(&Multihash::default())
+    Err(EntryError::InvalidLink(multihash.as_ref().len()))
 }
 
 impl Entry {
     /// the complete canonical wire of the entry, including the proofs
     ///
-    /// The entry address digests these bytes.
+    /// The entry address digests these bytes. The wire of the entry is
+    /// the multiformats form of the entry under the `multiformats`
+    /// feature, and the sealed form under the `vbare` feature; every
+    /// build carries exactly one form for the bytes.
     #[must_use]
     pub fn encode_canonical(&self) -> Vec<u8> {
         self.encode_into()
@@ -429,62 +368,36 @@ impl Entry {
     /// the other proofs without committing to itself.
     #[must_use]
     pub fn encode_without_proof(&self, exclude: Option<&ProofName>) -> Vec<u8> {
-        let mut out = Vec::new();
-        let proofs = self
-            .proofs
-            .iter()
-            .filter(|(name, _)| Some(*name) != exclude);
-        let counts = proofs.clone().count();
-        self.encode_body_into(&mut out);
-        wire_count(counts).encode_into_buffer(&mut out);
-        for (name, proof_bytes) in proofs {
-            wire_count(name.as_str().len()).encode_into_buffer(&mut out);
-            out.extend_from_slice(name.as_str().as_bytes());
-            wire_count(proof_bytes.len()).encode_into_buffer(&mut out);
-            out.extend_from_slice(proof_bytes);
+        match self.form {
+            #[cfg(feature = "multiformats")]
+            crate::wire::WireForm::Multiformats => {
+                crate::serde::multiformats::entry::encode_without_proof(self, exclude)
+            }
+            #[cfg(feature = "vbare")]
+            crate::wire::WireForm::Vbare => {
+                crate::serde::vbare::entry::seal_without_proof(self, exclude)
+            }
         }
-        out
     }
 
-    /// the canonical wire to and including the bindings, with no proofs
-    /// section
+    /// the body fields of the entry, as the active form carries them
     ///
     /// The `/ctx/entry/body` value is this wire. It carries the version,
     /// the VLAD, the links, the sequence number, the operations, and the
-    /// lock bindings.
+    /// lock bindings. The possession challenges derive from these bytes,
+    /// so the challenges hash the bytes of the form.
     #[must_use]
     pub fn encode_body(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        self.encode_body_into(&mut out);
-        out
-    }
-
-    /// the body fields into one buffer
-    fn encode_body_into(&self, out: &mut Vec<u8>) {
-        // add in the entry sigil
-        u64::from(SIGIL).encode_into_buffer(out);
-        // add in the version
-        self.version.as_u64().encode_into_buffer(out);
-        // add in the vlad
-        self.vlad.encode_into_buffer(out);
-        // add in the prev link, the canonical multihash encoding
-        out.extend_from_slice(&self.prev);
-        // add in the lipmaa link, the canonical multihash encoding
-        out.extend_from_slice(&self.lipmaa);
-        // add in the seqno
-        self.seqno.as_u64().encode_into_buffer(out);
-        // add in the number of ops and the ops, in entry order
-        wire_count(self.ops.len()).encode_into_buffer(out);
-        self.ops.iter().for_each(|op| op.encode_into_buffer(out));
-        // add in the number of bindings and the bindings, in ascending
-        // path order
-        wire_count(self.locks.len()).encode_into_buffer(out);
-        self.locks.iter().for_each(|binding| {
-            binding.path().encode_into_buffer(out);
-            let container = binding.lock().encode();
-            wire_count(container.len()).encode_into_buffer(out);
-            out.extend_from_slice(&container);
-        });
+        match self.form {
+            #[cfg(feature = "multiformats")]
+            crate::wire::WireForm::Multiformats => {
+                let mut out = Vec::new();
+                crate::serde::multiformats::entry::encode_body_into(self, &mut out);
+                out
+            }
+            #[cfg(feature = "vbare")]
+            crate::wire::WireForm::Vbare => crate::serde::vbare::entry::body_seal(self),
+        }
     }
 
     /// the version of the entry
@@ -502,7 +415,7 @@ impl Entry {
     /// the canonical byte form of the VLAD of the log
     #[must_use]
     pub fn vlad_bytes(&self) -> Vec<u8> {
-        self.vlad.encode_into()
+        self.form.vlad_bytes(&self.vlad)
     }
 
     /// the wire bytes of the previous link
@@ -561,10 +474,18 @@ impl Entry {
     /// whether the entry is the genesis entry of its log
     ///
     /// The genesis entry carries no previous link and the first sequence
-    /// number.
+    /// number. The previous link rides the frame form of the entry, so
+    /// the null comparison reads the null link of the entry's form.
     #[must_use]
     pub fn is_genesis(&self) -> bool {
-        self.seqno == SeqNo::FIRST && self.prev == null_link()
+        self.seqno == SeqNo::FIRST && self.prev == self.form.null_link()
+    }
+
+    /// the wire form of the entry, whose bytes the address, the lock
+    /// containers, and the proof challenges hash
+    #[must_use]
+    pub fn wire_form(&self) -> crate::wire::WireForm {
+        self.form
     }
 
     /// one staged entry for the runs of the build
@@ -573,6 +494,7 @@ impl Entry {
     /// them, and the build recomputes the address when the entry is
     /// complete.
     pub(crate) fn staged(
+        form: crate::wire::WireForm,
         version: Version,
         vlad: Vlad,
         prev: Vec<u8>,
@@ -582,6 +504,7 @@ impl Entry {
         locks: Vec<LockBinding>,
     ) -> Self {
         Self {
+            form,
             version,
             vlad,
             prev,
@@ -684,6 +607,7 @@ pub struct Builder {
     lipmaa: Option<Multihash>,
     seqno: Option<SeqNo>,
     ops: Vec<Op>,
+    form: crate::wire::WireForm,
 }
 
 impl Builder {
@@ -722,6 +646,16 @@ impl Builder {
     #[must_use]
     pub fn with_lipmaa(mut self, lipmaa: &Multihash) -> Self {
         self.lipmaa = Some(lipmaa.clone());
+        self
+    }
+
+    /// Set the wire form of the built entry
+    ///
+    /// The default form of a build is
+    /// [the default wire form](crate::wire::DEFAULT_WIRE_FORM).
+    #[must_use]
+    pub fn with_wire_form(mut self, form: crate::wire::WireForm) -> Self {
+        self.form = form;
         self
     }
 
@@ -780,8 +714,13 @@ impl Builder {
         }
         let vlad = self.vlad.ok_or(EntryError::MissingVlad)?;
         let seqno = self.seqno.unwrap_or(SeqNo::FIRST);
-        let prev = self.prev.map_or_else(null_link, Vec::from);
-        let lipmaa = self.lipmaa.map_or_else(null_link, Vec::from);
+        let form = self.form;
+        let prev = self
+            .prev
+            .map_or_else(|| form.null_link(), |link| form.link_bytes(&link));
+        let lipmaa = self
+            .lipmaa
+            .map_or_else(|| form.null_link(), |link| form.link_bytes(&link));
         if self.ops.len() > MAX_OPS_PER_ENTRY {
             return Err(EntryError::TooManyOps(self.ops.len(), MAX_OPS_PER_ENTRY).into());
         }
@@ -796,7 +735,16 @@ impl Builder {
         // the canonical binding list: one binding per path, ascending
         let bindings = LockBinding::canonical(inputs.bindings.clone())?;
         // stage the body, with the empty proofs map
-        let mut staged = Entry::staged(version, vlad, prev, lipmaa, seqno, ops.clone(), bindings);
+        let mut staged = Entry::staged(
+            form,
+            version,
+            vlad,
+            prev,
+            lipmaa,
+            seqno,
+            ops.clone(),
+            bindings,
+        );
         // the body the possession challenges derive from never changes
         // after the staging, because the body carries no proof
         let body = staged.encode_body();
@@ -903,9 +851,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "multiformats")]
+    use super::wire_count;
     use super::{
-        BuildInputs, Builder, ENTRY_ADDRESS_LEN, ENTRY_PROOF_NAME, Entry, canonical_address,
-        entry_link, null_link, wire_count,
+        BuildInputs, Builder, ENTRY_ADDRESS_DIGEST_LEN, ENTRY_PROOF_NAME, Entry, canonical_address,
+        check_link,
     };
     use crate::error::Error;
     use crate::key::Key;
@@ -918,7 +868,9 @@ mod tests {
     use multi_codec::Codec;
     use multi_hash::Multihash;
     use multi_proof::{CryptoProvider, MpcithInputs, PublicValue, Verdict};
-    use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
+    use multi_trait::TryDecodeFrom;
+    #[cfg(feature = "multiformats")]
+    use multi_trait::{EncodeInto, EncodeIntoBuffer};
     use multi_vlad::Vlad;
 
     /// the error of the null provider
@@ -1084,6 +1036,7 @@ mod tests {
 
     /// the wire form of one entry the test hand-builds, with the binding
     /// and proof sections the test names
+    #[cfg(feature = "multiformats")]
     fn hand_wire(
         version: u64,
         bindings: &[(&str, Multiproof)],
@@ -1095,8 +1048,9 @@ mod tests {
         version.encode_into_buffer(&mut out);
         // the vlad and the null links
         out.extend(Vlad::default().encode_into());
-        out.extend_from_slice(&null_link());
-        out.extend_from_slice(&null_link());
+        let null = crate::wire::DEFAULT_WIRE_FORM.null_link();
+        out.extend_from_slice(&null);
+        out.extend_from_slice(&null);
         // the seqno and the empty ops
         SeqNo::FIRST.as_u64().encode_into_buffer(&mut out);
         wire_count(0).encode_into_buffer(&mut out);
@@ -1164,6 +1118,9 @@ mod tests {
     }
 
     /// the composable encodings of one entry compose
+    /// the body is a prefix of the canonical wire, and the proofs
+    /// section of the /entry value holds no entry proof
+    #[cfg(feature = "multiformats")]
     #[test]
     fn test_composable_encodings() {
         let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
@@ -1196,11 +1153,13 @@ mod tests {
     #[test]
     fn test_sorted_proofs_encodings() {
         // one staged entry builds its proofs in one insert order...
+        let form = crate::wire::DEFAULT_WIRE_FORM;
         let mut entry = Entry::staged(
+            form,
             Version::CURRENT,
             Vlad::default(),
-            null_link(),
-            null_link(),
+            form.null_link(),
+            form.null_link(),
             SeqNo::FIRST,
             Vec::new(),
             Vec::new(),
@@ -1211,10 +1170,11 @@ mod tests {
         let one = entry.seal().expect("the sealed entry digests");
         // ...and its double builds them in the reverse order
         let mut double = Entry::staged(
+            form,
             Version::CURRENT,
             Vlad::default(),
-            null_link(),
-            null_link(),
+            form.null_link(),
+            form.null_link(),
             SeqNo::FIRST,
             Vec::new(),
             Vec::new(),
@@ -1246,6 +1206,8 @@ mod tests {
     }
 
     /// the wire of the version 5 model rejects an earlier version
+    /// the version 4 wire rejects
+    #[cfg(feature = "multiformats")]
     #[test]
     fn test_version_4_wire_rejects() {
         let wire = hand_wire(4, &[], &[]);
@@ -1261,6 +1223,9 @@ mod tests {
 
     /// the binding list of the wire rejects a descent and a duplicate
     /// path
+    /// the binding list of the wire rejects a descent and a duplicate
+    /// path
+    #[cfg(feature = "multiformats")]
     #[test]
     fn test_unsorted_and_duplicate_bindings_reject() {
         let lock = test_lock();
@@ -1295,6 +1260,8 @@ mod tests {
     }
 
     /// the binding list of the wire rejects a binding on a reserved path
+    /// the binding list of the wire rejects a binding on a reserved path
+    #[cfg(feature = "multiformats")]
     #[test]
     fn test_reserved_binding_path_rejects() {
         let lock = test_lock();
@@ -1312,6 +1279,7 @@ mod tests {
 
     /// the proof names of the wire reject a name outside the proof-name
     /// forms, and an index outside the entry
+    #[cfg(feature = "multiformats")]
     #[test]
     fn test_proof_name_forms_and_ranges_reject() {
         let lock = test_lock();
@@ -1356,6 +1324,7 @@ mod tests {
 
     /// the proofs map of the wire rejects a descent and a repeat in the
     /// name order
+    #[cfg(feature = "multiformats")]
     #[test]
     fn test_unordered_proofs_reject() {
         let lock = test_lock();
@@ -1394,19 +1363,16 @@ mod tests {
     fn test_address_form() {
         let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
         assert_ne!(*entry.address(), Multihash::default());
-        assert_eq!(Vec::from(entry.address()).len(), ENTRY_ADDRESS_LEN);
+        // the address multihash carries the 64-octet digest
+        assert_eq!(entry.address().as_ref().len(), ENTRY_ADDRESS_DIGEST_LEN);
     }
 
     /// the entry link is the null form or the address form
     #[test]
     fn test_entry_link_gates() {
-        let null = null_link();
-        assert_eq!(
-            entry_link(&Multihash::default()).expect("the null link takes"),
-            null
-        );
-        // one blake3-256 multihash carries 34 bytes, neither the null
-        // form nor the 66-byte address form
+        assert!(check_link(&Multihash::default()).is_ok());
+        // one blake3-256 multihash carries 32 digest bytes, neither the
+        // null form nor the 64-octet digest form of the address
         let mut builder =
             multi_hash::Builder::new(Codec::Blake3).expect("blake3 is a hashing codec");
         builder.update([7u8; 32]);
@@ -1414,7 +1380,7 @@ mod tests {
         let short = builder
             .try_build()
             .expect("the blake3-256 multihash builds");
-        assert!(entry_link(&short).is_err());
+        assert!(check_link(&short).is_err());
     }
 
     /// the proof names parse in the five name forms

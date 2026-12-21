@@ -58,17 +58,13 @@ use crate::types::{CheckCount, Pass, Version};
 use multi_base::Base;
 use multi_codec::Codec;
 use multi_hash::Multihash;
-use multi_key::Multikey;
 use multi_proof::Context;
 use multi_proof::provider::CryptoProvider;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, Null, TryDecodeFrom};
-use multi_util::{BaseEncoded, CodecInfo as CodecInfoTrait, EncodingInfo, Varuint};
+use multi_util::{BaseEncoded, CodecInfo as CodecInfoTrait, EncodingInfo};
 use multi_vlad::Vlad;
 use std::collections::BTreeMap;
 use std::fmt as core_fmt;
-
-/// the entry count a log wire may carry, from the crate limits
-const MAX_ENTRIES_PER_LOG: usize = crate::limits::MAX_ENTRIES_PER_LOG;
 
 /// The entry map of a log
 pub type Entries = BTreeMap<Multihash, Entry>;
@@ -120,6 +116,9 @@ pub struct ReportedEntry {
 /// `Log` is `Send + Sync` as all fields are thread-safe.
 #[derive(Clone, Default)]
 pub struct Log {
+    /// The wire form of the log, whose framed bytes the log wire and
+    /// the entry wires of the log carry
+    pub form: crate::wire::WireForm,
     /// The version of this log format
     pub version: Version,
     /// Every log has a vlad identifier
@@ -138,8 +137,9 @@ pub struct Log {
 
 impl PartialEq for Log {
     /// Equality compares the log's encoded content alone: the one-time
-    /// record is site state, and carrying it in the comparison would
-    /// break content equality
+    /// record is site state, and the in-memory form record of the log
+    /// carries none of the content, so carrying either in the
+    /// comparison would break content equality
     fn eq(&self, other: &Self) -> bool {
         self.version == other.version
             && self.vlad == other.vlad
@@ -186,23 +186,16 @@ impl From<Log> for Vec<u8> {
 
 impl EncodeIntoBuffer for Log {
     fn encode_into_buffer(&self, v: &mut Vec<u8>) {
-        // add in the provenance log sigil
-        u64::from(SIGIL).encode_into_buffer(v);
-        // add in the version
-        Varuint(self.version.as_u64()).encode_into_buffer(v);
-        // add in the vlad
-        self.vlad.encode_into_buffer(v);
-        // add in the foot link, the canonical multihash encoding
-        v.extend_from_slice(&Vec::from(&self.foot));
-        // add in the head link, the canonical multihash encoding
-        v.extend_from_slice(&Vec::from(&self.head));
-        // add in the entry count
-        Varuint(self.entries.len()).encode_into_buffer(v);
-        // add in the entries, in the ascending link order of the map
-        self.entries.iter().for_each(|(link, entry)| {
-            v.extend_from_slice(&Vec::from(link));
-            entry.encode_into_buffer(v);
-        });
+        match self.form {
+            #[cfg(feature = "multiformats")]
+            crate::wire::WireForm::Multiformats => {
+                crate::serde::multiformats::log::encode_into_buffer(self, v);
+            }
+            #[cfg(feature = "vbare")]
+            crate::wire::WireForm::Vbare => {
+                v.extend_from_slice(&crate::serde::vbare::log::seal(self));
+            }
+        }
     }
 }
 
@@ -226,59 +219,23 @@ impl<'a> TryFrom<&'a [u8]> for Log {
 impl<'a> TryDecodeFrom<'a> for Log {
     type Error = crate::Error;
 
+    /// The decoder reads the form of the bytes: the sealed header of the
+    /// sealed form, and the sigil varuint of the multiformats form,
+    /// whose first byte carries the continuation bit set.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        // decode the sigil
-        let (sigil, ptr) = Codec::try_decode_from(bytes)?;
-        if sigil != SIGIL {
-            return Err(LogError::MissingSigil.into());
+        #[cfg(feature = "vbare")]
+        if crate::wire::is_sealed_header(bytes) {
+            let log = crate::serde::vbare::log::open(bytes)?;
+            return Ok((log, &[]));
         }
-        // decode the version
-        let (version, ptr) = Varuint::<u64>::try_decode_from(ptr)?;
-        let version = Version::new(version.to_inner());
-        if !version.is_supported() {
-            return Err(LogError::InvalidVersion(version.as_u64() as usize).into());
+        #[cfg(feature = "multiformats")]
+        {
+            crate::serde::multiformats::log::parse(bytes)
         }
-        // decode the vlad, which the log rules hold to a real identifier
-        let (vlad, ptr) = Vlad::try_decode_from(ptr)?;
-        if vlad.is_null() {
-            return Err(LogError::MissingVlad.into());
+        #[cfg(not(feature = "multiformats"))]
+        {
+            Err(LogError::MissingSigil.into())
         }
-        // decode the foot link
-        let (foot, ptr) = Multihash::try_decode_from(ptr)?;
-        // decode the head link
-        let (head, ptr) = Multihash::try_decode_from(ptr)?;
-        // decode the number of entries
-        let (num_entries, ptr) = Varuint::<usize>::try_decode_from(ptr)?;
-        if *num_entries > MAX_ENTRIES_PER_LOG {
-            return Err(LogError::TooManyEntries(*num_entries, MAX_ENTRIES_PER_LOG).into());
-        }
-        // decode the entries
-        let (entries, ptr) = if *num_entries == 0 {
-            (Entries::default(), ptr)
-        } else {
-            let mut entries = Entries::new();
-            let mut p = ptr;
-            for _ in 0..*num_entries {
-                let (link, ptr) = Multihash::try_decode_from(p)?;
-                let (entry, ptr) = Entry::try_decode_from(ptr)?;
-                if entries.insert(link.clone(), entry).is_some() {
-                    return Err(LogError::DuplicateEntry(link).into());
-                }
-                p = ptr;
-            }
-            (entries, p)
-        };
-        Ok((
-            Self {
-                version,
-                vlad,
-                foot,
-                head,
-                entries,
-                consumed_one_time: Vec::new(),
-            },
-            ptr,
-        ))
     }
 }
 
@@ -419,8 +376,9 @@ impl<'a> VerifyIter<'a> {
         }
 
         // the previous link is the exact address of the previous entry,
-        // and the null link at the genesis entry
-        if entry.prev_bytes() != Vec::from(&self.previous_link).as_slice() {
+        // and the null link at the genesis entry, in the wire form of
+        // the entry
+        if entry.prev_bytes() != entry.wire_form().link_bytes(&self.previous_link) {
             return Err(LogError::VerifyFailed {
                 msg: format!(
                     "the previous link of the entry does not match the address of \
@@ -668,14 +626,15 @@ impl<'a> VerifyIter<'a> {
                     .into());
                 }
             };
-            let key =
-                Multikey::try_from(public.as_slice()).map_err(|_| LogError::VerifyFailed {
+            let key = crate::serde::decode_multikey(public.as_slice()).map_err(|_| {
+                LogError::VerifyFailed {
                     msg: format!(
                         "the possession proof {name} names an op whose key does not parse"
                     ),
                     seqno: Some(entry.seqno().as_u64()),
                     entry_link: Some(entry.address().clone()),
-                })?;
+                }
+            })?;
             let challenge = crate::provider::possession_challenge(&body, *index)?;
             let provider = run_provider(Purpose::KeyPublication, &ledger);
             let check = provider
@@ -914,17 +873,13 @@ fn consume_delta(after: &OneTimePairs, before: &OneTimePairs) -> OneTimePairs {
     delta
 }
 
-/// the byte form of the null link
-fn null_link() -> Vec<u8> {
-    Vec::from(&Multihash::default())
-}
-
 /// the lipmaa rules of one entry of a chain, shared by the pass and the
 /// fork candidates
 ///
 /// At a lipmaa position, which the lipmaa hop computation of the crate
 /// alone names, the link names the exact address of its target, and at
 /// a position that is not a lipmaa position the link is the null form.
+/// The links and the null form ride the wire form of the entry.
 ///
 /// # Errors
 ///
@@ -941,7 +896,7 @@ fn check_lipmaa(entry: &Entry, entries: &[(Multihash, &Entry)]) -> Result<(), cr
             .map(|(_, target)| *target);
         match target {
             Some(target) => {
-                if entry.lipmaa_bytes() != Vec::from(target.address()).as_slice() {
+                if entry.lipmaa_bytes() != entry.wire_form().link_bytes(target.address()) {
                     return Err(LogError::InvalidLipmaaLink {
                         seqno: entry.seqno().as_u64(),
                         expected_target: expected.as_u64(),
@@ -962,7 +917,7 @@ fn check_lipmaa(entry: &Entry, entries: &[(Multihash, &Entry)]) -> Result<(), cr
                 .into());
             }
         }
-    } else if entry.lipmaa_bytes() != null_link() {
+    } else if entry.lipmaa_bytes() != entry.wire_form().null_link() {
         return Err(LogError::UnexpectedLipmaaLink {
             seqno: entry.seqno().as_u64(),
         }
@@ -1073,7 +1028,7 @@ fn validate_fork_candidate(
 
     // the previous link is the exact address of that entry, and the
     // null link before the first position
-    if entry.prev_bytes() != Vec::from(&fork.previous_link).as_slice() {
+    if entry.prev_bytes() != entry.wire_form().link_bytes(&fork.previous_link) {
         return Err(LogError::VerifyFailed {
             msg: format!(
                 "the previous link of the entry does not match the address of \
@@ -1190,7 +1145,7 @@ fn build_pass<'a>(
         previous_link: Multihash::default(),
         state: Kvp::new(),
         governing: Vec::new(),
-        vlad_bytes: log.vlad.encode_into(),
+        vlad_bytes: log.form.vlad_bytes(&log.vlad),
         committed_seed: committed_seed.cloned(),
         appended,
         record: OneTimePairs::new(),
@@ -1327,7 +1282,7 @@ impl Log {
         // the state, the record, and the chain fields the fork position
         // fixes
         let fork = fork_state(self, first.seqno().as_u64())?;
-        let vlad_bytes = self.vlad.encode_into();
+        let vlad_bytes = self.form.vlad_bytes(&self.vlad);
         let entries = pass_entries(self);
 
         // the verified candidates, in call order, each over its own
@@ -1412,7 +1367,7 @@ impl Log {
         let seqno = entry.seqno().as_u64();
         let replacement = {
             let fork = fork_state(self, seqno)?;
-            let vlad_bytes = self.vlad.encode_into();
+            let vlad_bytes = self.form.vlad_bytes(&self.vlad);
             let entries = pass_entries(self);
             // the position names an entry of the log, or nothing takes
             // its place
@@ -1506,6 +1461,7 @@ fn replay(
 #[derive(Clone, Debug, Default)]
 pub struct Builder {
     version: Version,
+    form: crate::wire::WireForm,
     vlad: Option<Vlad>,
     foot: Option<Multihash>,
     head: Option<Multihash>,
@@ -1517,6 +1473,13 @@ impl Builder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// set the wire form of the log and its entries
+    #[must_use]
+    pub fn with_wire_form(mut self, form: crate::wire::WireForm) -> Self {
+        self.form = form;
+        self
     }
 
     /// set the vlad identifier
@@ -1589,6 +1552,7 @@ impl Builder {
             )
         };
         Ok(Log {
+            form: self.form,
             version: self.version,
             vlad,
             foot,
@@ -1680,7 +1644,7 @@ mod tests {
                 .expect("the key builder stages")
                 .try_build()
                 .expect("the key mints");
-        let public = Vec::from(
+        let public = crate::wire::DEFAULT_WIRE_FORM.key_bytes(
             &ViewBuilder::new(&primary)
                 .conv()
                 .build()
@@ -1773,7 +1737,10 @@ mod tests {
         // the vlad of the drive, whose message is the root lock
         let vlad = VladBuilder::default()
             .with_signing_key(&primary)
-            .with_message(&governing[0].lock().encode())
+            .with_message(
+                &crate::wire::vlad_message_bytes(governing[0].lock())
+                    .expect("the root lock of the test wires"),
+            )
             .try_build()
             .expect("the VLAD builds");
 

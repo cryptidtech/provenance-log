@@ -54,7 +54,6 @@ use crate::provider::{PlogProvider, SignStateGuard};
 use crate::transcripts::genesis_lock;
 use crate::types::SeqNo;
 use crate::value::Value;
-use multi_hash::Multihash;
 use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
 use multi_vlad::{Builder as VladBuilder, Vlad};
 use rand_core::CryptoRng;
@@ -183,7 +182,7 @@ pub fn run<R: CryptoRng>(
         "identity commit",
         VladBuilder::default()
             .with_signing_key(&ephemeral)
-            .with_message(&genesis_lock.encode())
+            .with_message(&crate::wire::vlad_message_bytes(&genesis_lock)?)
             .try_build_advance(),
     )?;
 
@@ -215,10 +214,11 @@ pub fn run<R: CryptoRng>(
     // over: the committed state is empty, and the ops of the entry
     // publish every name it writes
     let staging = crate::entry::Entry::staged(
+        crate::wire::DEFAULT_WIRE_FORM,
         crate::types::Version::CURRENT,
         vlad.clone(),
-        Vec::from(&Multihash::default()),
-        Vec::from(&Multihash::default()),
+        crate::wire::DEFAULT_WIRE_FORM.null_link(),
+        crate::wire::DEFAULT_WIRE_FORM.null_link(),
         SeqNo::FIRST,
         ops.clone(),
         bindings.clone(),
@@ -243,7 +243,7 @@ pub fn run<R: CryptoRng>(
         if let Ok(public) = public_key(advanced)
             && let Ok(mut map) = persister.lock()
         {
-            map.insert(Vec::from(&public), advanced.clone());
+            map.insert(primary_handle_bytes(&public), advanced.clone());
         }
     });
 
@@ -402,13 +402,21 @@ fn public_key(secret: &Multikey) -> Result<Multikey, multi_key::Error> {
 }
 
 /// the canonical public-key bytes the ops pin and the provers sign under
+///
+/// The ops publish these bytes as one data value: the key bytes of the
+/// default wire form, whose decode accepts the byte form of either
+/// feature.
 fn public_key_bytes(secret: &Multikey) -> Result<Vec<u8>, multi_key::Error> {
-    Ok(Vec::from(public_key(secret)?))
+    Ok(crate::wire::DEFAULT_WIRE_FORM.key_bytes(&public_key(secret)?))
 }
 
 /// the handle bytes of one derived public key
+///
+/// The handle bytes are the key bytes of the default wire form, so the
+/// provider map and the published keys of the ops name every key the
+/// same way.
 fn primary_handle_bytes(public: &Multikey) -> Vec<u8> {
-    Vec::from(public)
+    crate::wire::DEFAULT_WIRE_FORM.key_bytes(public)
 }
 
 /// the key of one ceremony path constant
@@ -530,8 +538,6 @@ mod tests {
     use crate::provider::SignStateGuard;
     use crate::types::{CheckCount, SeqNo, Version};
     use crate::value::Value;
-    use multi_hash::Multihash;
-    use multi_key::Multikey;
 
     /// one ceremony run, fresh material per call
     fn ceremony() -> Result<Genesis, Error> {
@@ -570,10 +576,10 @@ mod tests {
         assert!(genesis.genesis_entry.is_genesis());
         assert_eq!(genesis.genesis_entry.version(), Version::CURRENT);
         let recovery_public = published_bytes(&genesis.genesis_entry, RECOVERY_PATH);
-        Multikey::try_from(recovery_public.as_slice())
+        crate::serde::decode_multikey(recovery_public.as_slice())
             .expect("the published recovery key is a multikey");
         let primary_public = published_bytes(&genesis.genesis_entry, PRIMARY_PATH);
-        Multikey::try_from(primary_public.as_slice())
+        crate::serde::decode_multikey(primary_public.as_slice())
             .expect("the published primary key is a multikey");
 
         // the binding set is the genesis lock at the root alone, and the
@@ -672,12 +678,14 @@ mod tests {
 
         // the tampered entry: the VLAD multisig bytes as the entry proof,
         // resealed over the same body so the address matches the wire
-        let vlad_bytes = Vec::from(genesis.vlad.clone());
+        let form = genesis.genesis_entry.wire_form();
+        let vlad_bytes = genesis.genesis_entry.vlad_bytes();
         let mut tampered = Entry::staged(
+            form,
             Version::CURRENT,
             genesis.vlad.clone(),
-            Vec::from(&Multihash::default()),
-            Vec::from(&Multihash::default()),
+            form.null_link(),
+            form.null_link(),
             SeqNo::FIRST,
             genesis.genesis_entry.ops().to_vec(),
             genesis.genesis_entry.locks().to_vec(),

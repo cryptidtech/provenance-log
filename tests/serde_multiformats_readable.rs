@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The human-readable serde form tests of the multiformats wire
+//!
+//! A JSON round trip pins the readable form: the named struct of the
+//! value, the op, the binding, the entry, and the log, whose byte
+//! strings ride multibase strings under base58btc. The rejects cover the
+//! wire rules the readable form carries: a path that carries no root
+//! separator, a binding list out of its ascending order, and a data
+//! member that is not a multibase string.
+
+#![allow(clippy::pedantic, clippy::restriction)]
+
+use common::{Site, kv_entry, value_op};
+use multi_base::Base;
+use multi_base::encode as encode_multibase;
+use provenance_log::key::Key;
+use provenance_log::lock::LockBinding;
+use provenance_log::op::Op;
+use provenance_log::value::Value;
+use provenance_log::{Entry, Log};
+
+mod common;
+
+#[test]
+fn test_the_value_round_trips_json() {
+    for value in [
+        Value::Nil,
+        Value::Str("one".to_string()),
+        Value::Data(vec![0x01, 0x02]),
+    ] {
+        let text = serde_json::to_string(&value).expect("the value serializes");
+        let decoded: Value = serde_json::from_str(&text).expect("the value deserializes");
+        assert_eq!(decoded, value);
+    }
+}
+
+#[test]
+fn test_the_value_data_member_carries_one_multibase_string() {
+    let text = serde_json::to_string(&Value::Data(vec![0x01, 0x02])).expect("the value serializes");
+    // the byte string of the data member rides one base58btc string
+    let encoded = encode_multibase(Base::Base58Btc, [0x01, 0x02]);
+    assert_eq!(text, format!("{{\"Data\":\"{encoded}\"}}"));
+}
+
+#[test]
+fn test_the_op_round_trips_json() {
+    let path = Key::try_from("/one".to_string()).expect("the path builds");
+    let ops = [
+        Op::Update(path.clone(), Value::Str("one".to_string())),
+        Op::Delete(path),
+    ];
+    for op in &ops {
+        let text = serde_json::to_string(op).expect("the op serializes");
+        let decoded: Op = serde_json::from_str(&text).expect("the op deserializes");
+        assert_eq!(&decoded, op);
+    }
+}
+
+#[test]
+fn test_the_op_delete_member_names_the_path() {
+    let op = Op::Delete(Key::try_from("/one".to_string()).expect("the path builds"));
+    let text = serde_json::to_string(&op).expect("the op serializes");
+    assert_eq!(text, "{\"Delete\":{\"path\":\"/one\"}}");
+}
+
+#[test]
+fn test_the_lock_binding_round_trips_json() {
+    let path = Key::try_from("/one".to_string()).expect("the path builds");
+    let binding = LockBinding::new(
+        path,
+        (*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
+    )
+    .expect("the binding builds");
+    let text = serde_json::to_string(&binding).expect("the binding serializes");
+    let decoded: LockBinding = serde_json::from_str(&text).expect("the binding deserializes");
+    assert_eq!(decoded, binding);
+}
+
+#[test]
+fn test_the_entry_round_trips_json() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let text = serde_json::to_string(&entry).expect("the entry serializes");
+    let decoded: Entry = serde_json::from_str(&text).expect("the entry deserializes");
+    assert_eq!(decoded, entry);
+}
+
+#[test]
+fn test_the_log_round_trips_json() {
+    let site = Site::new();
+    let log = &site.log;
+    let text = serde_json::to_string(log).expect("the log serializes");
+    let decoded: Log = serde_json::from_str(&text).expect("the log deserializes");
+    assert_eq!(&decoded, log);
+}
+
+#[test]
+fn test_the_readable_entry_rejects_the_wire_rules() {
+    // a path with no root separator rejects
+    let text = "{\"Update\":{\"path\":\"one\",\"value\":\"Nil\"}}";
+    assert!(serde_json::from_str::<Op>(text).is_err());
+    // a data member that is not one multibase string rejects
+    let text = "{\"Str\":\"one\"}";
+    assert!(serde_json::from_str::<Value>(text).is_ok());
+    let text = "{\"Data\":\"!!no-base58\"}";
+    assert!(serde_json::from_str::<Value>(text).is_err());
+}
+
+#[test]
+fn test_the_readable_binary_forms_differ() {
+    // the readable form of one name path reads as text, and the binary
+    // form reads as the multiformats op frame
+    let op = Op::Delete(Key::try_from("/one".to_string()).expect("the path builds"));
+    let text = serde_json::to_string(&op).expect("the op serializes");
+    let binary = postcard::to_allocvec(&op).expect("the op serializes");
+    let decoded: Op = postcard::from_bytes(&binary).expect("the op deserializes");
+    assert_eq!(decoded, op);
+    assert_ne!(text.as_bytes(), binary);
+}

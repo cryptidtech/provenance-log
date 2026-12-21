@@ -3,7 +3,7 @@
 //! The name-value store of the log namespace
 //!
 //! The [`Kvp`] carries the names and values of one log: one
-//! [`BTreeMap`](std::collections::BTreeMap) of the [`Key`] paths onto
+//! name-value map ([`BTreeMap`](std::collections::BTreeMap)) of the [`Key`] paths onto
 //! their [`Value`] payloads. The ops of one entry ([`Op::Update`],
 //! [`Op::Delete`]) apply in order, and each applied op records one undo
 //! record on the undo stack of the store, so an entry rewinds to its
@@ -487,6 +487,7 @@ mod tests {
     /// defaults, and the apply of the store reads the ops alone
     fn entry_with_ops(ops: &[Op]) -> Entry {
         Entry {
+            form: crate::wire::DEFAULT_WIRE_FORM,
             version: Version::CURRENT,
             vlad: Vlad::default(),
             prev: Vec::new(),
