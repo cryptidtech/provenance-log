@@ -41,6 +41,7 @@ slow-tests = []
 multiformats = [
     "std",
     "dep:serde",
+    "multi-cid/multiformats",
     "multi-codec/multiformats",
     "multi-hash/multiformats",
     "multi-key/multiformats",
@@ -58,6 +59,7 @@ multiformats = [
 serde = [
     "dep:serde",
     "multiformats",
+    "multi-cid/serde",
     "multi-codec/serde",
     "multi-hash/serde",
     "multi-key/serde",
@@ -72,6 +74,7 @@ serde = [
 # workflow test step.
 std = [
     "multi-base/std",
+    "multi-cid/std",
     "multi-codec/std",
     "multi-hash/std",
     "multi-key/std",
@@ -88,6 +91,7 @@ std = [
 
 [dependencies]
 multi-base = { version = "1.1", default-features = false }
+multi-cid = { version = "0.6", default-features = false }
 multi-codec = { version = "4.1", default-features = false }
 multi-hash = { version = "5.0", default-features = false, features = [
     "blake2",

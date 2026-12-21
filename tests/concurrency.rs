@@ -33,7 +33,7 @@ fn the_shared_log_reads_concurrently() {
     let site = Site::new();
     let shared = Arc::new(site.log);
     let head = shared.head.clone();
-    let expected = Vec::from(&head);
+    let expected = head.encode_into();
     let barrier = Arc::new(Barrier::new(4));
     let readers: Vec<_> = (0..4)
         .map(|_| {
@@ -43,8 +43,10 @@ fn the_shared_log_reads_concurrently() {
                 barrier.wait();
                 // every reader walks the same chain in the same order and
                 // reads the same links and entry bytes
-                let addresses: Vec<Vec<u8>> =
-                    log.iter().map(|entry| Vec::from(entry.address())).collect();
+                let addresses: Vec<Vec<u8>> = log
+                    .iter()
+                    .map(|entry| entry.address().encode_into())
+                    .collect();
                 (addresses, log.encode_into())
             })
         })

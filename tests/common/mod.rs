@@ -12,11 +12,13 @@
 
 #![allow(clippy::missing_docs_in_private_items, dead_code)]
 
+use multi_cid::Cid;
 use multi_codec::Codec;
 use multi_hash::{Builder as MultihashBuilder, Multihash};
 use multi_key::{Multikey, ViewBuilder};
 use multi_proof::provider::CryptoProvider;
 use multi_proof::{Builder as ContainerBuilder, PublicValue};
+use multi_trait::Null as _;
 use multi_transcript::ValueIndex;
 use multi_vlad::{Builder as VladBuilder, Vlad};
 use provenance_log::engine::LockInstruction;
@@ -454,18 +456,18 @@ pub fn next_seqno(log: &Log) -> SeqNo {
 }
 
 /// the link pair of one appended entry: the head link, and the lipmaa
-/// link of a lipmaa position, or the null multihash elsewhere
+/// link of a lipmaa position, or the null CID elsewhere
 #[must_use]
-pub fn links_of(log: &Log, seqno: SeqNo) -> (Multihash, Multihash) {
+pub fn links_of(log: &Log, seqno: SeqNo) -> (Cid, Cid) {
     let prev = log.head.clone();
     let lipmaa = if seqno.is_lipmaa() {
         let target = seqno.lipmaa().as_u64();
         log.entries
             .values()
             .find(|entry| entry.seqno().as_u64() == target)
-            .map_or_else(Multihash::default, |entry| entry.address().clone())
+            .map_or_else(Cid::null, |entry| entry.address().clone())
     } else {
-        Multihash::default()
+        Cid::null()
     };
     (prev, lipmaa)
 }
@@ -485,8 +487,8 @@ pub fn build_entry(
     vlad: &Vlad,
     committed: &Kvp,
     seqno: SeqNo,
-    prev: &Multihash,
-    lipmaa: &Multihash,
+    prev: &Cid,
+    lipmaa: &Cid,
     ops: &[Op],
     inputs: &BuildInputs,
     signer: &mut Signer,

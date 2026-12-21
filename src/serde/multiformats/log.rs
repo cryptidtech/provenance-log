@@ -5,8 +5,8 @@
 //! One multiformats log
 //! is the varuint of the
 //! [the provenance-log-entry codec](multi_codec::Codec::ProvenanceLogEntry)
-//! code, then the version, the VLAD, the framed foot link, the framed
-//! head link, and the entries, in the link order of the map. The
+//! code, then the version, the VLAD, the foot link CID, the
+//! head link CID, and the entries, in the link order of the map. The
 //! framing code of this module is the wire the known-answer vectors
 //! pin, and it moves here out of the core type file untouched.
 
@@ -15,8 +15,8 @@ use crate::error::LogError;
 use crate::limits::MAX_ENTRIES_PER_LOG;
 use crate::log::Entries;
 use crate::types::Version;
+use multi_cid::Cid;
 use multi_codec::Codec;
-use multi_hash::Multihash;
 use multi_trait::Null as _;
 use multi_trait::{EncodeInto as _, EncodeIntoBuffer, TryDecodeFrom};
 use multi_util::Varuint;
@@ -24,7 +24,7 @@ use multi_vlad::Vlad;
 
 /// the complete canonical wire of the log into one buffer
 ///
-/// The links frame per the canonical multihash encoding, and the
+/// The links frame per the canonical CID encoding, and the
 /// entries frame through the canonical entry encoding.
 pub fn encode_into_buffer(log: &crate::log::Log, v: &mut Vec<u8>) {
     // add in the provenance log sigil
@@ -33,15 +33,15 @@ pub fn encode_into_buffer(log: &crate::log::Log, v: &mut Vec<u8>) {
     Varuint(log.version.as_u64()).encode_into_buffer(v);
     // add in the vlad
     v.extend_from_slice(&log.vlad.encode_into());
-    // add in the foot link, the canonical multihash encoding
-    v.extend_from_slice(&crate::wire::link_bytes(&log.foot));
-    // add in the head link, the canonical multihash encoding
-    v.extend_from_slice(&crate::wire::link_bytes(&log.head));
+    // add in the foot link, the canonical CID encoding
+    log.foot.encode_into_buffer(v);
+    // add in the head link, the canonical CID encoding
+    log.head.encode_into_buffer(v);
     // add in the entry count
     Varuint(log.entries.len()).encode_into_buffer(v);
     // add in the entries, in the ascending link order of the map
     log.entries.iter().for_each(|(link, entry)| {
-        v.extend_from_slice(&crate::wire::link_bytes(link));
+        link.encode_into_buffer(v);
         entry.encode_into_buffer(v);
     });
 }
@@ -71,9 +71,9 @@ pub fn parse(bytes: &[u8]) -> Result<(crate::log::Log, &[u8]), crate::Error> {
         return Err(LogError::MissingVlad.into());
     }
     // decode the foot link
-    let (foot, ptr) = Multihash::try_decode_from(ptr)?;
+    let (foot, ptr) = Cid::try_decode_from(ptr)?;
     // decode the head link
-    let (head, ptr) = Multihash::try_decode_from(ptr)?;
+    let (head, ptr) = Cid::try_decode_from(ptr)?;
     // decode the number of entries
     let (num_entries, ptr) = Varuint::<usize>::try_decode_from(ptr)?;
     if *num_entries > MAX_ENTRIES_PER_LOG {
@@ -86,7 +86,7 @@ pub fn parse(bytes: &[u8]) -> Result<(crate::log::Log, &[u8]), crate::Error> {
         let mut entries = Entries::new();
         let mut p = ptr;
         for _ in 0..*num_entries {
-            let (link, ptr) = Multihash::try_decode_from(p)?;
+            let (link, ptr) = Cid::try_decode_from(p)?;
             let (entry, ptr) = Entry::try_decode_from(ptr)?;
             if entries.insert(link.clone(), entry).is_some() {
                 return Err(LogError::DuplicateEntry(link).into());

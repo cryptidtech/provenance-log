@@ -23,10 +23,11 @@
 //! the stateful suite whose two-leaf keys carry the budget instead; see
 //! `examples/genesis.rs`.
 
+use multi_cid::Cid;
 use multi_codec::Codec;
-use multi_hash::Multihash;
 use multi_key::{Builder as KeyBuilder, Multikey, ViewBuilder};
 use multi_proof::{Builder as ContainerBuilder, PublicValue, Reference};
+use multi_trait::Null as _;
 use multi_transcript::ValueIndex;
 use multi_vlad::Builder as VladBuilder;
 use multi_vlad::Vlad;
@@ -83,7 +84,7 @@ fn main() {
     let lipmaa = if seqno.is_lipmaa() {
         site.log.foot.clone()
     } else {
-        Multihash::default()
+        Cid::null()
     };
     let inputs = BuildInputs {
         bindings: rebinding,

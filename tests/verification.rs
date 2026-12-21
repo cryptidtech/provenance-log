@@ -20,10 +20,11 @@ use common::{
     custom_lock, custom_verifier, data_op, links_of, ml_dsa_key_of, next_seqno, public_bytes, push,
     reference, stage_appended_entry, standing_inputs, stateful_key, value_op,
 };
+use multi_cid::Cid;
 use multi_codec::Codec;
-use multi_hash::Multihash;
 use multi_proof::{Builder, Context as _, FullSet, PublicValue, Stack};
 use multi_trait::EncodeInto as _;
+use multi_trait::Null as _;
 use multi_transcript::{Instruction, TranscriptRole, ValueIndex};
 use provenance_log::Log;
 use provenance_log::context::{EntryContext, EvalError, EvalOutcome};
@@ -524,9 +525,9 @@ fn an_appended_entry_links_the_head_and_advances_it() {
     let site = Site::new();
     let seqno = next_seqno(&site.log);
     let links = links_of(&site.log, seqno);
-    let prev_wire = Vec::from(&links.0);
-    let lipmaa_wire = Vec::from(&links.1);
-    let null_wire = Vec::from(&Multihash::default());
+    let prev_wire = links.0.encode_into();
+    let lipmaa_wire = links.1.encode_into();
+    let null_wire = Cid::null().encode_into();
     let governing = vec![site.root_binding.clone()];
     let inputs = standing_inputs(&site.signer, governing.clone(), governing);
     let (entry, _proposed) = build_entry(
@@ -540,13 +541,25 @@ fn an_appended_entry_links_the_head_and_advances_it() {
         &mut site.signer.clone(),
     );
     // the previous link is the head of the log before the append
-    assert_eq!(entry.prev_bytes(), prev_wire.as_slice(), "the head link");
+    assert_eq!(
+        entry.prev().encode_into().as_slice(),
+        prev_wire.as_slice(),
+        "the head link"
+    );
     // the lipmaa link rides the lipmaa position of the sequence number,
     // and stays null elsewhere
     if seqno.is_lipmaa() {
-        assert_eq!(entry.lipmaa_bytes(), lipmaa_wire.as_slice(), "the backlink");
+        assert_eq!(
+            entry.lipmaa().encode_into().as_slice(),
+            lipmaa_wire.as_slice(),
+            "the backlink"
+        );
     } else {
-        assert_eq!(entry.lipmaa_bytes(), null_wire.as_slice(), "the null link");
+        assert_eq!(
+            entry.lipmaa().encode_into().as_slice(),
+            null_wire.as_slice(),
+            "the null link"
+        );
     }
     let mut log = site.log;
     log.try_append(&entry).expect("the entry appends");
@@ -563,8 +576,8 @@ fn the_wire_version_patch_of_one_entry_rejects() {
         &site.vlad,
         &site.committed,
         SeqNo::FIRST,
-        &Multihash::default(),
-        &Multihash::default(),
+        &Cid::null(),
+        &Cid::null(),
         &[],
         &inputs,
         &mut site.signer.clone(),
@@ -668,8 +681,8 @@ fn a_lock_without_a_prover_rejects_the_proof_run() {
     let staging_signer = Signer::new(site.signer.key().clone());
     let rejected = provenance_log::entry::Builder::new()
         .with_vlad(&site.vlad)
-        .with_prev(&Multihash::default())
-        .with_lipmaa(&Multihash::default())
+        .with_prev(&Cid::null())
+        .with_lipmaa(&Cid::null())
         .with_seqno(&SeqNo::FIRST)
         .with_ops(&[])
         .try_build(

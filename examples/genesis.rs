@@ -18,6 +18,7 @@
 
 use multi_base::Base;
 use multi_key::ViewBuilder as KeyViewBuilder;
+use multi_trait::EncodeInto as _;
 use provenance_log::genesis;
 use provenance_log::key::Key;
 use provenance_log::log::ReportedEntry;
@@ -33,24 +34,10 @@ fn main() {
     let set =
         genesis::run(THRESHOLD, SHARE_COUNT, &mut rand_010::rng()).expect("the ceremony runs");
 
-    // the foot: the framed address bytes, whose codec varuint, digest
-    // length varuint, and digest bytes the multiformats module frames
-    // and the other form reproduces by hand under the same framing
-    #[cfg(feature = "multiformats")]
-    let foot_bytes = Vec::from(&set.log.foot);
-    #[cfg(not(feature = "multiformats"))]
-    let foot_bytes = {
-        use multi_trait::EncodeIntoBuffer as _;
-        use multi_util::CodecInfo as _;
-        let digest = set.log.foot.as_ref();
-        let mut bytes = Vec::with_capacity(4 + digest.len());
-        u64::from(set.log.foot.codec()).encode_into_buffer(&mut bytes);
-        u64::try_from(digest.len())
-            .unwrap_or(u64::MAX)
-            .encode_into_buffer(&mut bytes);
-        bytes.extend_from_slice(digest);
-        bytes
-    };
+    // the foot: the multiformats bytes of the genesis entry address
+    // CID, whose version codec varuint, target codec varuint, and
+    // multihash bytes the multiformats module frames
+    let foot_bytes = set.log.foot.encode_into();
 
     // the adoption: the log the site pins carries the VLAD, the genesis
     // entry, the leaf-1 primary state, and the recovery shares

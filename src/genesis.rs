@@ -54,7 +54,9 @@ use crate::provider::{PlogProvider, SignStateGuard};
 use crate::transcripts::genesis_lock;
 use crate::types::SeqNo;
 use crate::value::Value;
+use multi_cid::Cid;
 use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
+use multi_trait::Null as _;
 use multi_vlad::{Builder as VladBuilder, Vlad};
 use rand_core::CryptoRng;
 use std::collections::BTreeMap;
@@ -216,8 +218,8 @@ pub fn run<R: CryptoRng>(
     let staging = crate::entry::Entry::staged(
         crate::types::Version::CURRENT,
         vlad.clone(),
-        crate::wire::null_link(),
-        crate::wire::null_link(),
+        Cid::null(),
+        Cid::null(),
         SeqNo::FIRST,
         ops.clone(),
         bindings.clone(),
@@ -535,6 +537,8 @@ mod tests {
     use crate::provider::SignStateGuard;
     use crate::types::{CheckCount, SeqNo, Version};
     use crate::value::Value;
+    use multi_cid::Cid;
+    use multi_trait::Null as _;
 
     /// one ceremony run, fresh material per call
     fn ceremony() -> Result<Genesis, Error> {
@@ -679,8 +683,8 @@ mod tests {
         let mut tampered = Entry::staged(
             Version::CURRENT,
             genesis.vlad.clone(),
-            crate::wire::null_link(),
-            crate::wire::null_link(),
+            Cid::null(),
+            Cid::null(),
             SeqNo::FIRST,
             genesis.genesis_entry.ops().to_vec(),
             genesis.genesis_entry.locks().to_vec(),

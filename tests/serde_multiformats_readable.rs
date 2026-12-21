@@ -22,6 +22,10 @@ use provenance_log::{Entry, Log};
 
 mod common;
 
+/// the JSON vector of one store-only entry over the null links: the
+/// genesis link CIDs, whose readable form rides the `cid` struct
+const EXPECTED_ENTRY_JSON: &str = r##"{"version":6,"vlad":{"multisig":{"codec":"identity","message":"f00","attributes":[]}},"prev":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"lipmaa":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"seqno":0,"ops":[{"Update":{"path":"/one","value":{"Str":"one"}}}],"locks":[{"path":"/","container":{"purpose":"event-authorization","family":"signature","public_values":[{"bytes":"zL"},{"reference":"/proofs/entry"},{"bytes":"zCSjSaz4"},{"reference":"/entry"},{"bytes":"z3BKX6hjk68ubGCCo6"},{"reference":"/keys/recovery"},{"reference":"/keys/primary"},{"reference":"signer"}],"verifier":"zBWG8w7iLK824QZdWfDLE6xT1AJq","prover":"z8fNdhVVgxKqRiK83"}}],"proofs":{"entry":"zDza"}}"##;
+
 #[test]
 fn test_the_value_round_trips_json() {
     for value in [
@@ -83,6 +87,20 @@ fn test_the_entry_round_trips_json() {
     let text = serde_json::to_string(&entry).expect("the entry serializes");
     let decoded: Entry = serde_json::from_str(&text).expect("the entry deserializes");
     assert_eq!(decoded, entry);
+}
+
+/// the readable JSON vector of one store-only entry
+///
+/// The vector pins the readable form: the version, the VLAD, the
+/// CID-form links, the sequence number, the ops, the bindings, and
+/// the proofs. The links of the genesis fixture are the null CID,
+/// whose readable form is one `cid` struct of the version codec, the
+/// target encoding, and the hash.
+#[test]
+fn test_the_readable_entry_pins_the_json_vector() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let text = serde_json::to_string(&entry).expect("the entry serializes");
+    assert_eq!(text, EXPECTED_ENTRY_JSON);
 }
 
 /// the readable entry rejects an invalid proof name

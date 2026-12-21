@@ -438,7 +438,8 @@ mod tests {
     use crate::op::Op;
     use crate::types::{SeqNo, Version};
     use crate::{Entry, Value};
-    use multi_hash::Multihash;
+    use multi_cid::Cid;
+    use multi_trait::Null as _;
     use multi_util::{Varbytes, Varuint};
     use multi_vlad::Vlad;
     use std::collections::BTreeMap;
@@ -489,13 +490,13 @@ mod tests {
         Entry {
             version: Version::CURRENT,
             vlad: Vlad::default(),
-            prev: Vec::new(),
-            lipmaa: Vec::new(),
+            prev: Cid::null(),
+            lipmaa: Cid::null(),
             seqno: SeqNo::FIRST,
             ops: ops.to_vec(),
             locks: Vec::new(),
             proofs: BTreeMap::new(),
-            address: Multihash::default(),
+            address: Cid::null(),
         }
     }
 

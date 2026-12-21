@@ -296,8 +296,8 @@ impl<C> RunCore<'_, C> {
             }
             "/version" => return Some(self.entry.version().as_u64().encode_into()),
             "/vlad" => return Some(self.entry.vlad_bytes()),
-            "/prev" => return Some(self.entry.prev_bytes().to_vec()),
-            "/lipmaa" => return Some(self.entry.lipmaa_bytes().to_vec()),
+            "/prev" => return Some(self.entry.prev().encode_into()),
+            "/lipmaa" => return Some(self.entry.lipmaa().encode_into()),
             "/seqno" => return Some(self.entry.seqno().as_u64().encode_into()),
             _ => {}
         }

@@ -143,7 +143,7 @@ impl ser::Serialize for LockBinding {
 ///
 /// A human-readable serializer gets the named struct of eight fields.
 /// The VLAD carries its own family serde form, the links carry the
-/// nested multihash forms, the ops and the lock bindings carry their
+/// nested CID forms, the ops and the lock bindings carry their
 /// own serde forms, and the proof bytes of every proof name ride one
 /// multibase string under base58btc. A binary serializer gets the
 /// canonical wire of the entry.
@@ -161,18 +161,12 @@ impl ser::Serialize for Entry {
                     (String::from(name.as_str()), encode_multibase(proof_bytes))
                 })
                 .collect();
-            let prev = crate::wire::parse_link(&self.prev)
-                .map(|(multihash, _rest)| multihash)
-                .map_err(ser::Error::custom)?;
-            let lipmaa = crate::wire::parse_link(&self.lipmaa)
-                .map(|(multihash, _rest)| multihash)
-                .map_err(ser::Error::custom)?;
             let ops: Vec<super::readable::ReadableOp> = self.ops.iter().map(readable_op).collect();
             let mut ss = serializer.serialize_struct("Entry", 8)?;
             ss.serialize_field("version", &self.version.as_u64())?;
             ss.serialize_field("vlad", &self.vlad)?;
-            ss.serialize_field("prev", &prev)?;
-            ss.serialize_field("lipmaa", &lipmaa)?;
+            ss.serialize_field("prev", &self.prev)?;
+            ss.serialize_field("lipmaa", &self.lipmaa)?;
             ss.serialize_field("seqno", &self.seqno.as_u64())?;
             ss.serialize_field("ops", &ops)?;
             ss.serialize_field("locks", &readable_locks(&self.locks))?;
@@ -189,7 +183,7 @@ impl ser::Serialize for Entry {
 ///
 /// A human-readable serializer gets the named struct of five fields.
 /// The entries carry one pair per entry, whose link is the nested
-/// multihash form and whose entry is the nested entry serde form, in
+/// CID form and whose entry is the nested entry serde form, in
 /// the ascending link order of the map. A binary serializer gets the
 /// wire of the log.
 impl ser::Serialize for Log {
@@ -198,11 +192,7 @@ impl ser::Serialize for Log {
         S: ser::Serializer,
     {
         if serializer.is_human_readable() {
-            let entries: Vec<(multi_hash::Multihash, &Entry)> = self
-                .entries
-                .iter()
-                .map(|(link, entry)| (link.clone(), entry))
-                .collect();
+            let entries: Vec<_> = self.entries.iter().collect();
             let mut ss = serializer.serialize_struct("Log", 5)?;
             ss.serialize_field("version", &self.version.as_u64())?;
             ss.serialize_field("vlad", &self.vlad)?;

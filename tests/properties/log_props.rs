@@ -11,7 +11,7 @@
 mod common;
 
 use common::{Site, append_site_entry, value_op};
-use multi_hash::Multihash;
+use multi_cid::Cid;
 use multi_trait::EncodeInto as _;
 use provenance_log::pairs::Kvp;
 use provenance_log::value::Value;
@@ -25,7 +25,7 @@ struct Chain {
     /// the store the genesis entry and the chain ops leave
     committed: Kvp,
     /// the addresses in chain order, the genesis head first
-    links: Vec<Multihash>,
+    links: Vec<Cid>,
 }
 
 /// inserts the string form of one note into the distinct-note set
@@ -107,8 +107,8 @@ fn the_prev_link_walks_the_chain_backwards() {
                 assert!(entry.is_genesis(), "the first entry is the genesis");
             } else {
                 assert_eq!(
-                    entry.prev_bytes(),
-                    Vec::from(&chain.links[position - 1]).as_slice(),
+                    entry.prev(),
+                    &chain.links[position - 1],
                     "the link at {position} walks back",
                 );
             }

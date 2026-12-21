@@ -16,12 +16,12 @@ the lock container each namespace position answers to, the possession
 proofs each published key rides, the binding runs each delegated
 position rides, and the proofs map that carries the evidence those runs
 check, alongside links to its predecessor and its lipmaa ancestors as
-plain multihashes. Lipmaa links provide O(log n) random access to
+CIDs. Lipmaa links provide O(log n) random access to
 historical entries.
 
 ## Features
 
-- Cryptographic verification: each entry is linked via a content-addressed plain multihash, and the replay evaluates every entry's locks as verifier programs over the committed and proposed states.
+- Cryptographic verification: each entry is linked via a content-addressed CID, and the replay evaluates every entry's locks as verifier programs over the committed and proposed states.
 - Programmable authorization: lock containers frame verifier programs through the multi-proof container model.
 - Efficient traversal: Lipmaa links provide O(log n) random access.
 - Virtual key-value store: entries contain operations that modify a virtual key-value store, and the entry's bindings list carries the lock each operation's position answers to.

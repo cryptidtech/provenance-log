@@ -25,10 +25,10 @@
 //! - [`Entry::encode_body`] stops before the proofs section. The
 //!   `/ctx/entry/body` value is this wire.
 //!
-//! The entry address is the 64-octet multihash digest of
+//! The entry address is one CID of the 64-octet multihash digest of
 //! [`Entry::encode_canonical`]. The previous link and the lipmaa link
-//! carry the same address form, and the null link of a genesis entry is
-//! the null multihash.
+//! carry the same CID form, and the null link of a genesis entry is the
+//! null CID.
 //!
 //! The build order of one entry runs at
 //! `Builder::try_build`: the possession proof of each key-writing op,
@@ -48,10 +48,11 @@ use crate::types::{SeqNo, Version};
 use core::cmp::Ordering;
 use core::fmt;
 use multi_base::Base;
+use multi_cid::Cid;
 use multi_codec::Codec;
 use multi_hash::{Builder as MultihashBuilder, Multihash};
 use multi_proof::{Context, CryptoProvider, Stack};
-use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
+use multi_trait::{EncodeInto, EncodeIntoBuffer, Null as _, TryDecodeFrom};
 use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varbytes};
 use multi_vlad::Vlad;
 use std::collections::BTreeMap;
@@ -64,10 +65,6 @@ pub const SIGIL: Codec = Codec::ProvenanceLogEntry;
 
 /// the digest length of the entry address, in octets
 pub const ENTRY_ADDRESS_DIGEST_LEN: usize = 64;
-
-/// the complete byte form of the entry address: the multihash prefix
-/// octets and the digest
-pub const ENTRY_ADDRESS_LEN: usize = 2 + ENTRY_ADDRESS_DIGEST_LEN;
 
 /// the proof name of the entry-authorization proof
 pub const ENTRY_PROOF_NAME: &str = "entry";
@@ -88,11 +85,11 @@ pub struct Entry {
     pub(crate) version: Version,
     /// long lived address for this provenance log
     pub(crate) vlad: Vlad,
-    /// the framed multihash bytes of the previous entry address
-    pub(crate) prev: Vec<u8>,
+    /// the CID of the previous entry address
+    pub(crate) prev: Cid,
     /// lipmaa link provides O(log n) traversal between entries, in the
-    /// framed multihash byte form
-    pub(crate) lipmaa: Vec<u8>,
+    /// CID form
+    pub(crate) lipmaa: Cid,
     /// sequence numbering of entries
     pub(crate) seqno: SeqNo,
     /// operations on the name-value store in this entry
@@ -103,29 +100,19 @@ pub struct Entry {
     /// the proof data of the runs, keyed by one validated proof name
     pub(crate) proofs: BTreeMap<ProofName, Vec<u8>>,
     /// the entry address of the complete canonical wire
-    pub(crate) address: Multihash,
-}
-
-/// the multihash one stored link frame carries
-///
-/// The frame bytes of an entry link ride the multiformats form, and the
-/// frames of the in-memory entries carry exactly one multihash, so the
-/// decode carries no rejection path.
-fn link_of(bytes: &[u8]) -> Option<Multihash> {
-    let (multihash, rest) = <Multihash as TryDecodeFrom>::try_decode_from(bytes).ok()?;
-    rest.is_empty().then_some(multihash)
+    pub(crate) address: Cid,
 }
 
 impl PartialEq for Entry {
     /// Equality compares the content of the entry, not the wire records:
-    /// the two links compare through the multihashes their frames
-    /// carry, and the address, whose digest reads the canonical bytes
-    /// of the entry, stays out of the comparison
+    /// the two links compare as the CIDs the fields carry, and the
+    /// address, whose hash reads the canonical bytes of the entry, stays
+    /// out of the comparison
     fn eq(&self, other: &Self) -> bool {
         self.version == other.version
             && self.vlad == other.vlad
-            && link_of(&self.prev).as_ref() == link_of(&other.prev).as_ref()
-            && link_of(&self.lipmaa).as_ref() == link_of(&other.lipmaa).as_ref()
+            && self.prev == other.prev
+            && self.lipmaa == other.lipmaa
             && self.seqno == other.seqno
             && self.ops == other.ops
             && self.locks == other.locks
@@ -253,11 +240,12 @@ pub(crate) fn wire_len(count: u64, cap: usize) -> Result<usize, usize> {
     Ok(len)
 }
 
-/// the entry address of canonical entry bytes
+/// the entry address digest of canonical entry bytes
 ///
 /// The digest is the 64-octet blake3 output under the default build and
-/// the SHA2-512 digest under the `fips` build, so the address carries the
-/// two multihash prefix octets and a 64-octet digest, 66 bytes in total.
+/// the SHA2-512 digest under the `fips` build, so the address multihash
+/// carries the two multihash prefix octets and a 64-octet digest, 66
+/// bytes in total.
 ///
 /// # Errors
 ///
@@ -278,6 +266,23 @@ pub(crate) fn entry_address(canonical: &[u8]) -> Result<Multihash, multi_hash::E
     }
 }
 
+/// the entry CID of one entry-address multihash
+///
+/// The one canonical constructor of the entry address form: one CID
+/// version one whose target codec is the provenance-log-entry codec and
+/// whose hash is the given multihash.
+///
+/// # Errors
+///
+/// Returns the CID rejection of the builder.
+pub fn entry_cid(multihash: &Multihash) -> Result<Cid, Error> {
+    multi_cid::cid::Builder::new(Codec::Cidv1)
+        .with_target_codec(Codec::ProvenanceLogEntry)
+        .with_hash(multihash)
+        .try_build()
+        .map_err(Error::from)
+}
+
 /// the content address of canonical entry bytes
 ///
 /// The digest covers every field of the entry, including the proofs. The
@@ -286,26 +291,38 @@ pub(crate) fn entry_address(canonical: &[u8]) -> Result<Multihash, multi_hash::E
 ///
 /// # Errors
 ///
-/// Returns the multihash rejection of the builder.
-pub fn canonical_address(canonical: &[u8]) -> Result<Multihash, Error> {
-    Ok(entry_address(canonical)?)
+/// Returns the multihash rejection of the builder, and the CID rejection
+/// of the address form.
+pub fn canonical_address(canonical: &[u8]) -> Result<Cid, Error> {
+    entry_cid(&entry_address(canonical)?)
 }
 
 /// the entry link form, or a rejection
 ///
-/// A link is either the null multihash, or the entry address form of
-/// [`ENTRY_ADDRESS_LEN`] wire content bytes. The check reads the
-/// multihash value, whose null form and digest length carry no wire
-/// frame, so the forms of the build validate the same link value.
+/// A link is either the null CID, or one CID whose version codec is the
+/// version one, whose target codec is the provenance-log-entry codec,
+/// and whose digest carries [`ENTRY_ADDRESS_DIGEST_LEN`] octets. The
+/// null CID of a genesis entry passes first, and every other CID rejects
+/// with the error of the field it fails.
 ///
 /// # Errors
 ///
-/// Returns [`EntryError::InvalidLink`] for every other multihash.
-pub(crate) fn check_link(multihash: &Multihash) -> Result<(), EntryError> {
-    if multihash == &Multihash::default() || multihash.as_ref().len() == ENTRY_ADDRESS_DIGEST_LEN {
+/// Returns [`EntryError::InvalidLinkVersion`], [`EntryError::InvalidLinkTargetCodec`],
+/// or [`EntryError::InvalidLinkDigest`] for the CID field the check rejects.
+pub(crate) fn check_link(cid: &Cid) -> Result<(), EntryError> {
+    if cid.is_null() {
         return Ok(());
     }
-    Err(EntryError::InvalidLink(multihash.as_ref().len()))
+    if cid.codec() != Codec::Cidv1 {
+        return Err(EntryError::InvalidLinkVersion(cid.codec()));
+    }
+    if cid.target_codec != Codec::ProvenanceLogEntry {
+        return Err(EntryError::InvalidLinkTargetCodec(cid.target_codec));
+    }
+    if cid.hash.as_ref().len() != ENTRY_ADDRESS_DIGEST_LEN {
+        return Err(EntryError::InvalidLinkDigest(cid.hash.as_ref().len()));
+    }
+    Ok(())
 }
 
 impl Entry {
@@ -358,17 +375,17 @@ impl Entry {
         self.vlad.encode_into()
     }
 
-    /// the wire bytes of the previous link
+    /// the CID of the previous link
     ///
-    /// The null link of a genesis entry carries the null multihash form.
+    /// The null CID names the genesis link absence.
     #[must_use]
-    pub fn prev_bytes(&self) -> &[u8] {
+    pub const fn prev(&self) -> &Cid {
         &self.prev
     }
 
-    /// the wire bytes of the lipmaa link
+    /// the CID of the lipmaa link
     #[must_use]
-    pub fn lipmaa_bytes(&self) -> &[u8] {
+    pub const fn lipmaa(&self) -> &Cid {
         &self.lipmaa
     }
 
@@ -407,17 +424,17 @@ impl Entry {
 
     /// the entry address of the complete canonical wire
     #[must_use]
-    pub const fn address(&self) -> &Multihash {
+    pub const fn address(&self) -> &Cid {
         &self.address
     }
 
     /// whether the entry is the genesis entry of its log
     ///
     /// The genesis entry carries no previous link and the first sequence
-    /// number, so the null comparison reads the null multihash form.
+    /// number, so the null comparison reads the null CID.
     #[must_use]
     pub fn is_genesis(&self) -> bool {
-        self.seqno == SeqNo::FIRST && self.prev == crate::wire::null_link()
+        self.seqno == SeqNo::FIRST && self.prev.is_null()
     }
 
     /// one staged entry for the runs of the build
@@ -428,8 +445,8 @@ impl Entry {
     pub(crate) fn staged(
         version: Version,
         vlad: Vlad,
-        prev: Vec<u8>,
-        lipmaa: Vec<u8>,
+        prev: Cid,
+        lipmaa: Cid,
         seqno: SeqNo,
         ops: Vec<Op>,
         locks: Vec<LockBinding>,
@@ -443,7 +460,7 @@ impl Entry {
             ops,
             locks,
             proofs: BTreeMap::new(),
-            address: Multihash::default(),
+            address: Cid::null(),
         }
     }
 
@@ -458,7 +475,7 @@ impl Entry {
     /// proofs.
     pub(crate) fn seal(mut self) -> Result<Self, Error> {
         let canonical = self.encode_canonical();
-        self.address = entry_address(&canonical)?;
+        self.address = canonical_address(&canonical)?;
         Ok(self)
     }
 }
@@ -533,8 +550,8 @@ impl fmt::Debug for BuildInputs {
 pub struct Builder {
     version: Option<Version>,
     vlad: Option<Vlad>,
-    prev: Option<Multihash>,
-    lipmaa: Option<Multihash>,
+    prev: Option<Cid>,
+    lipmaa: Option<Cid>,
     seqno: Option<SeqNo>,
     ops: Vec<Op>,
 }
@@ -566,14 +583,14 @@ impl Builder {
 
     /// Set the previous link
     #[must_use]
-    pub fn with_prev(mut self, prev: &Multihash) -> Self {
+    pub fn with_prev(mut self, prev: &Cid) -> Self {
         self.prev = Some(prev.clone());
         self
     }
 
     /// Set the lipmaa link
     #[must_use]
-    pub fn with_lipmaa(mut self, lipmaa: &Multihash) -> Self {
+    pub fn with_lipmaa(mut self, lipmaa: &Cid) -> Self {
         self.lipmaa = Some(lipmaa.clone());
         self
     }
@@ -633,12 +650,8 @@ impl Builder {
         }
         let vlad = self.vlad.ok_or(EntryError::MissingVlad)?;
         let seqno = self.seqno.unwrap_or(SeqNo::FIRST);
-        let prev = self.prev.map_or_else(crate::wire::null_link, |link| {
-            crate::wire::link_bytes(&link)
-        });
-        let lipmaa = self.lipmaa.map_or_else(crate::wire::null_link, |link| {
-            crate::wire::link_bytes(&link)
-        });
+        let prev = self.prev.unwrap_or_else(Cid::null);
+        let lipmaa = self.lipmaa.unwrap_or_else(Cid::null);
         if self.ops.len() > MAX_OPS_PER_ENTRY {
             return Err(EntryError::TooManyOps(self.ops.len(), MAX_OPS_PER_ENTRY).into());
         }
@@ -765,7 +778,7 @@ mod tests {
         BuildInputs, Builder, ENTRY_ADDRESS_DIGEST_LEN, ENTRY_PROOF_NAME, Entry, canonical_address,
         check_link,
     };
-    use crate::error::Error;
+    use crate::error::{EntryError, Error};
     use crate::key::Key;
     use crate::lock::{LockBinding, ProofName};
     use crate::pairs::Kvp;
@@ -773,11 +786,14 @@ mod tests {
     use crate::transcripts::ENTRY_AUTHORIZATION_LOCK;
     use crate::types::{SeqNo, Version};
     use core::fmt;
+    use multi_cid::Cid;
     use multi_codec::Codec;
-    use multi_hash::Multihash;
+    use multi_hash::Builder as MultihashBuilder;
     use multi_proof::{CryptoProvider, MpcithInputs, PublicValue, Verdict};
+    use multi_trait::Null as _;
     use multi_trait::TryDecodeFrom;
     use multi_trait::{EncodeInto, EncodeIntoBuffer};
+    use multi_util::CodecInfo as _;
     use multi_vlad::Vlad;
 
     /// the error of the null provider
@@ -954,7 +970,7 @@ mod tests {
         version.encode_into_buffer(&mut out);
         // the vlad and the null links
         out.extend(Vlad::default().encode_into());
-        let null = crate::wire::null_link();
+        let null: Vec<u8> = Cid::null().encode_into();
         out.extend_from_slice(&null);
         out.extend_from_slice(&null);
         // the seqno and the empty ops
@@ -1061,8 +1077,8 @@ mod tests {
         let mut entry = Entry::staged(
             Version::CURRENT,
             Vlad::default(),
-            crate::wire::null_link(),
-            crate::wire::null_link(),
+            Cid::null(),
+            Cid::null(),
             SeqNo::FIRST,
             Vec::new(),
             Vec::new(),
@@ -1075,8 +1091,8 @@ mod tests {
         let mut double = Entry::staged(
             Version::CURRENT,
             Vlad::default(),
-            crate::wire::null_link(),
-            crate::wire::null_link(),
+            Cid::null(),
+            Cid::null(),
             SeqNo::FIRST,
             Vec::new(),
             Vec::new(),
@@ -1107,17 +1123,14 @@ mod tests {
         );
     }
 
-    /// the wire of the version 5 model rejects an earlier version
+    /// the wire of the current version model rejects an earlier version
     /// the version 4 wire rejects
     #[test]
     fn test_version_4_wire_rejects() {
         let wire = hand_wire(4, &[], &[]);
         let why = Entry::try_from(&wire[..]).expect_err("the version 4 wire rejects");
         assert!(
-            matches!(
-                why,
-                Error::Entry(crate::error::EntryError::InvalidVersion(4))
-            ),
+            matches!(why, Error::Entry(EntryError::InvalidVersion(4))),
             "the version 4 wire rejects: {why:?}"
         );
     }
@@ -1131,30 +1144,24 @@ mod tests {
         let lock = test_lock();
         // one descent, which the ascending order rejects
         let wire = hand_wire(
-            5,
+            6,
             &[("/keys/b", lock.clone()), ("/keys/a", lock.clone())],
             &[],
         );
         let why = Entry::try_from(&wire[..]).expect_err("the descending list rejects");
         assert!(
-            matches!(
-                why,
-                Error::Entry(crate::error::EntryError::UnsortedBindings)
-            ),
+            matches!(why, Error::Entry(EntryError::UnsortedBindings)),
             "the descending list rejects: {why:?}"
         );
         // one repeated path, which the same order check rejects
         let wire = hand_wire(
-            5,
+            6,
             &[("/keys/a", lock.clone()), ("/keys/a", lock.clone())],
             &[],
         );
         let why = Entry::try_from(&wire[..]).expect_err("the repeated path rejects");
         assert!(
-            matches!(
-                why,
-                Error::Entry(crate::error::EntryError::UnsortedBindings)
-            ),
+            matches!(why, Error::Entry(EntryError::UnsortedBindings)),
             "the repeated path rejects: {why:?}"
         );
     }
@@ -1165,11 +1172,9 @@ mod tests {
     fn test_reserved_binding_path_rejects() {
         let lock = test_lock();
         for path in ["/version/one", "/ctx/one", "/ops/0"] {
-            let wire = hand_wire(5, &[(path, lock.clone())], &[]);
+            let wire = hand_wire(6, &[(path, lock.clone())], &[]);
             let why = Entry::try_from(&wire[..]).expect_err("the reserved path rejects");
-            let Error::Entry(crate::error::EntryError::ReservedBindingPath { path: reserved }) =
-                why
-            else {
+            let Error::Entry(EntryError::ReservedBindingPath { path: reserved }) = why else {
                 panic!("the reserved path rejects with its own error: {why:?}");
             };
             assert_eq!(reserved, *path);
@@ -1182,40 +1187,31 @@ mod tests {
     fn test_proof_name_forms_and_ranges_reject() {
         let lock = test_lock();
         // a leading zero names no form
-        let wire = hand_wire(5, &[("/keys/", lock.clone())], &[("bind/01/lock/0", b"")]);
+        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("bind/01/lock/0", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the leading zero rejects");
         assert!(
-            matches!(
-                why,
-                Error::Entry(crate::error::EntryError::InvalidProofName)
-            ),
+            matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the leading zero rejects: {why:?}"
         );
         // an unknown form rejects
-        let wire = hand_wire(5, &[("/keys/", lock.clone())], &[("keys/primary", b"")]);
+        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("keys/primary", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the unknown form rejects");
         assert!(
-            matches!(
-                why,
-                Error::Entry(crate::error::EntryError::InvalidProofName)
-            ),
+            matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the unknown form rejects: {why:?}"
         );
         // a possession name of an op outside the entry rejects
-        let wire = hand_wire(5, &[("/keys/", lock.clone())], &[("op/7/possession", b"")]);
+        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("op/7/possession", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the op index rejects");
-        let Error::Entry(crate::error::EntryError::ProofIndexOutOfRange { name }) = why else {
+        let Error::Entry(EntryError::ProofIndexOutOfRange { name }) = why else {
             panic!("the op index rejects with its own error: {why:?}");
         };
         assert_eq!(name, "op/7/possession");
         // a bind index outside the bindings rejects
-        let wire = hand_wire(5, &[("/keys/", lock.clone())], &[("bind/1/lock/0", b"")]);
+        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("bind/1/lock/0", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the bind index rejects");
         assert!(
-            matches!(
-                why,
-                Error::Entry(crate::error::EntryError::ProofIndexOutOfRange { .. })
-            ),
+            matches!(why, Error::Entry(EntryError::ProofIndexOutOfRange { .. })),
             "the bind index rejects: {why:?}"
         );
     }
@@ -1227,7 +1223,7 @@ mod tests {
         let lock = test_lock();
         // one descent: entry names sort before the bind names
         let wire = hand_wire(
-            5,
+            6,
             &[("/keys/", lock.clone())],
             &[
                 (ProofName::entry().as_str(), b""),
@@ -1236,12 +1232,12 @@ mod tests {
         );
         let why = Entry::try_from(&wire[..]).expect_err("the descending names reject");
         assert!(
-            matches!(why, Error::Entry(crate::error::EntryError::UnorderedProofs)),
+            matches!(why, Error::Entry(EntryError::UnorderedProofs)),
             "the descending names reject: {why:?}"
         );
         // one repeated name rejects on the same order rule
         let wire = hand_wire(
-            5,
+            6,
             &[("/keys/", lock.clone())],
             &[
                 (ProofName::entry().as_str(), b""),
@@ -1250,34 +1246,79 @@ mod tests {
         );
         let why = Entry::try_from(&wire[..]).expect_err("the repeated name rejects");
         assert!(
-            matches!(why, Error::Entry(crate::error::EntryError::UnorderedProofs)),
+            matches!(why, Error::Entry(EntryError::UnorderedProofs)),
             "the repeated name rejects: {why:?}"
         );
     }
 
     /// the address form carries the two prefix octets and the digest
+    /// the address of a built entry is one provenance-log-entry CID
     #[test]
     fn test_address_form() {
         let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
-        assert_ne!(*entry.address(), Multihash::default());
-        // the address multihash carries the 64-octet digest
-        assert_eq!(entry.address().as_ref().len(), ENTRY_ADDRESS_DIGEST_LEN);
+        let address = entry.address();
+        // the address targets the provenance-log-entry codec, whose
+        // multihash carries the 64-octet digest
+        assert_eq!(address.codec(), Codec::Cidv1);
+        assert_eq!(address.target_codec, Codec::ProvenanceLogEntry);
+        assert_eq!(address.hash.as_ref().len(), ENTRY_ADDRESS_DIGEST_LEN);
     }
 
-    /// the entry link is the null form or the address form
+    /// every entry link is the null CID or one address-form CID, and
+    /// each gate rejects on the field it fails
     #[test]
     fn test_entry_link_gates() {
-        assert!(check_link(&Multihash::default()).is_ok());
-        // one blake3-256 multihash carries 32 digest bytes, neither the
-        // null form nor the 64-octet digest form of the address
-        let mut builder =
-            multi_hash::Builder::new(Codec::Blake3).expect("blake3 is a hashing codec");
-        builder.update([7u8; 32]);
-        builder.output_len(32);
-        let short = builder
+        // the null CID of a genesis entry passes
+        assert!(check_link(&Cid::null()).is_ok());
+        // one address-form CID passes
+        let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
+        assert!(check_link(entry.address()).is_ok());
+
+        // one address multihash the test builds
+        let multihash_of = |len: usize| {
+            let mut builder =
+                MultihashBuilder::new(Codec::Blake3).expect("blake3 is a hashing codec");
+            builder.update([7u8; 32]);
+            builder.output_len(len);
+            builder.try_build().expect("the blake3 multihash builds")
+        };
+        // and one address-form CID over it
+        let address = crate::entry::entry_cid(&multihash_of(ENTRY_ADDRESS_DIGEST_LEN))
+            .expect("the address CID builds");
+
+        // one non-CID multihash form decodes as the CIDv0 form, whose
+        // version codec is not the version one
+        let address_bytes = Vec::<u8>::from(&multihash_of(ENTRY_ADDRESS_DIGEST_LEN));
+        let (cidv0, rest) =
+            Cid::try_decode_from(&address_bytes).expect("the multihash frame decodes");
+        assert_eq!(rest, [], "the multihash frame ends the wire");
+        assert!(
+            matches!(check_link(&cidv0), Err(EntryError::InvalidLinkVersion(_))),
+            "the CIDv0 link rejects"
+        );
+
+        // one target codec outside the provenance-log-entry codec
+        // rejects
+        let other = multi_cid::cid::Builder::new(Codec::Cidv1)
+            .with_target_codec(Codec::DagCbor)
+            .with_hash(&multihash_of(ENTRY_ADDRESS_DIGEST_LEN))
             .try_build()
-            .expect("the blake3-256 multihash builds");
-        assert!(check_link(&short).is_err());
+            .expect("the other-target CID builds");
+        assert!(
+            matches!(
+                check_link(&other),
+                Err(EntryError::InvalidLinkTargetCodec(_))
+            ),
+            "the other-target link rejects"
+        );
+
+        // one digest outside the 64-octet address digest rejects
+        let short = crate::entry::entry_cid(&multihash_of(32)).expect("the short CID builds");
+        assert!(
+            matches!(check_link(&short), Err(EntryError::InvalidLinkDigest(32))),
+            "the short digest rejects"
+        );
+        assert!(check_link(&address).is_ok());
     }
 
     /// the proof names parse in the five name forms

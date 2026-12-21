@@ -16,8 +16,9 @@ use common::{
     NullProvider, Site, append_site_entry, build_entry, data_op, delete_op, digest_of, links_of,
     ml_dsa_key_of, next_seqno, public_bytes, site_lock, standing_inputs, value_op,
 };
-use multi_hash::Multihash;
+use multi_cid::Cid;
 use multi_trait::EncodeInto as _;
+use multi_trait::Null as _;
 use multi_vlad::Vlad;
 use provenance_log::Kvp;
 use provenance_log::Log;
@@ -58,7 +59,7 @@ fn the_log_builder_assembles_and_fills_the_links() {
 /// the head link the wire stores for one log, through the codec round
 /// trip
 #[must_use]
-fn replayed_head(log: &Log) -> Multihash {
+fn replayed_head(log: &Log) -> Cid {
     let replayed = Log::try_from(log.encode_into().as_slice()).expect("the log wire decodes");
     replayed.head
 }
@@ -128,7 +129,7 @@ fn the_pass_rejects_a_seqno_gap() {
         &site.committed,
         SeqNo::new(2),
         &site.log.head,
-        &Multihash::default(),
+        &Cid::null(),
         &[],
         &inputs,
         &mut signer_of(&site),
@@ -158,7 +159,7 @@ fn the_pass_rejects_an_entry_of_another_vlad() {
         &other.committed,
         SeqNo::new(1),
         &other.log.head,
-        &Multihash::default(),
+        &Cid::null(),
         &[],
         &foreign_inputs,
         &mut signer_of(&other),
@@ -292,10 +293,7 @@ fn the_fork_model_rides_two_sites_and_plain_paths() {
     let child_genesis_link = child.log.foot.clone();
     let child_genesis = &child.log.entries[&child_genesis_link];
     assert!(child_genesis.is_genesis());
-    assert_eq!(
-        child_genesis.prev_bytes(),
-        Vec::from(&Multihash::default()).as_slice(),
-    );
+    assert_eq!(child_genesis.prev(), &Cid::null());
     assert_ne!(child.vlad.encode_into(), parent.vlad.encode_into());
     // the parent records the fork names over its plain paths
     assert_eq!(
@@ -394,7 +392,7 @@ fn the_links_follow_the_lipmaa_rule() {
     let two = if seqno.is_lipmaa() {
         lipmaa
     } else {
-        Multihash::default()
+        Cid::null()
     };
     let second_bindings = vec![site.root_binding.clone()];
     let second = append_site_entry(
@@ -403,11 +401,7 @@ fn the_links_follow_the_lipmaa_rule() {
         second_bindings,
         Vec::new(),
     );
-    assert_eq!(
-        second.lipmaa_bytes(),
-        Vec::from(&two).as_slice(),
-        "the lipmaa link follows the rule",
-    );
+    assert_eq!(second.lipmaa(), &two, "the lipmaa link follows the rule");
     let count = site
         .log
         .verify()

@@ -40,32 +40,32 @@ use std::sync::Mutex;
 
 // >>> begin auto constant ea_challenge
 
-const EA_CHALLENGE: &str = "04849edc5f000782e8b221143779c16411c5cd2487d4fc6fb348f450f1d8d44ba9d1d1712b864e0629c8c026325f64ee74cf27bc614ebf276dbf8fd3f2478bae";
+const EA_CHALLENGE: &str = "81fe532b27c904396455abe1d6944a91b8ebf68d05b748c2007959676bd8ae58d398fe39ef26a5c221a16738d005e7b2737128b879c4ecc1057048015273219c";
 // <<< end auto constant ea_challenge
 
 // >>> begin auto constant ea_challenge_fips
 
-const EA_CHALLENGE_FIPS: &str = "04849edc5f000782e8b221143779c16411c5cd2487d4fc6fb348f450f1d8d44ba9d1d1712b864e0629c8c026325f64ee74cf27bc614ebf276dbf8fd3f2478bae";
+const EA_CHALLENGE_FIPS: &str = "81fe532b27c904396455abe1d6944a91b8ebf68d05b748c2007959676bd8ae58d398fe39ef26a5c221a16738d005e7b2737128b879c4ecc1057048015273219c";
 // <<< end auto constant ea_challenge_fips
 
 // >>> begin auto constant key_challenge
 
-const KEY_CHALLENGE: &str = "d61de4f8bbf20c1e7cffcf68d102e8af1df7a177bb720380cc3e9f836d18fe38";
+const KEY_CHALLENGE: &str = "e55128185455b92b29362ee1cfd1d6826423bd5dba9cf1498e9f4af6111dc479";
 // <<< end auto constant key_challenge
 
 // >>> begin auto constant key_challenge_fips
 
-const KEY_CHALLENGE_FIPS: &str = "d61de4f8bbf20c1e7cffcf68d102e8af1df7a177bb720380cc3e9f836d18fe38";
+const KEY_CHALLENGE_FIPS: &str = "e55128185455b92b29362ee1cfd1d6826423bd5dba9cf1498e9f4af6111dc479";
 // <<< end auto constant key_challenge_fips
 
 // >>> begin auto constant genesis_challenge
 
-const GENESIS_CHALLENGE: &str = "5f9f1294b228f053edf4ee4c58ede4402549e7bf82ca6e62141d7034a93d57476f0e2127e3313cdd56eb6dd396a463450bd923c14944a312810751eeac2c1844";
+const GENESIS_CHALLENGE: &str = "78bae4cd7680b97dee6b6a5dccd1da5daab09c1237c1a337237fe8349ea1c82f0d59d086ee97f7da341cd303f9536ac090850b5c7b9be3096449aa92e89c5bbe";
 // <<< end auto constant genesis_challenge
 
 // >>> begin auto constant genesis_challenge_fips
 
-const GENESIS_CHALLENGE_FIPS: &str = "5f9f1294b228f053edf4ee4c58ede4402549e7bf82ca6e62141d7034a93d57476f0e2127e3313cdd56eb6dd396a463450bd923c14944a312810751eeac2c1844";
+const GENESIS_CHALLENGE_FIPS: &str = "78bae4cd7680b97dee6b6a5dccd1da5daab09c1237c1a337237fe8349ea1c82f0d59d086ee97f7da341cd303f9536ac090850b5c7b9be3096449aa92e89c5bbe";
 // <<< end auto constant genesis_challenge_fips
 
 // >>> begin auto constant genesis_lock_wire

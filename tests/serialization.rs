@@ -14,18 +14,17 @@ mod common;
 
 use common::{Site, append_site_entry, build_entry, data_op, next_seqno, push, value_op};
 use multi_codec::Codec;
-use multi_hash::Multihash;
 use multi_proof::{Builder, FullSet, PublicValue};
 use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _};
 use multi_transcript::{Instruction, ValueIndex};
 use multi_util::{CodecInfo as _, EncodingInfo as _};
 use provenance_log::Key;
 use provenance_log::engine::LockInstruction;
-use provenance_log::entry::{ENTRY_ADDRESS_LEN, canonical_address};
-use provenance_log::error::Error;
+use provenance_log::entry::{ENTRY_ADDRESS_DIGEST_LEN, canonical_address};
+use provenance_log::error::{Error, LogError};
 use provenance_log::lock::ProofName;
 use provenance_log::proof::{Family, Multiproof, Purpose};
-use provenance_log::types::SeqNo;
+use provenance_log::types::{SeqNo, Version};
 use provenance_log::value::Value;
 use provenance_log::{Entry, Log, OneTimePairs, PlogEngine};
 use std::collections::BTreeSet;
@@ -60,11 +59,15 @@ fn the_entry_address_digests_its_canonical_bytes() {
         *genesis_entry.address(),
         "the address digests the wire"
     );
-    // the address multihash carries the fixed entry digest length
+    // the address CID carries the Cidv1 version codec, the
+    // provenance-log-entry target codec, and the fixed entry digest
+    // length
+    assert_eq!(address.codec(), Codec::Cidv1);
+    assert_eq!(address.target_codec, Codec::ProvenanceLogEntry);
     assert_eq!(
-        Vec::from(&address).len(),
-        ENTRY_ADDRESS_LEN,
-        "the address rides its framed length",
+        address.hash.as_ref().len(),
+        ENTRY_ADDRESS_DIGEST_LEN,
+        "the address rides its digest form",
     );
     // the same wire digests stably, and a different entry digests
     // differently
@@ -159,12 +162,11 @@ fn the_prev_link_frame_recovers_the_multihash() {
         &inputs,
         &mut site.signer,
     );
-    // the framed prev link of an appended entry names the genesis
-    // address, and the multihash decode recovers it
-    let prev = Multihash::try_from(entry.prev_bytes()).expect("the prev link recovers");
+    // the CID prev link of an appended entry names the genesis
+    // address, and the CID decode recovers it
     assert_eq!(
-        prev,
-        *genesis_entry.address(),
+        entry.prev(),
+        genesis_entry.address(),
         "the prev link names the genesis"
     );
 }
@@ -413,5 +415,31 @@ fn an_entry_carrying_an_out_of_set_lock_does_not_decode() {
             )))
         ),
         "the carried out-of-set lock rejects the entry decode: {decoded:?}",
+    );
+}
+
+#[test]
+fn the_wire_rejects_a_duplicate_entry_cid() {
+    let site = Site::new();
+    let log = &site.log;
+    let entry_wire = log.entries[&log.foot].encode_canonical();
+    // one hand-framed log wire that carries the genesis entry under one
+    // link twice: the map of the log carries one entry per CID, so the
+    // duplicate link rejects at decode
+    let mut wire = Vec::new();
+    u64::from(Codec::ProvenanceLogEntry).encode_into_buffer(&mut wire);
+    Version::CURRENT.as_u64().encode_into_buffer(&mut wire);
+    wire.extend_from_slice(&log.vlad.encode_into());
+    log.foot.encode_into_buffer(&mut wire);
+    log.head.encode_into_buffer(&mut wire);
+    2_u64.encode_into_buffer(&mut wire);
+    for _ in 0..2 {
+        log.foot.encode_into_buffer(&mut wire);
+        wire.extend_from_slice(&entry_wire);
+    }
+    let rejected = Log::try_from(wire.as_slice());
+    assert!(
+        matches!(rejected, Err(Error::Log(LogError::DuplicateEntry(_)))),
+        "the duplicate entry CID rejects: {rejected:?}",
     );
 }

@@ -5,8 +5,8 @@
 //! One multiformats entry
 //! is the varuint of the
 //! [the provenance-log-entry codec](multi_codec::Codec::ProvenanceLogEntry)
-//! code, then the version, the VLAD, the framed previous link, the
-//! framed lipmaa link, the sequence number, the operations, the lock
+//! code, then the version, the VLAD, the previous link CID, the
+//! lipmaa link CID, the sequence number, the operations, the lock
 //! bindings, and the proofs, one varuint count at a time. The framing
 //! code of this module is the wire the known-answer vectors pin, and it
 //! moves here out of the core type file untouched.
@@ -18,8 +18,8 @@ use crate::lock::ProofName;
 use crate::op::Op;
 use crate::types::{SeqNo, Version};
 use crate::{key::Key, lock::LockBinding};
+use multi_cid::Cid;
 use multi_codec::Codec;
-use multi_hash::Multihash;
 use multi_trait::{EncodeIntoBuffer, TryDecodeFrom};
 use multi_util::Varbytes;
 use multi_vlad::Vlad;
@@ -68,10 +68,10 @@ pub fn encode_body_into(entry: &Entry, out: &mut Vec<u8>) {
     entry.version.as_u64().encode_into_buffer(out);
     // add in the vlad
     entry.vlad.encode_into_buffer(out);
-    // add in the prev link, the canonical multihash encoding
-    out.extend_from_slice(entry.prev_bytes());
-    // add in the lipmaa link, the canonical multihash encoding
-    out.extend_from_slice(entry.lipmaa_bytes());
+    // add in the prev link, the canonical CID encoding
+    entry.prev.encode_into_buffer(out);
+    // add in the lipmaa link, the canonical CID encoding
+    entry.lipmaa.encode_into_buffer(out);
     // add in the seqno
     entry.seqno.as_u64().encode_into_buffer(out);
     // add in the number of ops and the ops, in entry order
@@ -110,12 +110,10 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     // decode the vlad
     let (vlad, ptr) = Vlad::try_decode_from(ptr)?;
     // decode the links and validate their form
-    let (prev, ptr) = Multihash::try_decode_from(ptr)?;
+    let (prev, ptr) = Cid::try_decode_from(ptr)?;
     crate::entry::check_link(&prev)?;
-    let prev = Vec::from(&prev);
-    let (lipmaa, ptr) = Multihash::try_decode_from(ptr)?;
+    let (lipmaa, ptr) = Cid::try_decode_from(ptr)?;
     crate::entry::check_link(&lipmaa)?;
-    let lipmaa = Vec::from(&lipmaa);
     // decode the seqno
     let (seqno, ptr) = u64::try_decode_from(ptr)?;
     let seqno = SeqNo::new(seqno);

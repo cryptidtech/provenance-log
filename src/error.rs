@@ -61,6 +61,9 @@ pub enum Error {
     /// Multi-vlad error
     #[error(transparent)]
     Multivlad(#[from] multi_vlad::Error),
+    /// Multi-cid error
+    #[error(transparent)]
+    MultiCid(#[from] multi_cid::Error),
     /// Multicodec Error
     #[error(transparent)]
     Multicodec(#[from] multi_codec::Error),
@@ -107,9 +110,21 @@ pub enum EntryError {
     /// **Recovery**: Call `builder.with_vlad(&vlad)` before building.
     #[error("missing vlad")]
     MissingVlad,
-    /// A link of the entry is neither the null link nor the address form
-    #[error("entry link carries {0} bytes, neither the null form nor the 66-byte address form")]
-    InvalidLink(usize),
+    /// The version codec of an entry link is not the CID version one
+    ///
+    /// The links of an entry carry CID version one, or the null CID of a
+    /// genesis entry: every other version codec rejects at decode.
+    #[error("entry link carries the CID version codec {0:?}, not the version one")]
+    InvalidLinkVersion(multi_codec::Codec),
+    /// The target codec of an entry link is not the provenance-log-entry codec
+    ///
+    /// The links of an entry name provenance-log-entry content: a link
+    /// whose target codec names another codec rejects at decode.
+    #[error("entry link targets the codec {0:?}, not the provenance-log-entry codec")]
+    InvalidLinkTargetCodec(multi_codec::Codec),
+    /// The digest of an entry link is not the 64-octet address digest
+    #[error("entry link digest carries {0} octets, not the 64-octet address digest")]
+    InvalidLinkDigest(usize),
     /// The proofs map of the wire is not in ascending name order
     #[error("the proofs map of the wire is not in ascending name order")]
     UnorderedProofs,
@@ -256,7 +271,7 @@ pub enum LogError {
     InvalidSeqno,
     /// Duplicate log entry
     #[error("duplicate log entry")]
-    DuplicateEntry(multi_hash::Multihash),
+    DuplicateEntry(multi_cid::Cid),
     /// Verify failed
     #[error("log verify failed: {msg}")]
     VerifyFailed {
@@ -265,7 +280,7 @@ pub enum LogError {
         /// The sequence number of the entry that failed verification, if known
         seqno: Option<u64>,
         /// The content address of the entry that failed verification, if known
-        entry_link: Option<multi_hash::Multihash>,
+        entry_link: Option<multi_cid::Cid>,
     },
     /// Updating kvp failed
     #[error("updating kvp failed: {msg}")]
@@ -275,7 +290,7 @@ pub enum LogError {
         /// The sequence number of the entry being processed when update failed, if known
         seqno: Option<u64>,
         /// The content address of the entry being processed when update failed, if known
-        entry_link: Option<multi_hash::Multihash>,
+        entry_link: Option<multi_cid::Cid>,
     },
     /// Too many entries in log
     #[error("log has {0} entries, maximum allowed is {1}")]
@@ -332,7 +347,7 @@ pub enum LogError {
         /// The sequence number of the entry that failed verification, if known
         seqno: Option<u64>,
         /// The content address of the entry that failed verification, if known
-        entry_link: Option<multi_hash::Multihash>,
+        entry_link: Option<multi_cid::Cid>,
     },
 
     /// The candidates of a fork resolution disagree on the fields the

@@ -4,9 +4,9 @@
 //!
 //! The current version is the only supported version: the suite covers
 //! the version constants, the entry and log decode rejections of a
-//! wire-patched version byte, the version-four wire that the raised
-//! entry version retired, the entry builder's own version gate, and the
-//! version fill of the log builder.
+//! wire-patched version byte, the version-four and version-five wires
+//! that the raised entry version retired, the entry builder's own
+//! version gate, and the version fill of the log builder.
 
 mod common;
 
@@ -27,12 +27,12 @@ fn build_stage(version: u64) -> Builder {
 
 #[test]
 fn the_version_constants_hold_one_supported_version() {
-    assert_eq!(Version::CURRENT.as_u64(), 5, "the current version is five");
+    assert_eq!(Version::CURRENT.as_u64(), 6, "the current version is six");
     assert!(
         Version::CURRENT.is_supported(),
         "the current version supports",
     );
-    for rejected in [0_u64, 1, 2, 3, 4, u64::from(u32::MAX)] {
+    for rejected in [0_u64, 1, 2, 3, 4, 5, u64::from(u32::MAX)] {
         assert!(
             !Version::new(rejected).is_supported(),
             "the version {rejected} does not support",
@@ -77,6 +77,22 @@ fn the_wire_rejects_a_version_four_entry() {
 }
 
 #[test]
+fn the_wire_rejects_a_version_five_entry() {
+    // the entry wire version rode five before the CID-form links of the
+    // hardening break, whose link bytes the plain multihash form of the
+    // version-five wire cannot parse at the link position of the wire
+    let site = Site::new();
+    let wire = site.log.entries[&site.log.foot].encode_canonical();
+    let mut patched = wire;
+    patched[2] = 5;
+    let rejected = provenance_log::Entry::try_from(patched.as_slice());
+    assert!(
+        matches!(rejected, Err(Error::Entry(EntryError::InvalidVersion(5)))),
+        "the version-five wire rejects: {rejected:?}",
+    );
+}
+
+#[test]
 fn the_wire_rejects_a_patched_log_version() {
     let site = Site::new();
     // the log wire is sigil, version, vlad, and the patch rides the
@@ -103,7 +119,7 @@ fn the_entry_builder_gates_the_stage_version() {
     let committed = site.committed.clone();
     // every unsupported version rejects at the build, before any
     // prover run
-    for version in [0_u64, 1, 2, 3, 4, u64::from(u32::MAX)] {
+    for version in [0_u64, 1, 2, 3, 4, 5, u64::from(u32::MAX)] {
         let rejected = build_stage(version)
             .with_vlad(&site.vlad)
             .with_seqno(&SeqNo::FIRST)

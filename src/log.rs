@@ -55,8 +55,8 @@ use crate::proof::Purpose;
 use crate::provider::PlogProvider;
 use crate::types::{CheckCount, Pass, Version};
 use multi_base::Base;
+use multi_cid::Cid;
 use multi_codec::Codec;
-use multi_hash::Multihash;
 use multi_proof::Context;
 use multi_proof::provider::CryptoProvider;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, Null, TryDecodeFrom};
@@ -66,7 +66,7 @@ use std::collections::BTreeMap;
 use std::fmt as core_fmt;
 
 /// The entry map of a log
-pub type Entries = BTreeMap<Multihash, Entry>;
+pub type Entries = BTreeMap<Cid, Entry>;
 
 /// the validated run of one binding of the collection of one target
 ///
@@ -113,22 +113,37 @@ pub struct ReportedEntry {
 /// # Thread Safety
 ///
 /// `Log` is `Send + Sync` as all fields are thread-safe.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Log {
     /// The version of this log format
     pub version: Version,
     /// Every log has a vlad identifier
     pub vlad: Vlad,
-    /// The first entry in the log
-    pub foot: Multihash,
-    /// The latest entry in the log
-    pub head: Multihash,
+    /// The CID of the first entry in the log
+    pub foot: Cid,
+    /// The CID of the latest entry in the log
+    pub head: Cid,
     /// Entry objects are stored in a map indexed by their content address
     pub entries: Entries,
     /// The committed one-time-key consumption record of the site, in the
     /// canonical ledger export form the append rules seed the appended
     /// entry's runs from
     pub consumed_one_time: Vec<u8>,
+}
+
+impl Default for Log {
+    /// The default log carries the null links, which a complete log
+    /// always replaces
+    fn default() -> Self {
+        Self {
+            version: Version::default(),
+            vlad: Vlad::default(),
+            foot: Cid::null(),
+            head: Cid::null(),
+            entries: Entries::default(),
+            consumed_one_time: Vec::new(),
+        }
+    }
 }
 
 impl PartialEq for Log {
@@ -258,13 +273,13 @@ impl<'a> Iterator for EntryIter<'a> {
 /// run, because the decode paths insert the keys unchecked.
 struct VerifyIter<'a> {
     /// the entries of the pass with their alleged links, in entry order
-    entries: Vec<(Multihash, &'a Entry)>,
+    entries: Vec<(Cid, &'a Entry)>,
     /// the number of entries the pass validated
     count: usize,
     /// the sequence number of the last validated entry
     previous: u64,
     /// the address of the last validated entry, null for the genesis
-    previous_link: Multihash,
+    previous_link: Cid,
     /// the replay state, the ops of every validated entry applied
     state: Kvp,
     /// the governing binding list, the locks list of the last validated
@@ -305,7 +320,7 @@ impl<'a> VerifyIter<'a> {
     /// the fail-closed validation of one entry, in specification order
     fn validate(
         &mut self,
-        alleged_link: &Multihash,
+        alleged_link: &Cid,
         entry: &'a Entry,
     ) -> Result<ReportedEntry, crate::Error> {
         // the log identity: every entry of the pass identifies the log's
@@ -350,7 +365,7 @@ impl<'a> VerifyIter<'a> {
 
         // the previous link is the exact address of the previous entry,
         // and the null link at the genesis entry
-        if entry.prev_bytes() != crate::wire::link_bytes(&self.previous_link) {
+        if entry.prev() != &self.previous_link {
             return Err(LogError::VerifyFailed {
                 msg: format!(
                     "the previous link of the entry does not match the address of \
@@ -858,7 +873,7 @@ fn consume_delta(after: &OneTimePairs, before: &OneTimePairs) -> OneTimePairs {
 /// another target, [`LogError::VerifyFailed`] for a target the chain
 /// carries no entry of, and [`LogError::UnexpectedLipmaaLink`] for a
 /// link at a position that is not a lipmaa position.
-fn check_lipmaa(entry: &Entry, entries: &[(Multihash, &Entry)]) -> Result<(), crate::Error> {
+fn check_lipmaa(entry: &Entry, entries: &[(Cid, &Entry)]) -> Result<(), crate::Error> {
     if entry.seqno().is_lipmaa() {
         let expected = entry.seqno().lipmaa();
         let target = entries
@@ -867,7 +882,7 @@ fn check_lipmaa(entry: &Entry, entries: &[(Multihash, &Entry)]) -> Result<(), cr
             .map(|(_, target)| *target);
         match target {
             Some(target) => {
-                if entry.lipmaa_bytes() != crate::wire::link_bytes(target.address()) {
+                if entry.lipmaa() != target.address() {
                     return Err(LogError::InvalidLipmaaLink {
                         seqno: entry.seqno().as_u64(),
                         expected_target: expected.as_u64(),
@@ -888,7 +903,7 @@ fn check_lipmaa(entry: &Entry, entries: &[(Multihash, &Entry)]) -> Result<(), cr
                 .into());
             }
         }
-    } else if entry.lipmaa_bytes() != crate::wire::null_link() {
+    } else if !entry.lipmaa().is_null() {
         return Err(LogError::UnexpectedLipmaaLink {
             seqno: entry.seqno().as_u64(),
         }
@@ -912,7 +927,7 @@ struct ForkState {
     /// the sequence number of the last entry before the fork
     previous: u64,
     /// the address form the candidates carry in their previous link
-    previous_link: Multihash,
+    previous_link: Cid,
 }
 
 /// the replay to the state one sequence number fixes
@@ -937,7 +952,7 @@ fn fork_state(log: &Log, seqno: u64) -> Result<ForkState, crate::Error> {
         .and_then(|last| pass.entries.get(last))
     {
         Some((link, entry)) => (entry.seqno().as_u64(), link.clone()),
-        None => (0, Multihash::default()),
+        None => (0, Cid::null()),
     };
     Ok(ForkState {
         position,
@@ -977,7 +992,7 @@ fn validate_fork_candidate(
     entry: &Entry,
     vlad_bytes: &[u8],
     fork: &ForkState,
-    entries: &[(Multihash, &Entry)],
+    entries: &[(Cid, &Entry)],
 ) -> Result<ForkRun, crate::Error> {
     // the log identity: the candidate identifies the log's own VLAD, in
     // the canonical byte form of the VLAD
@@ -999,7 +1014,7 @@ fn validate_fork_candidate(
 
     // the previous link is the exact address of that entry, and the
     // null link before the first position
-    if entry.prev_bytes() != crate::wire::link_bytes(&fork.previous_link) {
+    if entry.prev() != &fork.previous_link {
         return Err(LogError::VerifyFailed {
             msg: format!(
                 "the previous link of the entry does not match the address of \
@@ -1082,8 +1097,8 @@ fn governing_of(log: &Log, seqno: u64) -> Vec<LockBinding> {
 ///
 /// The map carries the entry links, whose order is content order, so
 /// the list sorts the entries by their sequence numbers.
-fn pass_entries(log: &Log) -> Vec<(Multihash, &Entry)> {
-    let mut entries: Vec<(Multihash, &Entry)> = log
+fn pass_entries(log: &Log) -> Vec<(Cid, &Entry)> {
+    let mut entries: Vec<(Cid, &Entry)> = log
         .entries
         .iter()
         .map(|(link, entry)| (link.clone(), entry))
@@ -1113,7 +1128,7 @@ fn build_pass<'a>(
         entries,
         count: 0,
         previous: 0,
-        previous_link: Multihash::default(),
+        previous_link: Cid::null(),
         state: Kvp::new(),
         governing: Vec::new(),
         vlad_bytes: log.vlad.encode_into(),
@@ -1242,7 +1257,7 @@ impl Log {
                 }
                 .into());
             }
-            if candidate.prev_bytes() != first.prev_bytes() {
+            if candidate.prev() != first.prev() {
                 return Err(LogError::ForkCandidatesDisagree {
                     msg: "the candidates carry different previous links".to_string(),
                 }
@@ -1381,7 +1396,7 @@ impl Log {
         record.merge(&old_record);
         record.merge(&replacement.record);
         self.consumed_one_time = record.export();
-        let later: Vec<Multihash> = self
+        let later: Vec<Cid> = self
             .entries
             .iter()
             .filter(|(_, later)| later.seqno().as_u64() >= seqno)
@@ -1433,8 +1448,8 @@ fn replay(
 pub struct Builder {
     version: Version,
     vlad: Option<Vlad>,
-    foot: Option<Multihash>,
-    head: Option<Multihash>,
+    foot: Option<Cid>,
+    head: Option<Cid>,
     entries: Entries,
 }
 
@@ -1454,14 +1469,14 @@ impl Builder {
 
     /// set the foot link
     #[must_use]
-    pub fn with_foot(mut self, foot: &Multihash) -> Self {
+    pub fn with_foot(mut self, foot: &Cid) -> Self {
         self.foot = Some(foot.clone());
         self
     }
 
     /// set the head link
     #[must_use]
-    pub fn with_head(mut self, head: &Multihash) -> Self {
+    pub fn with_head(mut self, head: &Cid) -> Self {
         self.head = Some(head.clone());
         self
     }
@@ -1504,7 +1519,10 @@ impl Builder {
         // the entry links fill from the entries in entry order
         let entries = self.entries;
         let (foot, head) = if entries.is_empty() {
-            (self.foot.unwrap_or_default(), self.head.unwrap_or_default())
+            (
+                self.foot.unwrap_or_else(Cid::null),
+                self.head.unwrap_or_else(Cid::null),
+            )
         } else {
             let mut list: Vec<&Entry> = entries.values().collect();
             list.sort_by_key(|entry| entry.seqno().as_u64());

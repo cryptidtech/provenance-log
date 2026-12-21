@@ -22,9 +22,10 @@ mod common;
 use common::{
     Signer, append_entry_over, data_op, ml_dsa_key, next_seqno, public_bytes, record_of, site_lock,
 };
+use multi_cid::Cid;
 use multi_codec::Codec;
-use multi_hash::Multihash;
 use multi_key::Multikey;
+use multi_trait::Null as _;
 use multi_vlad::{Builder as VladBuilder, Vlad};
 use provenance_log::Key;
 use provenance_log::engine::LockInstruction;
@@ -66,23 +67,23 @@ struct LeafSite {
 
 /// the previous link of one competitor at `seqno`, the address of the
 /// entry before the fork position
-fn prev_at(log: &Log, seqno: u64) -> Multihash {
+fn prev_at(log: &Log, seqno: u64) -> Cid {
     log.entries
         .values()
         .find(|entry| entry.seqno().as_u64() + 1 == seqno)
-        .map_or_else(Multihash::default, |entry| entry.address().clone())
+        .map_or_else(Cid::null, |entry| entry.address().clone())
 }
 
 /// the lipmaa link of one competitor at `seqno`
-fn fork_lipmaa(log: &Log, seqno: SeqNo) -> Multihash {
+fn fork_lipmaa(log: &Log, seqno: SeqNo) -> Cid {
     if seqno.is_lipmaa() {
         let target = seqno.lipmaa().as_u64();
         log.entries
             .values()
             .find(|entry| entry.seqno().as_u64() == target)
-            .map_or_else(Multihash::default, |entry| entry.address().clone())
+            .map_or_else(Cid::null, |entry| entry.address().clone())
     } else {
-        Multihash::default()
+        Cid::null()
     }
 }
 

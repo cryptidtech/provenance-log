@@ -25,7 +25,7 @@ use crate::op::Op;
 use crate::types::{SeqNo, Version};
 use crate::value::Value;
 use core::fmt;
-use multi_hash::Multihash;
+use multi_cid::Cid;
 use multi_trait::{Null as _, TryDecodeFrom as _};
 use multi_vlad::Vlad;
 use serde::{
@@ -125,8 +125,8 @@ fn proofs_from_readable<E: Error>(
 fn entry_from_readable<E: Error>(
     version: u64,
     vlad: Vlad,
-    prev: &Multihash,
-    lipmaa: &Multihash,
+    prev: &Cid,
+    lipmaa: &Cid,
     seqno: u64,
     ops: Vec<Op>,
     locks: Vec<LockBinding>,
@@ -136,6 +136,10 @@ fn entry_from_readable<E: Error>(
     if !version.is_supported() {
         return Err(E::custom("the entry version is not the current version"));
     }
+    // the readable form carries the same link rule the wire carries:
+    // every link is the null CID or the entry address form
+    crate::entry::check_link(prev).map_err(|e| E::custom(e.to_string()))?;
+    crate::entry::check_link(lipmaa).map_err(|e| E::custom(e.to_string()))?;
     if ops.len() > MAX_OPS_PER_ENTRY {
         return Err(E::custom(
             "the entry carries ops above the cap of the op count",
@@ -157,8 +161,8 @@ fn entry_from_readable<E: Error>(
     let mut entry = Entry::staged(
         version,
         vlad,
-        crate::wire::link_bytes(prev),
-        crate::wire::link_bytes(lipmaa),
+        prev.clone(),
+        lipmaa.clone(),
         SeqNo::new(seqno),
         ops,
         locks,
@@ -372,8 +376,8 @@ impl<'de> Visitor<'de> for EntryVisitor {
     {
         let mut version: Option<u64> = None;
         let mut vlad: Option<Vlad> = None;
-        let mut prev: Option<Multihash> = None;
-        let mut lipmaa: Option<Multihash> = None;
+        let mut prev: Option<Cid> = None;
+        let mut lipmaa: Option<Cid> = None;
         let mut seqno: Option<u64> = None;
         let mut ops: Option<Vec<Op>> = None;
         let mut locks: Option<Vec<LockBinding>> = None;
@@ -492,9 +496,9 @@ impl<'de> Visitor<'de> for LogVisitor {
     {
         let mut version: Option<u64> = None;
         let mut vlad: Option<Vlad> = None;
-        let mut foot: Option<Multihash> = None;
-        let mut head: Option<Multihash> = None;
-        let mut records: Vec<(Multihash, Entry)> = Vec::new();
+        let mut foot: Option<Cid> = None;
+        let mut head: Option<Cid> = None;
+        let mut records: Vec<(Cid, Entry)> = Vec::new();
         while let Some(key) = map.next_key()? {
             match key {
                 LogField::Version => {

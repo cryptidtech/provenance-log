@@ -10,12 +10,30 @@
 #![allow(clippy::pedantic, clippy::restriction)]
 
 use common::{Site, kv_entry, value_op};
+use multi_cid::Cid;
+use multi_trait::Null as _;
 use provenance_log::key::Key;
 use provenance_log::lock::LockBinding;
 use provenance_log::op::Op;
 use provenance_log::proof::{Family, Purpose};
 use provenance_log::value::Value;
 use provenance_log::{Entry, Log};
+
+#[test]
+fn test_the_cid_link_postcard_carries_the_multiformats_bytes() {
+    // the null CID of a genesis link, whose multiformats bytes are one
+    // version codec varuint, one target codec varuint, and the
+    // multihash bytes
+    let cid = Cid::null();
+    let multiformats = Vec::<u8>::from(cid.clone());
+    assert_eq!(multiformats, Vec::from([0x01_u8, 0x00, 0x00, 0x00]));
+    // the binary serde form rides the multiformats bytes under the
+    // postcard byte-string length prefix
+    let bytes = postcard::to_allocvec(&cid).expect("the cid serializes");
+    assert_eq!(bytes, Vec::from([0x04_u8, 0x01, 0x00, 0x00, 0x00]));
+    let decoded: Cid = postcard::from_bytes(&bytes).expect("the cid decodes");
+    assert_eq!(decoded, cid);
+}
 
 mod common;
 
