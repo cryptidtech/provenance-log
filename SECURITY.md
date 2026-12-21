@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 6.0.x   | :white_check_mark: |
-| < 6.0   | :x: |
+| 7.0.x   | :white_check_mark: |
+| < 7.0   | :x: |
 
 ## Reporting a Vulnerability
 
@@ -13,7 +13,7 @@ Report vulnerabilities by email to dwg@linuxprogrammer.org. Do not file public i
 
 ## Scope of This Document
 
-This document describes the security model of the 6.0.0 design of the
+This document describes the security model of the 7.0.0 design of the
 `provenance-log` crate. A log evaluates every entry through the
 container model: the entry-authorization run over the
 committed `/entry` lock, one leaf run per key publication, and the

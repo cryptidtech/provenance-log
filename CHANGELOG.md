@@ -5,6 +5,93 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [7.0.0] - 2026-12-21
+
+The hardening release, and the first crates.io release of the crate.
+The version numbering follows the internal history of the branch, and
+crates.io never carried the versions of the earlier sections. The
+crate holds names and values, binds its locks to name paths, and
+evaluates every entry root to leaf through the possession and
+authorization runs. The crate carries one wire form: the multiformats
+wire. The entry links, the entry address, and the log range ends are
+CIDs.
+
+### Added
+
+- **The name-value store.** `Kvp` is the `BTreeMap<Key, Value>` store
+  that holds only names and values, with the undo stack of its applied
+  ops. A folder is a key prefix. The keys rule keeps a public
+  `Multikey` under `/keys/`, and it rejects a non-key value there. The
+  node kinds and the virtual `/entry` node leave the store.
+- **The lock bindings.** The locks become the name-path-scoped binding
+  list `LockBinding { path, lock }` of one sorted collection, and the
+  proofs map keys over the indexed `ProofName` forms in place of
+  paths. One canonical constructor sorts a binding list by path and
+  rejects a duplicate path. The decoder rejects an unsorted list, a
+  binding on a reserved path, and an unknown or out-of-range proof
+  name.
+- **The root-to-leaf evaluation.** The evaluation runs root to leaf
+  over the binding list. The governing bindings are the locks list of
+  the previous entry, so a binding cannot approve its own
+  installation. The binding at `/` runs one time per entry over the
+  whole body with the `entry` proof. Each other binding of a
+  collection runs one time per target with the `op/<i>/lock/<j>`,
+  `bind/<k>/lock/<j>`, or `unbind/<k>/lock/<j>` proof, and a
+  collection rejects when one run fails. The binding at `/` must
+  grant the `EventAuthorization` purpose, the exact-proofs rule holds
+  the required names only, and the removal of the binding at `/`
+  rejects.
+- **The possession proofs.** The possession channel replaces the
+  key-publication channel: an op that publishes a key carries the
+  `op/<i>/possession` proof over the challenge that the entry body
+  and the op index derive. A signature key proves possession through
+  its ring, and an ML-KEM key proves possession through the KKW18 run
+  under the `mpcith` feature.
+- **The KEM possession limit.** A closed deviation stays: the
+  possession proof of a KEM key rides the `multi-mpcith` 0.5 KKW18
+  engine, and the engine caps what it verifies until the algorithm
+  supports more. A KEM publication without the `mpcith` feature
+  rejects with `PossessionUnsupported`.
+- **The CID links.** The entry links `prev` and `lipmaa`, the entry
+  address, and the `foot` and `head` of a `Log` are `multi_cid::Cid`
+  values. The entry address is a CID version 1 over the
+  `provenance-log-entry` target codec `0x1209` and the entry digest.
+  The `Entries` map keys on the CID of each entry. The `check_link`
+  gate passes the null link of a genesis entry, and it rejects a link
+  of another version, target codec, or digest length. The
+  `LockAddress` of the node state stays a framed multihash.
+
+### Changed
+
+- **Breaking — the dependency family.** The crate rides the published
+  family with their default features off: `multi-codec` 4.1,
+  `multi-util` 3.0, `multi-hash` 5.0, `multi-sig` 4.0, `multi-key`
+  4.0, `multi-sponge` 0.6, `multi-transcript` 0.6, `multi-vlad` 0.9,
+  `multi-mpcith` 0.5, and the new `multi-cid` 0.6. The `multi-proof`
+  dependency moves from a path dependency to the published crate
+  0.9.1. The test suite rides `postcard` 1.0.
+- **Breaking — the sole multiformats wire form.** The crate carries
+  one wire form: the multiformats frame. Entries and logs carry wire
+  version 6, and the wires of versions 5 and earlier stop decoding.
+  No compatibility path ships.
+- **Breaking — the readable link shape.** The readable serde form of
+  the links follows the CID form: the `prev`, `lipmaa`, `foot`,
+  `head`, and address values carry the `cid` struct of the version
+  codec, the encoding, and the hash.
+
+### Removed
+
+- **The VBARE wire form.** The crate loses the VBARE form end to end.
+  The `vbare` feature with its `deprecated`, `legacy_chacha20_fallback`,
+  and `wasm` aliases leaves the crate, with the `src/serde/vbare`
+  frame code, the `schemas/vbare` messages, the `build.rs` file and
+  its `vbare` and `vbare-compiler` build dependencies, and the
+  `anyhow` dependency. The `WireForm` dispatch, its
+  `DEFAULT_WIRE_FORM` plumbing, and the form fields of `Entry`,
+  `Log`, and the node and provider states leave too. The
+  `serde_vbare`, `vbare_tests`, and `cross_form_tests` test targets
+  go. The multiformats frame is the sole remaining wire form.
+
 ## [6.0.0] - 2026-12-19
 
 The lock-instruction-set and fork-resolution release, on edition 2024.
