@@ -88,9 +88,12 @@ jobs:
               apt-get install -y -qq "$package"
             else
               echo "no sudo, and the runner runs as user id $(id -u)"
-              command -v apt-get dpkg cc clang || true
-              ls /usr/bin | grep -E 'linux-gnu-gcc|qemu' || true
-              find /usr/local /opt /srv -maxdepth 4 -name '*linux-gnu-gcc*' 2>/dev/null | head -8
+              echo "PATH: $PATH"
+              timeout 90 find / -maxdepth 6 \
+                \( -path /proc -o -path /sys -o -path /dev -o -path /run \
+                  -o -path /srv/cache \) -prune \
+                -o -type f \( -name '*linux-gnu-gcc' \
+                  -o -name '*linux-gnu-gcc-*' \) -print 2>/dev/null | head -10 || true
               echo "the runner image needs the cross compiler package $package"
               exit 1
             fi
