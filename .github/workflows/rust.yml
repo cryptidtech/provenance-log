@@ -41,8 +41,8 @@ jobs:
             run-tests: true
     runs-on: [self-hosted, linux, x64]
 
-    # The runner image ships the cross std for the aarch64 and riscv64gc
-    # gnu targets on the nightly toolchain and points CARGO_TARGET_*_LINKER
+    # The nightly rows install the nightly toolchain with the cross std
+    # of their target, and the runner image points CARGO_TARGET_*_LINKER
     # at the cross compilers in PATH, so the cross clippy, build, and test
     # runs execute nightly with --target while staying on the x64 host.
     # Clippy and the build stop at checked and emitted code, so they need
@@ -58,6 +58,13 @@ jobs:
         if: matrix.run-tests
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: rustfmt, clippy
+
+      - name: Install Rust Toolchain (nightly)
+        if: matrix.rust == 'nightly'
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: ${{ matrix.target }}
           components: rustfmt, clippy
 
       - name: Check Code Format
