@@ -67,6 +67,22 @@ jobs:
           targets: ${{ matrix.target }}
           components: rustfmt, clippy
 
+      - name: Install the Cross C Compilers
+        if: matrix.rust == 'nightly'
+        run: |
+          set -e
+          case '${{ matrix.target }}' in
+            aarch64-*) package=gcc-aarch64-linux-gnu ;;
+            riscv64-*) package=gcc-riscv64-linux-gnu ;;
+          esac
+          prefix=${package#gcc-}
+          # The runner image may carry the cross compiler of the target.
+          # Install it under apt only when the binary is not on PATH.
+          if ! command -v "${prefix}-gcc" >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq "$package"
+          fi
+
       - name: Check Code Format
         if: matrix.run-tests
         run: cargo fmt --all -- --check
