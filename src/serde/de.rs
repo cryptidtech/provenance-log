@@ -12,9 +12,8 @@
 //! proof names, and the proof ranges reject the same way they reject
 //! on the strict wire.
 //!
-//! A binary deserializer gets the wire bytes of the form the build
-//! enables: the multiformats frames under the `multiformats` feature,
-//! and the sealed messages under the `vbare` feature, through the
+//! A binary deserializer gets the canonical wire bytes of the type: the
+//! sigil frames the `multiformats` module decodes, through the
 //! trailing-octets reject of the strict decode.
 
 use crate::entry::Entry;
@@ -27,9 +26,7 @@ use crate::types::{SeqNo, Version};
 use crate::value::Value;
 use core::fmt;
 use multi_hash::Multihash;
-use multi_trait::Null as _;
-#[cfg(feature = "multiformats")]
-use multi_trait::TryDecodeFrom as _;
+use multi_trait::{Null as _, TryDecodeFrom as _};
 use multi_vlad::Vlad;
 use serde::{
     Deserialize, Deserializer,
@@ -157,13 +154,11 @@ fn entry_from_readable<E: Error>(
         }
     }
     let named_proofs = proofs_from_readable(proofs, ops.len(), locks.len())?;
-    let form = crate::wire::DEFAULT_WIRE_FORM;
     let mut entry = Entry::staged(
-        form,
         version,
         vlad,
-        form.link_bytes(prev),
-        form.link_bytes(lipmaa),
+        crate::wire::link_bytes(prev),
+        crate::wire::link_bytes(lipmaa),
         SeqNo::new(seqno),
         ops,
         locks,
@@ -179,8 +174,7 @@ fn entry_from_readable<E: Error>(
 /// A human-readable deserializer gets the named member of the value
 /// under the readable form whose data member is one multibase string
 /// under base58btc. A binary deserializer gets the frame of the value,
-/// whose bytes are the same in every wire form, through the
-/// trailing-octets reject.
+/// through the trailing-octets reject.
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -223,7 +217,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
 ///
 /// A human-readable deserializer gets the named member of the op under
 /// the readable form. A binary deserializer gets the wire bytes of the
-/// op in the form of the build, through the trailing-octets reject.
+/// op, the multiformats frame, through the trailing-octets reject.
 impl<'de> Deserialize<'de> for Op {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -305,43 +299,31 @@ impl<'de> Visitor<'de> for LockBindingVisitor {
     }
 }
 
-/// the lock binding of one wire ride, in the bytes' own form
+/// the lock binding of one wire ride
 ///
-/// The ride bytes carry their form: the sealed header opens through the
-/// sealed reader, and every other byte sequence decodes the
-/// multiformats frame, so a readable entry whose ride bytes frame one
-/// form decodes that form in every build that carries it.
+/// The ride bytes decode the multiformats frame: the path frame, then
+/// the container frame, so the readable entry whose ride bytes frame the
+/// binding decodes its canonical ride.
 ///
 /// # Errors
 ///
-/// Reports the serde error of the ride rejection of the bytes' form.
+/// Reports the serde error of the ride rejection.
 fn lock_binding_from_wire<E: Error>(bytes: &[u8]) -> Result<LockBinding, E> {
-    #[cfg(feature = "vbare")]
-    if crate::wire::is_sealed_header(bytes) {
-        return crate::serde::vbare::lock_binding::open(bytes).map_err(Error::custom);
+    let (path, rest) = Key::try_decode_from(bytes).map_err(|e| E::custom(e.to_string()))?;
+    let (container, rest) =
+        crate::entry::container_of_frame(rest).map_err(|e| E::custom(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(E::custom("trailing octets follow the binding ride"));
     }
-    #[cfg(feature = "multiformats")]
-    {
-        let (path, rest) = Key::try_decode_from(bytes).map_err(|e| E::custom(e.to_string()))?;
-        let (container, rest) =
-            crate::entry::container_of_frame(rest).map_err(|e| E::custom(e.to_string()))?;
-        if !rest.is_empty() {
-            return Err(E::custom("trailing octets follow the binding ride"));
-        }
-        LockBinding::new(path, container).map_err(Error::custom)
-    }
-    #[cfg(not(feature = "multiformats"))]
-    {
-        crate::serde::vbare::lock_binding::open(bytes).map_err(Error::custom)
-    }
+    LockBinding::new(path, container).map_err(Error::custom)
 }
 
 /// Deserialize instance of [`Entry`]
 ///
 /// A human-readable deserializer gets the named struct of eight fields
 /// and requires every field. A binary deserializer gets the canonical
-/// wire of the entry in the form the bytes carry, through the
-/// trailing-octets reject of the strict decode.
+/// wire of the entry, through the trailing-octets reject of the strict
+/// decode.
 impl<'de> Deserialize<'de> for Entry {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -465,8 +447,8 @@ impl<'de> Visitor<'de> for EntryBinaryVisitor {
 /// A human-readable deserializer gets the named struct of five fields
 /// and requires every field. One record per entry carries the link of
 /// the entry, and the links carry no duplicate. A binary deserializer
-/// gets the wire of the log, whose entries ride their own forms,
-/// through the trailing-octets reject of the strict decode.
+/// gets the wire of the log, through the trailing-octets reject of the
+/// strict decode.
 impl<'de> Deserialize<'de> for Log {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -557,7 +539,6 @@ impl<'de> Visitor<'de> for LogVisitor {
             }
         }
         Ok(Log {
-            form: crate::wire::DEFAULT_WIRE_FORM,
             version,
             vlad,
             foot,

@@ -179,9 +179,8 @@ impl From<Value> for Vec<u8> {
 /// the canonical frame bytes of one value: the id byte, then the
 /// payload envelope of the payload-carrying ids
 ///
-/// The frame is the body of the standalone sealed form of the value,
-/// and the payload bytes that ride one update op in both wire forms,
-/// so its bytes are form-free.
+/// The frame rides one update op, and the standalone value frame is the
+/// frame alone.
 pub(crate) fn value_frame(value: &Value) -> Vec<u8> {
     let mut frame = Vec::new();
     // add in the operation
@@ -205,8 +204,7 @@ pub(crate) fn value_frame(value: &Value) -> Vec<u8> {
 /// the value of one canonical frame, and the bytes after it
 ///
 /// The frame is the shared one-frame body of the value: it rides the
-/// update op of every form, and the sealed form carries it behind the
-/// schema version header.
+/// update op.
 ///
 /// # Errors
 ///
@@ -258,24 +256,9 @@ impl<'a> TryFrom<&'a [u8]> for Value {
 impl<'a> TryDecodeFrom<'a> for Value {
     type Error = Error;
 
-    /// The decoder reads the form of the bytes. The frame of the empty
-    /// string value is exactly the two-byte sealed header, and the body
-    /// behind the header is the frame itself, so the sealed decode of
-    /// those bytes opens the same empty string value both forms write.
-    /// A build with the multiformats form falls through to the frame
-    /// decode when the bytes open no sealed value, and the sealed form
-    /// alone rejects there.
+    /// The decoder reads the canonical frame of the value, whose decode
+    /// rejects the frames no value writes.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        #[cfg(feature = "vbare")]
-        if crate::wire::is_sealed_header(bytes) {
-            return match crate::serde::vbare::value::open(bytes) {
-                Ok(value) => Ok((value, &[])),
-                #[cfg(feature = "multiformats")]
-                Err(_) => frame_decode(bytes),
-                #[cfg(not(feature = "multiformats"))]
-                Err(error) => Err(error.into()),
-            };
-        }
         frame_decode(bytes)
     }
 }

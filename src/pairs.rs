@@ -487,7 +487,6 @@ mod tests {
     /// defaults, and the apply of the store reads the ops alone
     fn entry_with_ops(ops: &[Op]) -> Entry {
         Entry {
-            form: crate::wire::DEFAULT_WIRE_FORM,
             version: Version::CURRENT,
             vlad: Vlad::default(),
             prev: Vec::new(),

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The multiformats wire form of [`Log`]
+//! The multiformats form of [`Log`]
 //!
-//! Present only with the `multiformats` feature. One multiformats log
+//! One multiformats log
 //! is the varuint of the
 //! [the provenance-log-entry codec](multi_codec::Codec::ProvenanceLogEntry)
 //! code, then the version, the VLAD, the framed foot link, the framed
@@ -18,31 +18,30 @@ use crate::types::Version;
 use multi_codec::Codec;
 use multi_hash::Multihash;
 use multi_trait::Null as _;
-use multi_trait::{EncodeIntoBuffer, TryDecodeFrom};
+use multi_trait::{EncodeInto as _, EncodeIntoBuffer, TryDecodeFrom};
 use multi_util::Varuint;
 use multi_vlad::Vlad;
 
 /// the complete canonical wire of the log into one buffer
 ///
-/// The links and the VLAD frame per the form of the log, and the
-/// entries frame per their own form.
+/// The links frame per the canonical multihash encoding, and the
+/// entries frame through the canonical entry encoding.
 pub fn encode_into_buffer(log: &crate::log::Log, v: &mut Vec<u8>) {
-    let form = log.form;
     // add in the provenance log sigil
     u64::from(SIGIL).encode_into_buffer(v);
     // add in the version
     Varuint(log.version.as_u64()).encode_into_buffer(v);
     // add in the vlad
-    v.extend_from_slice(&form.vlad_bytes(&log.vlad));
+    v.extend_from_slice(&log.vlad.encode_into());
     // add in the foot link, the canonical multihash encoding
-    v.extend_from_slice(&form.link_bytes(&log.foot));
+    v.extend_from_slice(&crate::wire::link_bytes(&log.foot));
     // add in the head link, the canonical multihash encoding
-    v.extend_from_slice(&form.link_bytes(&log.head));
+    v.extend_from_slice(&crate::wire::link_bytes(&log.head));
     // add in the entry count
     Varuint(log.entries.len()).encode_into_buffer(v);
     // add in the entries, in the ascending link order of the map
     log.entries.iter().for_each(|(link, entry)| {
-        v.extend_from_slice(&form.link_bytes(link));
+        v.extend_from_slice(&crate::wire::link_bytes(link));
         entry.encode_into_buffer(v);
     });
 }
@@ -98,7 +97,6 @@ pub fn parse(bytes: &[u8]) -> Result<(crate::log::Log, &[u8]), crate::Error> {
     };
     Ok((
         crate::log::Log {
-            form: crate::wire::WireForm::Multiformats,
             version,
             vlad,
             foot,

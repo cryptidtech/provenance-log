@@ -11,14 +11,10 @@
 //! namespace are the prefixes of the stored names.
 //!
 //! There is no in-memory wire record on an op: the entry that carries the
-//! op frames it in the wire form of the entry, and the update op carries
-//! the shared frame of the value. The multiformats framing lives in
-//! `crate::serde::multiformats::op`, and the sealed framing lives in
-//! `crate::serde::vbare::op`. In a build without the `multiformats`
-//! feature the op carries no byte conversion, so a caller that needs the
-//! wire bytes of one op resolves them through the form modules the way
-//! the `/ops/N` value does. A tag outside the set rejects the decode, and
-//! the trailing octets of one multiformats op frame stay exposed to the
+//! op frames it in the canonical multiformats op frame, and the update op
+//! carries the shared frame of the value. The framing lives in
+//! `crate::serde::multiformats::op`. A tag outside the set rejects the
+//! decode, and the trailing octets of one op frame stay exposed to the
 //! sequential parse behind ([sequential parse](multi_trait::TryDecodeFrom)),
 //! where the caller rejects them on the entry level.
 
@@ -109,31 +105,10 @@ impl Op {
 impl<'a> TryDecodeFrom<'a> for Op {
     type Error = OpError;
 
-    /// The decoder reads the form of the bytes. Every multiformats op
-    /// frame opens with the tag varuint, whose first byte carries the
-    /// continuation bit on no tag of this version, and every sealed
-    /// message opens with the schema version header, whose first byte
-    /// pair carries none, so one form's bytes reject in the other
-    /// form's decoder.
+    /// The decoder reads the canonical multiformats op frame, whose tag
+    /// varuint opens the frame.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        #[cfg(feature = "vbare")]
-        if crate::wire::is_sealed_header(bytes) {
-            let op =
-                crate::serde::vbare::op::open(bytes).map_err(|why| OpError::InvalidEncoding {
-                    reason: format!("the sealed op does not decode: {why}"),
-                })?;
-            return Ok((op, &[]));
-        }
-        #[cfg(feature = "multiformats")]
-        {
-            crate::serde::multiformats::op::parse(bytes)
-        }
-        #[cfg(not(feature = "multiformats"))]
-        {
-            Err(OpError::InvalidEncoding {
-                reason: "the build carries no op frame form".to_string(),
-            })
-        }
+        crate::serde::multiformats::op::parse(bytes)
     }
 }
 
@@ -168,10 +143,7 @@ mod tests {
     }
 
     /// The round trip and the frame tests run on the multiformats
-    /// framing, whose byte conversions the op carries only behind its
-    /// feature. The sealed form runs its framing through the schema
-    /// conversion tests.
-    #[cfg(feature = "multiformats")]
+    /// framing the op carries.
     mod framing {
         use super::Op;
         use crate::key::Key;

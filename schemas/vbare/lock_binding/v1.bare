@@ -1,6 +1,0 @@
-# The canonical byte string of a nested value rides as BARE `data`.
-
-type LockBinding struct {
-    path: str
-    lock: data
-}

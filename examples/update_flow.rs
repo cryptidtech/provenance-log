@@ -156,10 +156,7 @@ fn site_genesis() -> Site {
     // so the genesis entry's root binding is the lock the VLAD carries
     let vlad = VladBuilder::default()
         .with_signing_key(&primary)
-        .with_message(
-            &provenance_log::wire::vlad_message_bytes(&root_lock)
-                .expect("the root lock of the example wires"),
-        )
+        .with_message(&provenance_log::wire::vlad_message_bytes(&root_lock))
         .try_build()
         .expect("the site VLAD builds");
 

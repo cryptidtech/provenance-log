@@ -2,10 +2,10 @@
 
 //! The binary serde form tests of the multiformats wire
 //!
-//! The postcard round trip covers the binary form: the value, the op,
-//! the binding, the entry, and the log, and the proof purpose and the
-//! proof family. The binary member of the value carries the canonical
-//! value frame of the multiformats build.
+//! The postcard, bare, and CBOR round trips cover the binary form: the
+//! value, the op, the binding, the entry, and the log, and the proof
+//! purpose and the proof family. The binary member of the value carries
+//! the canonical value frame of the multiformats build.
 
 #![allow(clippy::pedantic, clippy::restriction)]
 
@@ -91,4 +91,28 @@ fn test_the_purpose_and_family_round_trip_postcard() {
         let decoded: Family = postcard::from_bytes(&bytes).expect("the family deserializes");
         assert_eq!(decoded, family);
     }
+}
+
+#[test]
+fn test_the_entry_and_value_round_trips_bare() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let bytes = serde_bare::to_vec(&entry).expect("the entry serializes");
+    let decoded: Entry = serde_bare::from_slice(&bytes).expect("the entry deserializes");
+    assert_eq!(decoded, entry);
+    let value = Value::Str("one".to_string());
+    let bytes = serde_bare::to_vec(&value).expect("the value serializes");
+    let decoded: Value = serde_bare::from_slice(&bytes).expect("the value deserializes");
+    assert_eq!(decoded, value);
+}
+
+#[test]
+fn test_the_entry_and_value_round_trips_cbor_two() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let bytes = serde_cbor_2::to_vec(&entry).expect("the entry serializes");
+    let decoded: Entry = serde_cbor_2::from_slice(&bytes).expect("the entry deserializes");
+    assert_eq!(decoded, entry);
+    let value = Value::Data(vec![0x07]);
+    let bytes = serde_cbor_2::to_vec(&value).expect("the value serializes");
+    let decoded: Value = serde_cbor_2::from_slice(&bytes).expect("the value deserializes");
+    assert_eq!(decoded, value);
 }

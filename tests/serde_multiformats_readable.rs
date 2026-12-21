@@ -2,12 +2,12 @@
 
 //! The human-readable serde form tests of the multiformats wire
 //!
-//! A JSON round trip pins the readable form: the named struct of the
-//! value, the op, the binding, the entry, and the log, whose byte
-//! strings ride multibase strings under base58btc. The rejects cover the
-//! wire rules the readable form carries: a path that carries no root
-//! separator, a binding list out of its ascending order, and a data
-//! member that is not a multibase string.
+//! The JSON, TOML, and YAML round trips pin the readable form: the named
+//! struct of the value, the op, the binding, the entry, and the log,
+//! whose byte strings ride multibase strings under base58btc. The
+//! rejects cover the wire rules the readable form carries: a path that
+//! carries no root separator, a binding list out of its ascending order,
+//! and a data member that is not a multibase string.
 
 #![allow(clippy::pedantic, clippy::restriction)]
 
@@ -158,4 +158,28 @@ fn test_the_readable_binary_forms_differ() {
     let decoded: Op = postcard::from_bytes(&binary).expect("the op deserializes");
     assert_eq!(decoded, op);
     assert_ne!(text.as_bytes(), binary);
+}
+
+#[test]
+fn test_the_entry_and_value_round_trips_toml() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let text = toml::to_string(&entry).expect("the entry serializes");
+    let decoded: Entry = toml::from_str(&text).expect("the entry deserializes");
+    assert_eq!(decoded, entry);
+    let value = Value::Data(vec![0x07]);
+    let text = toml::to_string(&value).expect("the value serializes");
+    let decoded: Value = toml::from_str(&text).expect("the value deserializes");
+    assert_eq!(decoded, value);
+}
+
+#[test]
+fn test_the_entry_and_value_round_trips_yaml() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let text = yaml_serde::to_string(&entry).expect("the entry serializes");
+    let decoded: Entry = yaml_serde::from_str(&text).expect("the entry deserializes");
+    assert_eq!(decoded, entry);
+    let value = Value::Data(vec![0x07]);
+    let text = yaml_serde::to_string(&value).expect("the value serializes");
+    let decoded: Value = yaml_serde::from_str(&text).expect("the value deserializes");
+    assert_eq!(decoded, value);
 }

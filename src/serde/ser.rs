@@ -5,11 +5,11 @@
 //! A human-readable serializer gets the named-field structure of the
 //! type, whose framed fields carry the nested family values and whose
 //! byte strings carry multibase strings under base58btc. A binary
-//! serializer gets the canonical bytes of the wire form the build
-//! enables.
+//! serializer gets the canonical bytes of the type:
 //!
-//! - The multiformats form carries the sigil frames of the types.
-//! - The sealed form carries the sealed schema messages of the types.
+//! - The value frame rides the shared body of the standalone value.
+//! - The op, the binding, the entry, and the log ride the sigil frames
+//!   the `multiformats` module encodes.
 
 use crate::entry::Entry;
 use crate::lock::LockBinding;
@@ -58,38 +58,22 @@ fn readable_locks(locks: &[LockBinding]) -> Vec<super::readable::ReadableLockBin
         .collect()
 }
 
-/// the wire bytes of one op, in the wire form of the build
+/// the wire bytes of one op
 ///
 /// The op of an entry rides the entry wire, and a standalone op carries
-/// the same bytes: the multiformats frame of the op under the
-/// `multiformats` feature, and the sealed message under the `vbare`
-/// feature.
+/// the same bytes: the multiformats frame of the op.
 pub fn op_wire_bytes(op: &Op) -> Vec<u8> {
-    match crate::wire::DEFAULT_WIRE_FORM {
-        #[cfg(feature = "multiformats")]
-        crate::wire::WireForm::Multiformats => multi_trait::EncodeInto::encode_into(op),
-        #[cfg(feature = "vbare")]
-        crate::wire::WireForm::Vbare => crate::serde::vbare::op::seal(op),
-    }
+    multi_trait::EncodeInto::encode_into(op)
 }
 
-/// the wire bytes of one standalone lock binding, in the wire form of
-/// the build
+/// the wire bytes of one standalone lock binding
 ///
 /// A binding is no standalone wire type: its bytes are the ride of the
-/// entry wire, the path envelope and the container envelope under
-/// `multiformats`, and the sealed schema message under `vbare`.
+/// entry wire, the path envelope and the container envelope.
 pub fn lock_binding_wire_bytes(binding: &LockBinding) -> Vec<u8> {
-    match crate::wire::DEFAULT_WIRE_FORM {
-        #[cfg(feature = "multiformats")]
-        crate::wire::WireForm::Multiformats => {
-            let mut out = Vec::new();
-            crate::serde::multiformats::lock_binding::encode_into_buffer(binding, &mut out);
-            out
-        }
-        #[cfg(feature = "vbare")]
-        crate::wire::WireForm::Vbare => crate::serde::vbare::lock_binding::seal(binding),
-    }
+    let mut out = Vec::new();
+    crate::serde::multiformats::lock_binding::encode_into_buffer(binding, &mut out);
+    out
 }
 
 /// Serialize instance of [`Value`]
@@ -97,7 +81,7 @@ pub fn lock_binding_wire_bytes(binding: &LockBinding) -> Vec<u8> {
 /// A human-readable serializer gets the named member of the value: the
 /// nil member, the string member, or the data member, whose bytes ride
 /// one multibase string under base58btc. A binary serializer gets the
-/// frame of the value, whose body is the same in every wire form.
+/// frame of the value.
 impl ser::Serialize for Value {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -117,7 +101,7 @@ impl ser::Serialize for Value {
 /// A human-readable serializer gets the named member of the op: the
 /// update member with the name path and the value, or the delete member
 /// with the name path. A binary serializer gets the wire bytes of the
-/// op in the form of the build.
+/// op, the multiformats frame of the op.
 impl ser::Serialize for Op {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -137,7 +121,7 @@ impl ser::Serialize for Op {
 /// A human-readable serializer gets the named struct of two fields: the
 /// name path, and the lock container, where the container rides its own
 /// family serde form. A binary serializer gets the wire ride of the
-/// binding, in the form of the build.
+/// binding, the path envelope and the container envelope.
 impl ser::Serialize for LockBinding {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -162,7 +146,7 @@ impl ser::Serialize for LockBinding {
 /// nested multihash forms, the ops and the lock bindings carry their
 /// own serde forms, and the proof bytes of every proof name ride one
 /// multibase string under base58btc. A binary serializer gets the
-/// canonical wire of the entry in the form the entry carries.
+/// canonical wire of the entry.
 impl ser::Serialize for Entry {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -177,14 +161,10 @@ impl ser::Serialize for Entry {
                     (String::from(name.as_str()), encode_multibase(proof_bytes))
                 })
                 .collect();
-            let prev = self
-                .form
-                .parse_link(&self.prev)
+            let prev = crate::wire::parse_link(&self.prev)
                 .map(|(multihash, _rest)| multihash)
                 .map_err(ser::Error::custom)?;
-            let lipmaa = self
-                .form
-                .parse_link(&self.lipmaa)
+            let lipmaa = crate::wire::parse_link(&self.lipmaa)
                 .map(|(multihash, _rest)| multihash)
                 .map_err(ser::Error::custom)?;
             let ops: Vec<super::readable::ReadableOp> = self.ops.iter().map(readable_op).collect();
@@ -211,8 +191,7 @@ impl ser::Serialize for Entry {
 /// The entries carry one pair per entry, whose link is the nested
 /// multihash form and whose entry is the nested entry serde form, in
 /// the ascending link order of the map. A binary serializer gets the
-/// wire of the log, whose entries ride their own forms, in the form
-/// the log carries.
+/// wire of the log.
 impl ser::Serialize for Log {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

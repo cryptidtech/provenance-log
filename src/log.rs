@@ -5,9 +5,8 @@
 //! A log is one content-addressed chain of entries: the version, the
 //! VLAD the log identifies by, the foot link, the head link, and the
 //! entry map. The site's one-time consumption record rides the log as
-//! site state: the equality and the wire form of the log compare and
-//! carry the chain alone, and the record is the data the admission rules
-//! grow.
+//! site state: the equality of the log compares and carries the chain
+//! alone, and the record is the data the admission rules grow.
 //!
 //! The verification of an entry runs in the order the provenance-log
 //! specification fixes:
@@ -116,9 +115,6 @@ pub struct ReportedEntry {
 /// `Log` is `Send + Sync` as all fields are thread-safe.
 #[derive(Clone, Default)]
 pub struct Log {
-    /// The wire form of the log, whose framed bytes the log wire and
-    /// the entry wires of the log carry
-    pub form: crate::wire::WireForm,
     /// The version of this log format
     pub version: Version,
     /// Every log has a vlad identifier
@@ -137,9 +133,8 @@ pub struct Log {
 
 impl PartialEq for Log {
     /// Equality compares the log's encoded content alone: the one-time
-    /// record is site state, and the in-memory form record of the log
-    /// carries none of the content, so carrying either in the
-    /// comparison would break content equality
+    /// record is site state, so carrying it in the comparison would
+    /// break content equality
     fn eq(&self, other: &Self) -> bool {
         self.version == other.version
             && self.vlad == other.vlad
@@ -186,16 +181,7 @@ impl From<Log> for Vec<u8> {
 
 impl EncodeIntoBuffer for Log {
     fn encode_into_buffer(&self, v: &mut Vec<u8>) {
-        match self.form {
-            #[cfg(feature = "multiformats")]
-            crate::wire::WireForm::Multiformats => {
-                crate::serde::multiformats::log::encode_into_buffer(self, v);
-            }
-            #[cfg(feature = "vbare")]
-            crate::wire::WireForm::Vbare => {
-                v.extend_from_slice(&crate::serde::vbare::log::seal(self));
-            }
-        }
+        crate::serde::multiformats::log::encode_into_buffer(self, v);
     }
 }
 
@@ -219,23 +205,10 @@ impl<'a> TryFrom<&'a [u8]> for Log {
 impl<'a> TryDecodeFrom<'a> for Log {
     type Error = crate::Error;
 
-    /// The decoder reads the form of the bytes: the sealed header of the
-    /// sealed form, and the sigil varuint of the multiformats form,
-    /// whose first byte carries the continuation bit set.
+    /// The decoder reads the canonical multiformats sigil frame, whose
+    /// sigil varuint opens the frame.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        #[cfg(feature = "vbare")]
-        if crate::wire::is_sealed_header(bytes) {
-            let log = crate::serde::vbare::log::open(bytes)?;
-            return Ok((log, &[]));
-        }
-        #[cfg(feature = "multiformats")]
-        {
-            crate::serde::multiformats::log::parse(bytes)
-        }
-        #[cfg(not(feature = "multiformats"))]
-        {
-            Err(LogError::MissingSigil.into())
-        }
+        crate::serde::multiformats::log::parse(bytes)
     }
 }
 
@@ -376,9 +349,8 @@ impl<'a> VerifyIter<'a> {
         }
 
         // the previous link is the exact address of the previous entry,
-        // and the null link at the genesis entry, in the wire form of
-        // the entry
-        if entry.prev_bytes() != entry.wire_form().link_bytes(&self.previous_link) {
+        // and the null link at the genesis entry
+        if entry.prev_bytes() != crate::wire::link_bytes(&self.previous_link) {
             return Err(LogError::VerifyFailed {
                 msg: format!(
                     "the previous link of the entry does not match the address of \
@@ -540,7 +512,7 @@ impl<'a> VerifyIter<'a> {
         // of the check that passed
         let pass = match authorization {
             crate::proposal::RunAuthority::Authorization(lock) => {
-                let provider = run_provider(entry, *lock.purpose(), &ledger);
+                let provider = run_provider(*lock.purpose(), &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::EntryContext::new(
                     &mut stack,
@@ -559,7 +531,7 @@ impl<'a> VerifyIter<'a> {
                 authorization_pass(pass, entry)?
             }
             crate::proposal::RunAuthority::Genesis(lock, vlad_multisig) => {
-                let provider = run_provider(entry, Purpose::EventAuthorization, &ledger);
+                let provider = run_provider(Purpose::EventAuthorization, &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::GenesisContext::new(
                     &mut stack,
@@ -636,7 +608,7 @@ impl<'a> VerifyIter<'a> {
                 }
             })?;
             let challenge = crate::provider::possession_challenge(&body, *index)?;
-            let provider = run_provider(entry, Purpose::KeyPublication, &ledger);
+            let provider = run_provider(Purpose::KeyPublication, &ledger);
             let check = provider
                 .check_possession(
                     crate::provider::POSSESSION_CONTEXT,
@@ -667,7 +639,7 @@ impl<'a> VerifyIter<'a> {
         let mut reported: Vec<(&str, usize, ReportedRun)> = Vec::with_capacity(schedule.len());
         for run in schedule {
             let lock = governing[run.binding].lock();
-            let provider = run_provider(entry, *lock.purpose(), &ledger);
+            let provider = run_provider(*lock.purpose(), &ledger);
             let mut stack = multi_proof::Stack::new();
             let op = run.op.and_then(|index| entry.ops().get(index));
             let outcome = crate::context::BindingContext::new(
@@ -795,12 +767,8 @@ fn authorization_pass(pass: Option<Pass>, entry: &Entry) -> Result<Pass, crate::
 }
 
 /// one provider for one lock run, seeded on the threaded ledger
-///
-/// The provider hashes and mints in the wire form of the entry the run
-/// processes, so the run values of a vbare log squeeze the digest
-/// framings of the vbare form in every build that verifies it.
-fn run_provider(entry: &Entry, purpose: Purpose, seed: &OneTimePairs) -> PlogProvider {
-    PlogProvider::with_wire_form(purpose, entry.wire_form(), Vec::new()).with_seed(seed)
+fn run_provider(purpose: Purpose, seed: &OneTimePairs) -> PlogProvider {
+    PlogProvider::new(purpose, Vec::new()).with_seed(seed)
 }
 
 /// the run-failure wrap of one context construction
@@ -883,7 +851,6 @@ fn consume_delta(after: &OneTimePairs, before: &OneTimePairs) -> OneTimePairs {
 /// At a lipmaa position, which the lipmaa hop computation of the crate
 /// alone names, the link names the exact address of its target, and at
 /// a position that is not a lipmaa position the link is the null form.
-/// The links and the null form ride the wire form of the entry.
 ///
 /// # Errors
 ///
@@ -900,7 +867,7 @@ fn check_lipmaa(entry: &Entry, entries: &[(Multihash, &Entry)]) -> Result<(), cr
             .map(|(_, target)| *target);
         match target {
             Some(target) => {
-                if entry.lipmaa_bytes() != entry.wire_form().link_bytes(target.address()) {
+                if entry.lipmaa_bytes() != crate::wire::link_bytes(target.address()) {
                     return Err(LogError::InvalidLipmaaLink {
                         seqno: entry.seqno().as_u64(),
                         expected_target: expected.as_u64(),
@@ -921,7 +888,7 @@ fn check_lipmaa(entry: &Entry, entries: &[(Multihash, &Entry)]) -> Result<(), cr
                 .into());
             }
         }
-    } else if entry.lipmaa_bytes() != entry.wire_form().null_link() {
+    } else if entry.lipmaa_bytes() != crate::wire::null_link() {
         return Err(LogError::UnexpectedLipmaaLink {
             seqno: entry.seqno().as_u64(),
         }
@@ -1032,7 +999,7 @@ fn validate_fork_candidate(
 
     // the previous link is the exact address of that entry, and the
     // null link before the first position
-    if entry.prev_bytes() != entry.wire_form().link_bytes(&fork.previous_link) {
+    if entry.prev_bytes() != crate::wire::link_bytes(&fork.previous_link) {
         return Err(LogError::VerifyFailed {
             msg: format!(
                 "the previous link of the entry does not match the address of \
@@ -1149,7 +1116,7 @@ fn build_pass<'a>(
         previous_link: Multihash::default(),
         state: Kvp::new(),
         governing: Vec::new(),
-        vlad_bytes: log.form.vlad_bytes(&log.vlad),
+        vlad_bytes: log.vlad.encode_into(),
         committed_seed: committed_seed.cloned(),
         appended,
         record: OneTimePairs::new(),
@@ -1286,7 +1253,7 @@ impl Log {
         // the state, the record, and the chain fields the fork position
         // fixes
         let fork = fork_state(self, first.seqno().as_u64())?;
-        let vlad_bytes = self.form.vlad_bytes(&self.vlad);
+        let vlad_bytes = self.vlad.encode_into();
         let entries = pass_entries(self);
 
         // the verified candidates, in call order, each over its own
@@ -1371,7 +1338,7 @@ impl Log {
         let seqno = entry.seqno().as_u64();
         let replacement = {
             let fork = fork_state(self, seqno)?;
-            let vlad_bytes = self.form.vlad_bytes(&self.vlad);
+            let vlad_bytes = self.vlad.encode_into();
             let entries = pass_entries(self);
             // the position names an entry of the log, or nothing takes
             // its place
@@ -1465,7 +1432,6 @@ fn replay(
 #[derive(Clone, Debug, Default)]
 pub struct Builder {
     version: Version,
-    form: crate::wire::WireForm,
     vlad: Option<Vlad>,
     foot: Option<Multihash>,
     head: Option<Multihash>,
@@ -1477,13 +1443,6 @@ impl Builder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// set the wire form of the log and its entries
-    #[must_use]
-    pub fn with_wire_form(mut self, form: crate::wire::WireForm) -> Self {
-        self.form = form;
-        self
     }
 
     /// set the vlad identifier
@@ -1556,7 +1515,6 @@ impl Builder {
             )
         };
         Ok(Log {
-            form: self.form,
             version: self.version,
             vlad,
             foot,
@@ -1648,7 +1606,7 @@ mod tests {
                 .expect("the key builder stages")
                 .try_build()
                 .expect("the key mints");
-        let public = crate::wire::DEFAULT_WIRE_FORM.key_bytes(
+        let public = Vec::from(
             &ViewBuilder::new(&primary)
                 .conv()
                 .build()
@@ -1741,10 +1699,7 @@ mod tests {
         // the vlad of the drive, whose message is the root lock
         let vlad = VladBuilder::default()
             .with_signing_key(&primary)
-            .with_message(
-                &crate::wire::vlad_message_bytes(governing[0].lock())
-                    .expect("the root lock of the test wires"),
-            )
+            .with_message(&crate::wire::vlad_message_bytes(governing[0].lock()))
             .try_build()
             .expect("the VLAD builds");
 

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The multiformats wire form of [`Entry`]
+//! The multiformats form of [`Entry`]
 //!
-//! Present only with the `multiformats` feature. One multiformats entry
+//! One multiformats entry
 //! is the varuint of the
 //! [the provenance-log-entry codec](multi_codec::Codec::ProvenanceLogEntry)
 //! code, then the version, the VLAD, the framed previous link, the
@@ -206,16 +206,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     }
     // digest the complete consumed span into the entry address, so
     // the staged entry seals to the address of its own wire
-    let mut entry = Entry::staged(
-        crate::wire::WireForm::Multiformats,
-        version,
-        vlad,
-        prev,
-        lipmaa,
-        seqno,
-        ops,
-        locks,
-    );
+    let mut entry = Entry::staged(version, vlad, prev, lipmaa, seqno, ops, locks);
     for (name, proof_bytes) in proofs {
         entry.insert_proof(name, proof_bytes);
     }

@@ -13,8 +13,6 @@ use crate::error::OpError;
 use crate::proof::Multiproof;
 use multi_codec::Codec;
 use multi_hash::{Builder, Multihash};
-#[cfg(not(feature = "multiformats"))]
-use multi_util::CodecInfo as _;
 use std::fmt;
 
 /// the digest byte count of one lock address
@@ -67,29 +65,6 @@ fn lock_multihash(canonical: &[u8]) -> Result<Multihash, multi_hash::Error> {
     }
 }
 
-/// the full multihash framing of one digest
-///
-/// The framing carries the codec varuint, the digest length varuint,
-/// and the digest bytes, the byte form the multiformats module of
-/// multi-hash produces, so the address holds the same framing in every
-/// form of the build.
-fn framed_bytes(multihash: &Multihash) -> Vec<u8> {
-    #[cfg(feature = "multiformats")]
-    return Vec::from(multihash);
-    #[cfg(not(feature = "multiformats"))]
-    {
-        use multi_trait::EncodeIntoBuffer as _;
-        let bytes = multihash.as_ref();
-        let mut out = Vec::with_capacity(4 + bytes.len());
-        u64::from(multihash.codec()).encode_into_buffer(&mut out);
-        u64::try_from(bytes.len())
-            .unwrap_or(u64::MAX)
-            .encode_into_buffer(&mut out);
-        out.extend_from_slice(bytes);
-        out
-    }
-}
-
 impl LockAddress {
     /// the address of one canonical lock byte sequence
     ///
@@ -104,31 +79,24 @@ impl LockAddress {
         // the tests of this module reject loudly: its byte length falls
         // out of the 66-byte address form, and every consumer of the
         // address bytes validates the length.
-        Self(framed_bytes(&lock_multihash(canonical).unwrap_or_default()))
+        Self(Vec::from(&lock_multihash(canonical).unwrap_or_default()))
     }
 
-    /// the address of one verifiable lock container, in the wire form
+    /// the address of one verifiable lock container
     ///
-    /// The digest runs over the canonical container bytes of the form,
-    /// so one container carries one address per form: the address of a
-    /// vbare log's lock hashes the sealed bytes, and the address of the
-    /// same container in a multiformats log hashes the multiformats
-    /// frame.
+    /// The digest runs over the canonical container bytes, so one
+    /// container always carries one address.
     ///
     /// # Errors
     ///
     /// Reports [`OpError::InvalidEncoding`] when the multihash of the
     /// canonical lock bytes rejects.
-    pub fn of_lock(lock: &Multiproof, form: crate::wire::WireForm) -> Result<Self, OpError> {
-        let canonical = form
-            .container_wire(lock)
-            .map_err(|why| OpError::InvalidEncoding {
-                reason: format!("the lock container does not wire: {why}"),
-            })?;
+    pub fn of_lock(lock: &Multiproof) -> Result<Self, OpError> {
+        let canonical = lock.encode();
         let mh = lock_multihash(&canonical).map_err(|why| OpError::InvalidEncoding {
             reason: format!("the lock multihash rejected: {why}"),
         })?;
-        Ok(Self(framed_bytes(&mh)))
+        Ok(Self(Vec::from(&mh)))
     }
 
     /// the address of one byte sequence of the address length, or not
@@ -255,33 +223,12 @@ mod tests {
     #[test]
     fn test_of_lock_digest_matches_the_canonical_bytes() {
         let container = container();
-        #[cfg(feature = "multiformats")]
-        {
-            let canonical = crate::wire::WireForm::Multiformats
-                .container_wire(&container)
-                .expect("the container of the test wires");
-            let direct = LockAddress::digest(&canonical);
-            // the fallible surface carries the same address on the run
-            assert_eq!(
-                LockAddress::of_lock(&container, crate::wire::WireForm::Multiformats)
-                    .unwrap()
-                    .as_bytes(),
-                direct.as_bytes()
-            );
-        }
-        #[cfg(feature = "vbare")]
-        {
-            let canonical = crate::wire::WireForm::Vbare
-                .container_wire(&container)
-                .expect("the container of the test wires");
-            let direct = LockAddress::digest(&canonical);
-            // the fallible surface carries the same address on the run
-            assert_eq!(
-                LockAddress::of_lock(&container, crate::wire::WireForm::Vbare)
-                    .unwrap()
-                    .as_bytes(),
-                direct.as_bytes()
-            );
-        }
+        let canonical = crate::wire::container_wire(&container);
+        let direct = LockAddress::digest(&canonical);
+        // the fallible surface carries the same address on the run
+        assert_eq!(
+            LockAddress::of_lock(&container).unwrap().as_bytes(),
+            direct.as_bytes()
+        );
     }
 }

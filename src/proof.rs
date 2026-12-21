@@ -320,7 +320,7 @@ pub type Multiproof = multi_proof::Multiproof<Purpose, Family, PlogEngine>;
 
 #[cfg(test)]
 mod tests {
-    use super::{Family, InvalidTypeError, Purpose};
+    use super::{Family, InvalidTypeError, Multiproof, Purpose};
     use crate::engine::{LockInstruction, PlogEngine};
     use multi_trait::{EncodeInto, TryDecodeFrom};
     use multi_transcript::ValueIndex;
@@ -344,7 +344,6 @@ mod tests {
         ])
         .try_build()
         .map(|container| crate::wire::container_wire(&container))
-        .unwrap()
         .expect("the container of the test wires")
     }
 
@@ -402,7 +401,7 @@ mod tests {
     #[test]
     fn test_container_wire_carries_purpose_and_family() {
         let bytes = container_wire();
-        let decoded = crate::wire::container_from_wire(bytes.as_slice()).unwrap();
+        let decoded = Multiproof::try_from(bytes.as_slice()).unwrap();
         assert_eq!(decoded.purpose(), &Purpose::EventAuthorization);
         assert_eq!(decoded.family(), &Family::Signature);
         assert_eq!(

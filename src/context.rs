@@ -335,14 +335,8 @@ impl<C> RunCore<'_, C> {
         }
         let index = rest.parse::<usize>().ok()?;
         let op = ops.get(index)?;
-        // the op bytes ride the wire form of the entry: the
-        // multiformats op frame, or the sealed op message
-        match self.entry.wire_form() {
-            #[cfg(feature = "multiformats")]
-            crate::wire::WireForm::Multiformats => Some(EncodeInto::encode_into(op)),
-            #[cfg(feature = "vbare")]
-            crate::wire::WireForm::Vbare => Some(crate::serde::vbare::op::seal(op)),
-        }
+        // the op bytes ride the multiformats op frame of the entry
+        Some(EncodeInto::encode_into(op))
     }
 
     /// the values of the reserved `/locks` folder, by binding path
@@ -368,12 +362,10 @@ impl<C> RunCore<'_, C> {
         bindings
             .iter()
             .find(|binding| binding.path() == &path)
-            .and_then(|binding| {
-                // the container of the binding rides the wire form of the
-                // entry the run processes, so the bytes the run hashes are
-                // the bytes of the log's form, not the bytes of the build
-                // default
-                self.entry.wire_form().container_wire(binding.lock()).ok()
+            .map(|binding| {
+                // the container of the binding rides the canonical
+                // multiformats container frame the lock addresses hash
+                crate::wire::container_wire(binding.lock())
             })
     }
 
@@ -976,21 +968,8 @@ impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
                     let message = self.pop_bytes(tag)?;
                     // the proof operand is a canonical form: the
                     // leading codec varuint names the proof form the
-                    // provider checks the payload through, and the
-                    // sealed form carries its own canonical header
-                    #[cfg(feature = "vbare")]
-                    let sealed = crate::wire::is_sealed_header(proof.as_slice());
-                    #[cfg(not(feature = "vbare"))]
-                    let sealed = false;
-                    #[cfg(feature = "multiformats")]
-                    if !sealed && Codec::try_decode_from(proof.as_slice()).is_err() {
-                        return Err(EvalError::InvalidOperand { tag });
-                    }
-                    // no build carries the multiformats codec sigil
-                    // decode behind the `vbare` feature alone, where the
-                    // sealed header is the only canonical proof form
-                    #[cfg(not(feature = "multiformats"))]
-                    if !sealed {
+                    // provider checks the payload through
+                    if Codec::try_decode_from(proof.as_slice()).is_err() {
                         return Err(EvalError::InvalidOperand { tag });
                     }
                     let check = self
@@ -1089,15 +1068,9 @@ impl<'a, C> GenesisContext<'a, C> {
         signer: Option<Vec<u8>>,
     ) -> Result<Self, EvalError> {
         // the message bytes the VLAD carries, which the combined
-        // signature checks, ride the wire form of the decoded entry, so
-        // the check binds the bytes of the log's form in every build
-        let container =
-            entry
-                .wire_form()
-                .vlad_message(genesis)
-                .map_err(|why| EvalError::Provider {
-                    source: Box::new(why),
-                })?;
+        // signature checks, ride the canonical multiformats container
+        // frame, the same bytes the lock addresses hash
+        let container = crate::wire::vlad_message_bytes(genesis);
         Ok(Self {
             core: RunCore::new(
                 stack,

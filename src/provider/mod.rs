@@ -199,8 +199,8 @@ impl PassDetailled for Check {
 
 /// The detail of one passed signature check
 ///
-/// The key carries the wire form of the public key the check spoke
-/// for, the class carries the registry classification of the proof
+/// The key carries the Multikey byte form of the public key the check
+/// spoke for, the class carries the registry classification of the proof
 /// codec, and the leaf carries the one-time leaf position the check
 /// consumed for a stateful codec. A codec that carries no one-time
 /// state carries no leaf.
@@ -337,16 +337,6 @@ pub struct PlogProvider {
     /// the run purpose whose codec allowlist gates the signature methods
     purpose: Purpose,
 
-    /// the wire form the provider mints and hashes in
-    ///
-    /// The handle bytes of the keyring, the sign outputs, and the framed
-    /// digest rides speak this form: the wire form of the log the
-    /// provider runs over. The default carries the build's default form,
-    /// and a provider over a log of another form files its keys, signs,
-    /// and hashes in that log's form, so the bytes of one run speak the
-    /// one form of one log.
-    form: crate::wire::WireForm,
-
     /// the held keys, filed under the `Multikey` wire bytes of their
     /// derived public keys
     ///
@@ -375,43 +365,16 @@ impl PlogProvider {
     /// handle. The persister registers through
     /// [the persister closure](Self::persist_with) before the run signs with a
     /// stateful one-time codec.
-    ///
-    /// The provider mints its handles in the build's default wire form,
-    /// so a run over a log of another form constructs through
-    /// [`PlogProvider::with_wire_form`], whose keys, signs, and hashes
-    /// ride that log's form.
     #[must_use]
     pub fn new(purpose: Purpose, keys: Vec<Multikey>) -> Self {
-        Self::with_wire_form(purpose, crate::wire::DEFAULT_WIRE_FORM, keys)
-    }
-
-    /// a provider over the given purpose, wire form, and keys
-    ///
-    /// The wire form routes every byte string the provider mints: the
-    /// keyring handles, the sign outputs, and the framed digests of the
-    /// `hash` outputs speak the given form. A provider over a log of one
-    /// form carries that log's form, so its ring keys resolve the handle
-    /// bytes the log's proofs carry and its run values hash the bytes of
-    /// that form.
-    ///
-    /// # Errors
-    ///
-    /// A key that fails its public derivation files under no handle.
-    #[must_use]
-    pub fn with_wire_form(
-        purpose: Purpose,
-        form: crate::wire::WireForm,
-        keys: Vec<Multikey>,
-    ) -> Self {
         let mut ring = BTreeMap::new();
         for key in keys {
-            if let Ok(handle) = handle_of(&key, form) {
+            if let Ok(handle) = handle_of(&key) {
                 ring.insert(handle, key);
             }
         }
         Self {
             purpose,
-            form,
             keys: ring,
             guard: Mutex::new(SignStateGuard::new()),
             persist: Mutex::new(None),
@@ -533,9 +496,9 @@ impl PlogProvider {
 /// the check outcome of one signature check
 ///
 /// A failed check carries no detail. A passed check carries the pass
-/// detail of the check: the wire form of the checked public key, the
-/// registry classification of the proof codec, and the one-time leaf
-/// the check consumed.
+/// detail of the check: the Multikey byte form of the checked public
+/// key, the registry classification of the proof codec, and the
+/// one-time leaf the check consumed.
 fn signed_check(
     passed: bool,
     public_key: &[u8],
@@ -558,7 +521,7 @@ impl CryptoProvider for PlogProvider {
     type Error = ProviderError;
 
     fn hash(&self, data: &[u8], codec: &[u8]) -> Result<Vec<u8>, Self::Error> {
-        hash_data(data, codec, self.form)
+        hash_data(data, codec)
     }
 
     fn sign(
@@ -580,11 +543,11 @@ impl CryptoProvider for PlogProvider {
         }
         if xeddsa::is_xeddsa_codec(signing) {
             let signed = xeddsa::sign(key, challenge)?;
-            return Ok(signature::multisig_wire_bytes(&signed, self.form));
+            return Ok(signature::multisig_wire_bytes(&signed));
         }
         if !signature::is_stateful_codec(signing) {
             let signed = signature::sign(key, challenge)?;
-            return Ok(signature::multisig_wire_bytes(&signed, self.form));
+            return Ok(signature::multisig_wire_bytes(&signed));
         }
         // a stateful one-time key consumes one leaf per sign: the
         // successor state leaves first, then the ledger backs the leaf
@@ -605,7 +568,7 @@ impl CryptoProvider for PlogProvider {
         lock(&self.guard)
             .record_leaf(key_handle, leaf)
             .map_err(|_| ProviderError::StatefulGuardViolation)?;
-        Ok(signature::multisig_wire_bytes(&signed, self.form))
+        Ok(signature::multisig_wire_bytes(&signed))
     }
 
     fn encapsulate(&self, plaintext: &[u8], public_key: &[u8]) -> Result<Vec<u8>, Self::Error> {
@@ -713,22 +676,21 @@ impl CryptoProvider for PlogProvider {
     }
 }
 
-/// the `Multikey` wire bytes of the public key one held key derives, in
-/// the given wire form
+/// the `Multikey` wire bytes of the public key one held key derives
 ///
 /// # Errors
 ///
 /// Reports [`ProviderError::KeyMaterial`] when the key derives no public
 /// key.
-fn handle_of(key: &Multikey, form: crate::wire::WireForm) -> Result<Vec<u8>, ProviderError> {
+fn handle_of(key: &Multikey) -> Result<Vec<u8>, ProviderError> {
     let public = KeyViewBuilder::new(key)
         .conv()
         .build()
         .and_then(|view| view.to_public_key())
         .map_err(|e| ProviderError::KeyMaterial(e.to_string()))?;
-    // the handle rides the wire form of the log the provider runs over,
-    // like every key byte string the log and its provider share
-    Ok(form.key_bytes(&public))
+    // the handle rides the Multikey bytes, like every key byte string
+    // the log and its provider share
+    Ok(Vec::from(&public))
 }
 
 /// locks a mutex and recovers from poisoning
@@ -750,8 +712,7 @@ fn persist_key(persist: &Mutex<Option<PersistClosure>>, key: &Multikey) {
     }
 }
 
-/// the multihash framing of one digest of `data` under `codec`, in the
-/// given wire form
+/// the multihash framing of one digest of `data` under `codec`
 ///
 /// The extendable-output `shake` codecs reject: every hash the provider
 /// serves produces one fixed output. The `blake3` codec carries one
@@ -763,24 +724,9 @@ fn persist_key(persist: &Mutex<Option<PersistClosure>>, key: &Multikey) {
 /// Reports [`ProviderError::CodecDecode`] for a malformed codec framing,
 /// [`ProviderError::UnknownCodec`] for a codec the hash engine does not
 /// serve, and [`ProviderError::Hash`] when the hashing itself fails.
-fn hash_data(
-    data: &[u8],
-    codec: &[u8],
-    form: crate::wire::WireForm,
-) -> Result<Vec<u8>, ProviderError> {
-    #[cfg(feature = "multiformats")]
+fn hash_data(data: &[u8], codec: &[u8]) -> Result<Vec<u8>, ProviderError> {
     let (hash_codec, rest) = multi_codec::Codec::try_decode_from(codec)
         .map_err(|_| ProviderError::CodecDecode("hash codec"))?;
-    #[cfg(not(feature = "multiformats"))]
-    let (hash_codec, rest) = {
-        let (code, rest) =
-            u64::try_decode_from(codec).map_err(|_| ProviderError::CodecDecode("hash codec"))?;
-        (
-            multi_codec::Codec::try_from(code)
-                .map_err(|_| ProviderError::CodecDecode("hash codec"))?,
-            rest,
-        )
-    };
     if !rest.is_empty() {
         return Err(ProviderError::CodecDecode("hash codec"));
     }
@@ -799,46 +745,22 @@ fn hash_data(
     let digest = builder
         .try_build()
         .map_err(|e| ProviderError::Hash(e.to_string()))?;
-    match form {
-        #[cfg(feature = "multiformats")]
-        crate::wire::WireForm::Multiformats => Ok(Vec::<u8>::from(digest)),
-        #[cfg(feature = "vbare")]
-        crate::wire::WireForm::Vbare => Ok(multi_util::serde::vbare::VbareValue::seal(&digest)),
-    }
+    Ok(Vec::<u8>::from(digest))
 }
 
-/// the multihash value of one framed digest ride, in the bytes' form
-///
-/// The sealed bytes open through the sealed reader, and every other byte
-/// sequence decodes the multiformats framing, so a build reads the forms
-/// it carries: the both-forms build reads the form its bytes carry, and
-/// the sealed build rejects the unsealed framing through the same sealed
-/// reader.
+/// the multihash value of one framed digest ride
 ///
 /// # Errors
 ///
 /// Reports [`ProviderError::CodecDecode`] for a digest that does not
-/// decode in any form the build carries.
+/// decode, and for trailing bytes behind the framing.
 fn framed_multihash(bytes: &[u8]) -> Result<Multihash, ProviderError> {
-    #[cfg(feature = "vbare")]
-    if crate::wire::is_sealed_header(bytes) {
-        return <Multihash as multi_util::serde::vbare::VbareValue>::open(bytes)
-            .map_err(|_| ProviderError::CodecDecode("digest framing"));
+    let (framed, rest) = Multihash::try_decode_from(bytes)
+        .map_err(|_| ProviderError::CodecDecode("digest framing"))?;
+    if !rest.is_empty() {
+        return Err(ProviderError::CodecDecode("digest framing"));
     }
-    #[cfg(feature = "multiformats")]
-    {
-        let (framed, rest) = Multihash::try_decode_from(bytes)
-            .map_err(|_| ProviderError::CodecDecode("digest framing"))?;
-        if !rest.is_empty() {
-            return Err(ProviderError::CodecDecode("digest framing"));
-        }
-        Ok(framed)
-    }
-    #[cfg(not(feature = "multiformats"))]
-    {
-        <Multihash as multi_util::serde::vbare::VbareValue>::open(bytes)
-            .map_err(|_| ProviderError::CodecDecode("digest framing"))
-    }
+    Ok(framed)
 }
 
 /// the preimage check over one multihash-framed digest
@@ -983,7 +905,7 @@ mod tests {
     const SEED: &[u8] = &[0x07u8; 32];
 
     /// the provider over one held ML-DSA-65 key, its derived public key
-    /// wire form, and its handle
+    /// bytes, and its handle
     fn mldsa_fixture(purpose: Purpose) -> (PlogProvider, Multikey, Vec<u8>) {
         let secret = KeyBuilder::new(multi_codec::Codec::MlDsa65Priv)
             .with_key_bytes(SEED)
@@ -996,7 +918,7 @@ mod tests {
                 .expect("the conv view builds");
             view.to_public_key().expect("the public key derives")
         };
-        let handle = crate::wire::DEFAULT_WIRE_FORM.key_bytes(&public);
+        let handle = Vec::from(&public);
         (PlogProvider::new(purpose, vec![secret]), public, handle)
     }
 
@@ -1006,15 +928,10 @@ mod tests {
         builder.update(preimage);
         builder.output_len(len);
         let digest = builder.try_build().expect("the digest builds");
-        match crate::wire::DEFAULT_WIRE_FORM {
-            #[cfg(feature = "multiformats")]
-            crate::wire::WireForm::Multiformats => Vec::<u8>::from(digest),
-            #[cfg(feature = "vbare")]
-            crate::wire::WireForm::Vbare => multi_util::serde::vbare::VbareValue::seal(&digest),
-        }
+        Vec::<u8>::from(digest)
     }
 
-    /// the canonical codec operand bytes, the varuint both forms carry
+    /// the canonical codec operand bytes, the varuint the framing carries
     fn codec_operand(codec: multi_codec::Codec) -> Vec<u8> {
         use multi_trait::EncodeIntoBuffer as _;
         let mut bytes = Vec::new();
@@ -1062,29 +979,17 @@ mod tests {
     /// of the codec its framing names
     #[test]
     fn test_the_hash_rules_reject_the_shake_codecs_and_a_short_digest() {
-        // one multihash framing of raw digest bytes, in the form the
-        // build opens: the multiformats form writes the multihash
-        // frame, and the sealed form writes the sealed message it opens,
-        // with the same codec and digest bytes behind the framing
+        // one multihash framing of raw digest bytes: the multiformats
+        // frame carries the codec and the digest length ahead of the
+        // digest bytes
         fn framed_digest_bytes(codec: multi_codec::Codec, digest: &[u8]) -> Vec<u8> {
             use multi_trait::EncodeIntoBuffer as _;
 
             let mut bytes = Vec::new();
-            #[cfg(feature = "multiformats")]
-            {
-                u64::from(codec).encode_into_buffer(&mut bytes);
-                u64::try_from(digest.len())
-                    .unwrap_or(u64::MAX)
-                    .encode_into_buffer(&mut bytes);
-            }
-            #[cfg(not(feature = "multiformats"))]
-            {
-                bytes.extend_from_slice(&[0x01, 0x00]);
-                u64::from(codec).encode_into_buffer(&mut bytes);
-                u64::try_from(digest.len())
-                    .unwrap_or(u64::MAX)
-                    .encode_into_buffer(&mut bytes);
-            }
+            u64::from(codec).encode_into_buffer(&mut bytes);
+            u64::try_from(digest.len())
+                .unwrap_or(u64::MAX)
+                .encode_into_buffer(&mut bytes);
             bytes.extend_from_slice(digest);
             bytes
         }
@@ -1206,8 +1111,7 @@ mod tests {
             .with_key_bytes(SEED)
             .try_build()
             .expect("the secret key builds");
-        let handle =
-            handle_of(&secret, crate::wire::DEFAULT_WIRE_FORM).expect("the handle derives");
+        let handle = handle_of(&secret).expect("the handle derives");
         let provider = PlogProvider::new(Purpose::EventAuthorization, vec![secret]);
         let error = provider.sign(&[], b"message", &handle).unwrap_err();
         assert!(
@@ -1241,8 +1145,7 @@ mod tests {
             .expect("the builder generates")
             .try_build()
             .expect("the secret key builds");
-            let handle =
-                handle_of(&secret, crate::wire::DEFAULT_WIRE_FORM).expect("the handle derives");
+            let handle = handle_of(&secret).expect("the handle derives");
             let persisted = Arc::new(AtomicUsize::new(0));
             let counter = Arc::clone(&persisted);
             let provider = PlogProvider::new(Purpose::EventAuthorization, vec![secret])
