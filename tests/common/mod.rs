@@ -343,7 +343,7 @@ impl Signer {
                 return;
             }
             let keys = self.keys.clone();
-            for (position, public) in keys.iter().map(|key| public_bytes(key)).enumerate() {
+            for (position, public) in keys.iter().map(public_bytes).enumerate() {
                 if let Some(next) = sink.get(&public) {
                     self.keys[position] = next.clone();
                 }
