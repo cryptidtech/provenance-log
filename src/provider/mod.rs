@@ -339,6 +339,15 @@ pub struct PlogProvider {
 
     /// the held keys, filed under the `Multikey` wire bytes of their
     /// derived public keys
+    ///
+    /// The map handle is the public byte form of the key, the byte form
+    /// the check methods receive, so the handle alone rides every
+    /// disclosure. The map value is the full key form the run holds in
+    /// place: the sign methods pass the held key by reference to the
+    /// codec machinery of its family (`signature`, `xeddsa`, the stateful
+    /// sign view, and the `mpcith` proof machinery, whose witness wraps
+    /// the derived secret material in `Zeroizing`), and the provider
+    /// itself copies, extracts, and emits no secret byte of it.
     keys: BTreeMap<Vec<u8>, Multikey>,
 
     /// the one-time leaf consumption of the run

@@ -14,7 +14,7 @@
 //! decision rule evaluates.
 //!
 //! A grant is a lock whose verifier transcript carries at least one
-//! signature, threshold, or possession check ([`is_grant`]). The binding
+//! signature, threshold, or possession check ([`is_grant`](crate::lock::is_grant)). The binding
 //! at `/` must be a grant, so every collection of the decision rule
 //! holds one.
 
@@ -30,13 +30,13 @@ use std::fmt;
 /// A grant is a lock whose verifier transcript holds at least one
 /// combined-signature, detached-signature, threshold, or possession
 /// check: one instruction of the tags of
-/// [`LockInstruction::CheckCombinedSignature`],
-/// [`LockInstruction::CheckCombinedSignatureVerify`],
-/// [`LockInstruction::CheckDetachedSignature`],
-/// [`LockInstruction::CheckDetachedSignatureVerify`],
-/// [`LockInstruction::CheckThreshold`],
-/// [`LockInstruction::CheckThresholdVerify`], or
-/// [`LockInstruction::CheckPossessionVerify`].
+/// [`LockInstruction::CheckCombinedSignature`](crate::engine::LockInstruction::CheckCombinedSignature),
+/// [`LockInstruction::CheckCombinedSignatureVerify`](crate::engine::LockInstruction::CheckCombinedSignatureVerify),
+/// [`LockInstruction::CheckDetachedSignature`](crate::engine::LockInstruction::CheckDetachedSignature),
+/// [`LockInstruction::CheckDetachedSignatureVerify`](crate::engine::LockInstruction::CheckDetachedSignatureVerify),
+/// [`LockInstruction::CheckThreshold`](crate::engine::LockInstruction::CheckThreshold),
+/// [`LockInstruction::CheckThresholdVerify`](crate::engine::LockInstruction::CheckThresholdVerify), or
+/// [`LockInstruction::CheckPossessionVerify`](crate::engine::LockInstruction::CheckPossessionVerify).
 pub const GRANT_TAGS: [u64; 7] = [12, 13, 14, 15, 26, 27, 30];
 
 /// whether the verifier transcript of one lock carries at least one
@@ -365,13 +365,10 @@ mod tests {
         ];
         let (check, signers) =
             multi_transcript::ThresholdMinimum::pair(2, 3).expect("the pair builds");
-        let threshold = vec![
-            threshold_pushes(),
-            vec![LockInstruction::CheckThreshold(check, signers)],
-            threshold_pushes(),
-            vec![LockInstruction::CheckThresholdVerify(check, signers)],
-        ]
-        .concat();
+        let mut threshold = threshold_pushes();
+        threshold.push(LockInstruction::CheckThreshold(check, signers));
+        threshold.extend(threshold_pushes());
+        threshold.push(LockInstruction::CheckThresholdVerify(check, signers));
         assert!(is_grant(&container(grant)));
         assert!(!is_grant(&container(pushes())));
         assert!(is_grant(&container(threshold)));

@@ -50,6 +50,7 @@ use crate::entry::{Entry, SIGIL};
 use crate::error::{EntryError, LogError, ProposalError};
 use crate::ladder::{Candidate, LadderError, select_winner};
 use crate::lock::LockBinding;
+use crate::lock::ProofName;
 use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::Purpose;
 use crate::provider::PlogProvider;
@@ -72,6 +73,22 @@ const MAX_ENTRIES_PER_LOG: usize = crate::limits::MAX_ENTRIES_PER_LOG;
 /// The entry map of a log
 pub type Entries = BTreeMap<Multihash, Entry>;
 
+/// the validated run of one binding of the collection of one target
+///
+/// The verification report lists, for one target of the entry, the runs
+/// of the target's collection each with its proof name and its pass, in
+/// the order the rule fixes: the target's own binding first, then each
+/// folder above it, up to the binding at `/`, whose single run is the
+/// entry-authorization pass of the item itself. The targets sit in their
+/// canonical (proof-name) order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedRun {
+    /// the proof name the run carried
+    pub name: ProofName,
+    /// the pass of the run over its target
+    pub pass: Pass,
+}
+
 /// the validation outcome of one entry of a replay
 ///
 /// The items of a verification pass carry the pass of the
@@ -92,6 +109,8 @@ pub struct ReportedEntry {
     pub state: Kvp,
     /// the one-time positions the entry's runs consumed in this pass
     pub consumed: OneTimePairs,
+    /// the per-target runs of the entry, each from the target to `/`
+    pub runs: Vec<ReportedRun>,
 }
 
 /// The provenance log object
@@ -472,21 +491,21 @@ impl<'a> VerifyIter<'a> {
             entry: entry.clone(),
             state: proposed,
             consumed: run.consumed,
+            runs: run.runs,
         })
     }
 
-    /// run the locks of one entry, in specification order
+    /// resolve the schedule of the decision rule and run it
     ///
-    /// The entry-authorization run goes first, then the possession check
-    /// of every key-publishing op, then the op and binding runs of the
-    /// governing bindings, and the exact-proofs rule closes. One provider
-    /// run serves one run, and the ledger threads across them, so a leaf
-    /// position one run consumed rejects every later run of the same
-    /// entry. The entry-authorization pass carries the detail of the
-    /// check that passed; the other runs are count-only.
-    ///
-    /// The governing list is the locks list of the previous entry, and a
-    /// genesis entry runs over the genesis lock of its VLAD alone.
+    /// The resolution fixes the entry-authorization run and the
+    /// possession targets, whose positions the rule places in entry
+    /// order, and emits the op and binding run schedule that
+    /// [`Self::run_scheduled`] runs in the order the schedule carries.
+    /// The schedule is canonical by construction: `required_runs` sorts
+    /// it by proof name, and the governing list ascends by path, the
+    /// order `LockBinding::canonical` and the entry decoder enforce, so
+    /// the schedule order, the report order, and the decision stand on
+    /// the canonical forms alone.
     fn run_entry(
         entry: &'a Entry,
         committed: &Kvp,
@@ -497,13 +516,71 @@ impl<'a> VerifyIter<'a> {
     ) -> Result<EntryRun, crate::Error> {
         // the resolved runs of the entry over the governing list
         let runs = crate::proposal::resolve_runs(entry, governing)?;
+        Self::run_scheduled(
+            entry,
+            committed,
+            proposed,
+            governing,
+            seed,
+            record_seed,
+            &runs.authorization,
+            &runs.possessions,
+            &runs.bindings,
+        )
+    }
 
-        // the ledger the runs thread, grown from the seed of the entry
+    /// run the locks of one entry over one resolved schedule
+    ///
+    /// The entry-authorization run goes first, then the possession check
+    /// of every key-publishing op, then the op and binding runs in the
+    /// schedule order the caller passes, and the exact-proofs rule
+    /// closes. One provider run serves one run, and the ledger threads
+    /// across them, so a leaf position one run consumed rejects every
+    /// later run of the same entry. The entry-authorization pass carries
+    /// the detail of the check that passed; the other runs are count-only
+    /// and carry their passes in the report.
+    ///
+    /// The order-independence of the decision holds by construction, and
+    /// the schedule is the only part of the evaluation whose order
+    /// varies. Every run reads the state and the bindings the entry
+    /// replaces, whose bytes are fixed before any run opens, and no run
+    /// writes them. The schedule itself is a pure function of the
+    /// entry and the governing list, and the governing list carries the
+    /// canonical ascending binding order the lock binding constructor and
+    /// the decoder enforce, so the only order the caller may permute is
+    /// the run order. The one-time ledger, whose record threads across
+    /// the runs per entry, cannot flip a decision: it grows its consumed
+    /// sets and no run reads it except to consult the leaf positions the
+    /// seed and the earlier runs consumed, so a decision flip would need
+    /// two runs of one entry to demand the same leaf position of one key.
+    /// A well formed log cannot carry one, because the build threads its
+    /// own ledger across the same runs and rejects a double assignment,
+    /// and a log that carries one rejects under every order: one run
+    /// consumes the position first and the other fails after it, so the
+    /// failing run differs and the decision does not.
+    ///
+    /// The governing list is the locks list of the previous entry, and a
+    /// genesis entry runs over the genesis lock of its VLAD alone.
+    fn run_scheduled(
+        entry: &'a Entry,
+        committed: &Kvp,
+        proposed: &Kvp,
+        governing: &[LockBinding],
+        seed: &OneTimePairs,
+        record_seed: &OneTimePairs,
+        authorization: &crate::proposal::RunAuthority,
+        possessions: &[usize],
+        schedule: &[crate::proposal::RequiredRun],
+    ) -> Result<EntryRun, crate::Error> {
+        // the schedule is the sole authority for the order of the op and
+        // binding runs of the target: the run order varies with the
+        // schedule alone, and the entry-authorization run and the
+        // possession checks run in the entry order the rule fixes
         let mut ledger = seed.clone();
 
         // the entry-authorization run, whose pass must carry the detail
         // of the check that passed
-        let pass = match &runs.authorization {
+        let pass = match authorization {
             crate::proposal::RunAuthority::Authorization(lock) => {
                 let provider = run_provider(*lock.purpose(), &ledger);
                 let mut stack = multi_proof::Stack::new();
@@ -550,8 +627,8 @@ impl<'a> VerifyIter<'a> {
         // provider of the key-publication purpose, like the publication
         // proofs of the old wire ran
         let body = entry.encode_body();
-        for index in &runs.possessions {
-            let name = crate::lock::ProofName::op_possession(*index);
+        for index in possessions {
+            let name = ProofName::op_possession(*index);
             let Some(proof) = entry.proof(&name) else {
                 return Err(LogError::VerifyFailed {
                     msg: format!("the entry carries no possession proof {name}"),
@@ -625,8 +702,11 @@ impl<'a> VerifyIter<'a> {
         }
 
         // the op and binding runs of the governing bindings, one run per
-        // target
-        for run in &runs.bindings {
+        // target, in the schedule order the caller passes. A run that
+        // ends without a success rejects the entry, and every passing
+        // run carries its record in the report
+        let mut reported: Vec<(&str, usize, ReportedRun)> = Vec::with_capacity(schedule.len());
+        for run in schedule {
             let lock = governing[run.binding].lock();
             let provider = run_provider(*lock.purpose(), &ledger);
             let mut stack = multi_proof::Stack::new();
@@ -647,15 +727,35 @@ impl<'a> VerifyIter<'a> {
             .evaluate();
             ledger = provider.consumed_snapshot();
             let pass = run_pass_of(outcome, format!("the binding run {}", run.name), entry)?;
-            if pass.is_none() {
+            let Some(pass) = pass else {
                 return Err(LogError::VerifyFailed {
                     msg: format!("the binding run {} ended without a success", run.name),
                     seqno: Some(entry.seqno().as_u64()),
                     entry_link: Some(entry.address().clone()),
                 }
                 .into());
-            }
+            };
+            // the record carries the proof name of the run, and the
+            // target name and the binding position order the record in
+            // the canonical report order after the schedule loop ends
+            reported.push((
+                target_of(run.name.as_str()),
+                run.binding,
+                ReportedRun {
+                    name: run.name.clone(),
+                    pass,
+                },
+            ));
         }
+
+        // the canonical report order of the target runs, the order the
+        // schedule order cannot move: one target's runs from its own
+        // binding up to the binding above it, and the targets in
+        // proof-name order. The governing list ascends by path, so the
+        // greater binding position evaluates the deeper binding, and the
+        // descending position order walks the target toward the root
+        reported.sort_by(|one, other| one.0.cmp(other.0).then_with(|| other.1.cmp(&one.1)));
+        let targets = reported.into_iter().map(|(_, _, run)| run).collect();
 
         // the exact-proofs rule over the carried proof names
         crate::proposal::check_exact_proofs(entry, governing)?;
@@ -663,6 +763,7 @@ impl<'a> VerifyIter<'a> {
         let consumed = consume_delta(&ledger, record_seed);
         Ok(EntryRun {
             pass,
+            runs: targets,
             record: ledger,
             consumed,
         })
@@ -697,6 +798,8 @@ impl<'a> VerifyIter<'a> {
 struct EntryRun {
     /// the pass of the entry-authorization run
     pass: Pass,
+    /// the target runs of the pass, in the canonical report order
+    runs: Vec<ReportedRun>,
     /// the record the pass holds after the entry
     record: OneTimePairs,
     /// the positions the entry's runs consumed over the seed
@@ -785,6 +888,15 @@ fn run_pass_of(
             entry_link: Some(entry.address().clone()),
         }
         .into()),
+    }
+}
+
+/// the target name of one run name: the name before its `/lock` mark,
+/// so the name `op/2/lock/1` carries the target of op 2
+fn target_of(name: &str) -> &str {
+    match name.find("/lock/") {
+        Some(at) => &name[..at],
+        None => name,
     }
 }
 
@@ -1006,6 +1118,7 @@ fn validate_fork_candidate(
     )?;
     let EntryRun {
         pass,
+        runs,
         record,
         consumed,
     } = run;
@@ -1017,6 +1130,7 @@ fn validate_fork_candidate(
             entry: entry.clone(),
             state: proposed,
             consumed,
+            runs,
         },
         record,
     })
@@ -1515,5 +1629,254 @@ mod tests {
     #[test]
     fn test_the_builder_carries_the_current_version() {
         assert_eq!(Builder::new().version, Version::CURRENT);
+    }
+
+    /// the target runs of one pass decide and report identically in
+    /// every schedule order
+    ///
+    /// The schedule of the op and binding runs is the part of the
+    /// evaluation whose order varies, so the test builds one real entry
+    /// over a governing list that carries the root binding and one
+    /// delegate binding above two op targets. The decision rule runs the
+    /// two op targets' runs and one binding-change run of the delegate
+    /// binding, whose proofs the build carries like any other entry, and
+    /// the drive runs the schedule in the canonical order and in the
+    /// reverse order. The decision and the report ride both orders
+    /// identically, in the canonical report order. The delegate lock's
+    /// check binds the run's own proof over the challenge the entry body
+    /// squeezes, whose bytes the build and the verify squeeze alike.
+    #[test]
+    fn test_the_pass_rides_any_schedule_order() {
+        use std::collections::BTreeMap;
+
+        use crate::engine::LockInstruction;
+        use crate::entry::BuildInputs;
+        use crate::lock::LockBinding;
+        use crate::op::Op;
+        use crate::pairs::Kvp;
+        use crate::proof::{Family, Purpose};
+        use crate::proposal;
+        use crate::provider::PlogProvider;
+        use crate::types::SeqNo;
+        use crate::value::Value;
+        use multi_codec::Codec;
+        use multi_key::ViewBuilder;
+        use multi_proof::{Builder as ContainerBuilder, PublicValue, Reference};
+        use multi_transcript::ValueIndex;
+        use multi_vlad::Builder as VladBuilder;
+
+        let reference = |name: &str| {
+            PublicValue::Reference(
+                Reference::new(String::from(name)).expect("the reference name fits the cap"),
+            )
+        };
+        let push =
+            |index: u32| -> LockInstruction { LockInstruction::Push(ValueIndex::new(index)) };
+
+        // one ML-DSA key, whose public form the two locks bind and the
+        // prover handles name
+        let primary =
+            multi_key::Builder::new_from_random_bytes(Codec::MlDsa65Priv, &mut rand_010::rng())
+                .expect("the key builder stages")
+                .try_build()
+                .expect("the key mints");
+        let public = Vec::from(
+            &ViewBuilder::new(&primary)
+                .conv()
+                .build()
+                .expect("the public view builds")
+                .to_public_key()
+                .expect("the public key derives"),
+        );
+
+        // the root lock: the verifier checks the entry proof over the
+        // challenge the entry fields squeeze, and the prover signs the
+        // challenge with the `signer` handle
+        let root_lock = ContainerBuilder::engine(Purpose::EventAuthorization, Family::Signature)
+            .public_values(vec![
+                reference("/proofs/entry"),
+                PublicValue::Bytes(b"entry".to_vec()),
+                reference("/entry"),
+                PublicValue::Bytes(b"sign-message".to_vec()),
+                PublicValue::Bytes(public.clone()),
+                reference("signer"),
+            ])
+            .verifier(vec![
+                push(1),
+                push(2),
+                push(3),
+                LockInstruction::Absorb,
+                push(4),
+                LockInstruction::Squeeze,
+                push(5),
+                LockInstruction::CheckDetachedSignature,
+            ])
+            .prover(vec![
+                push(2),
+                push(3),
+                LockInstruction::Absorb,
+                push(4),
+                LockInstruction::Squeeze,
+                push(6),
+                LockInstruction::Sign,
+            ])
+            .try_build()
+            .expect("the root lock builds");
+
+        // the delegate lock of the binding at /keys-sub/: like the root
+        // lock, whose signature operand is the run's own proof and whose
+        // absorbed data is the entry body, whose bytes the squeeze folds
+        // the same in the build and in the verify
+        let sub_lock = ContainerBuilder::engine(Purpose::EventAuthorization, Family::Signature)
+            .public_values(vec![
+                reference("/ctx/entry/body"),
+                PublicValue::Bytes(b"sub-run".to_vec()),
+                PublicValue::Bytes(b"sub-challenge".to_vec()),
+                PublicValue::Bytes(public.clone()),
+                reference("proof"),
+                reference("signer"),
+            ])
+            .verifier(vec![
+                push(5),
+                push(2),
+                push(1),
+                LockInstruction::Absorb,
+                push(3),
+                LockInstruction::Squeeze,
+                push(4),
+                LockInstruction::CheckDetachedSignature,
+            ])
+            .prover(vec![
+                push(2),
+                push(1),
+                LockInstruction::Absorb,
+                push(3),
+                LockInstruction::Squeeze,
+                push(6),
+                LockInstruction::Sign,
+            ])
+            .try_build()
+            .expect("the delegate lock builds");
+
+        // the governing binding list: the root at index 0, the delegate
+        // at /keys-sub/ at index 1
+        let governing = LockBinding::canonical(vec![
+            LockBinding::new(crate::key::Key::default(), root_lock).expect("the root binds"),
+            LockBinding::new(
+                crate::key::Key::try_from("/keys-sub/").expect("the path parses"),
+                sub_lock,
+            )
+            .expect("the delegate binds"),
+        ])
+        .expect("the list is canonical");
+
+        // the vlad of the drive, whose message is the root lock
+        let vlad = VladBuilder::default()
+            .with_signing_key(&primary)
+            .with_message(&governing[0].lock().encode())
+            .try_build()
+            .expect("the VLAD builds");
+
+        // the entry: two Str ops under the delegate binding, whose runs
+        // the build proves with the delegate signer handle at index 1
+        let ops = vec![
+            Op::Update(
+                crate::key::Key::try_from("/keys-sub/primary").expect("the path parses"),
+                Value::Str(String::from("alpha")),
+            ),
+            Op::Update(
+                crate::key::Key::try_from("/keys-sub/recovery").expect("the path parses"),
+                Value::Str(String::from("beta")),
+            ),
+        ];
+        let committed = Kvp::new();
+        let mut proposed = committed.clone();
+        for op in &ops {
+            proposed.apply_op(op).expect("the op applies");
+        }
+        let inputs = BuildInputs {
+            bindings: governing.clone(),
+            governing: governing.clone(),
+            op_signers: Vec::new(),
+            change_signers: BTreeMap::from([(1, public.clone())]),
+            authorization_lock: governing[0].lock().clone(),
+            authorization_signer: public.clone(),
+            genesis: false,
+        };
+        let provider = PlogProvider::new(Purpose::EventAuthorization, vec![primary]);
+        let entry = crate::entry::Builder::new()
+            .with_vlad(&vlad)
+            .with_seqno(&SeqNo::new(1))
+            .with_ops(&ops)
+            .try_build(&committed, &proposed, &provider, &inputs)
+            .expect("the entry builds");
+        drop(provider);
+
+        // the schedule the resolver fixes, and the two orders the drive
+        // runs
+        let runs = proposal::resolve_runs(&entry, &governing).expect("the schedule resolves");
+        assert!(
+            matches!(
+                runs.authorization,
+                proposal::RunAuthority::Authorization(..)
+            ),
+            "the entry runs the root binding at /",
+        );
+        assert_eq!(
+            runs.bindings
+                .iter()
+                .map(|run| run.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bind/1/lock/1", "op/0/lock/1", "op/1/lock/1"],
+            "one run per op target and per binding-change target",
+        );
+        let mut reversed = runs.bindings.clone();
+        reversed.reverse();
+        let seeds = crate::pairs::OneTimePairs::new();
+        let canonical = super::VerifyIter::run_scheduled(
+            &entry,
+            &committed,
+            &proposed,
+            &governing,
+            &seeds,
+            &seeds,
+            &runs.authorization,
+            &runs.possessions,
+            &runs.bindings,
+        )
+        .expect("the canonical order passes");
+        let reverse = super::VerifyIter::run_scheduled(
+            &entry,
+            &committed,
+            &proposed,
+            &governing,
+            &seeds,
+            &seeds,
+            &runs.authorization,
+            &runs.possessions,
+            &reversed,
+        )
+        .expect("the reverse order passes");
+
+        // the decision and the report ride both orders identically, and
+        // the report carries the canonical order: the targets in
+        // proof-name order, each target's runs from its deeper binding
+        assert_eq!(
+            canonical.pass, reverse.pass,
+            "the pass is free of the schedule order",
+        );
+        assert_eq!(
+            canonical.runs, reverse.runs,
+            "the report is free of the schedule order",
+        );
+        assert_eq!(
+            canonical
+                .runs
+                .iter()
+                .map(|run| run.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bind/1/lock/1", "op/0/lock/1", "op/1/lock/1"],
+            "the targets carry the proof-name order",
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 //! The content addresses of the lock containers
 //!
-//! A lock address ([`LockAddress`]) is the 66-byte multihash digest of
+//! A lock address ([`LockAddress`](crate::node::LockAddress)) is the 66-byte multihash digest of
 //! one canonical lock byte sequence. The resolver of the run context
 //! ([`crate::context`]) matches a public value of the
 //! `/locks/<hex>` name form against the addresses of the carried

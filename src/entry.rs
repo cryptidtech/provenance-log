@@ -12,7 +12,7 @@
 //! root is the standing entry-authorization binding, and the other
 //! bindings are the per-path verifier containers the governing lists
 //! bind. The proofs are the proof data of the runs the acceptance gate
-//! evaluates, keyed by one validated [`ProofName`](crate::lock::ProofName).
+//! evaluates, keyed by one validated [`ProofName`].
 //!
 //! Three canonical encodings serve the runs of the log:
 //!
@@ -20,7 +20,7 @@
 //!   proofs.
 //! - [`Entry::encode_without_proof`] drops one named proof from the
 //!   proofs map. The `/entry` value is this wire with the
-//!   [`ENTRY_PROOF_NAME`] name dropped, so the entry proof commits to
+//!   [`ENTRY_PROOF_NAME`](crate::entry::ENTRY_PROOF_NAME) name dropped, so the entry proof commits to
 //!   every other proof without committing to itself.
 //! - [`Entry::encode_body`] stops before the proofs section. The
 //!   `/ctx/entry/body` value is this wire.
@@ -79,7 +79,7 @@ pub const ENTRY_PROOF_NAME: &str = "entry";
 /// the full binding set of the log after the entry, one binding per name
 /// path, in ascending path order. The proofs map holds the proof data of
 /// the runs the acceptance gate evaluates, named after the run forms of
-/// [`ProofName`](crate::lock::ProofName).
+/// [`ProofName`].
 ///
 /// The bindings and the proofs of an entry never name keys or handles of
 /// the provider, so a complete entry is public data.

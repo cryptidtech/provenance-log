@@ -25,7 +25,7 @@
 //! 5. Each collection holds a grant, because the binding at `/` is a
 //!    grant. The check stays explicit in `check_binding_list`.
 //! 6. A grant is a lock whose verifier transcript carries at least one
-//!    signature, threshold, or possession check ([`is_grant`]).
+//!    signature, threshold, or possession check ([`is_grant`](crate::lock::is_grant)).
 //! 7. An op that writes a public `Multikey` under `/keys/` needs the
 //!    possession proof `op/<i>/possession`, whose challenge the entry
 //!    body and the op index derive.
@@ -856,5 +856,32 @@ mod tests {
         let key = Multikey::try_from(private.as_slice()).expect("the private multikey decodes");
         assert_eq!(key.codec(), multi_codec::Codec::Ed25519Priv);
         assert!(super::is_private_codec(key.codec()));
+    }
+
+    /// the exact-proofs rule rejects the extra name the rule requires
+    /// not, over the set-of-one entry the genesis ceremony publishes
+    #[test]
+    fn test_the_exact_proofs_rule_rejects_one_extra_name() {
+        use crate::lock::ProofName;
+
+        // the genesis entry carries exactly its published proofs, whose
+        // required set the rule computes over its own binding list
+        let set = crate::genesis::run(2, 3, &mut rand_010::rng()).expect("the ceremony runs");
+        let mut entry = set.genesis_entry.clone();
+        let governing: Vec<LockBinding> = entry.locks().to_vec();
+        super::check_exact_proofs(&entry, &governing).expect("the carried set satisfies the rule");
+        // the extra in-range name of the op run of the root binding, which
+        // the rule requires not, and the rule rejects it
+        let extra = ProofName::parse("op/0/lock/0").expect("the extra name parses");
+        entry.insert_proof(extra, Vec::from([0x01u8]));
+        let rejected = super::check_exact_proofs(&entry, &governing);
+        assert!(
+            matches!(
+                &rejected,
+                Err(crate::Error::Proposal(ProposalError::ExtraProof { name }))
+                    if name == "op/0/lock/0",
+            ),
+            "the extra name rejects at the exact-proofs rule: {rejected:?}",
+        );
     }
 }
