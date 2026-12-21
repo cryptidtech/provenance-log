@@ -124,6 +124,11 @@ pub struct Genesis {
 /// secret, and validates the assembled set through the log replay before
 /// anything returns. The returned set is the one unit a site adopts.
 ///
+/// The ceremony mints every byte string it creates in the build's
+/// default wire form: the VLAD commit, the published key bytes, and the
+/// signer handles of the genesis lock. A site that adopts a log of
+/// another form runs [`run_with_wire_form`] with that log's form.
+///
 /// # Arguments
 ///
 /// * `threshold` - the recovery tier's threshold `t`, the minimum share
@@ -144,6 +149,39 @@ pub fn run<R: CryptoRng>(
     share_count: usize,
     rng: &mut R,
 ) -> Result<Genesis, Error> {
+    run_with_wire_form(threshold, share_count, crate::wire::DEFAULT_WIRE_FORM, rng)
+}
+
+/// run the canonical genesis ceremony, in the given wire form
+///
+/// The construction runs the same steps as [`run`], and every byte
+/// string it creates rides the given wire form: the VLAD commit signs
+/// the message bytes of the form, the genesis entry stages and links in
+/// the form, the published key bytes and every signer handle name their
+/// keys in the form, and the assembled log carries the form. The verify
+/// paths of a log decode and replay the set over the log's own form, so
+/// the genesis of a vbare log verifies end to end from a vbare-only
+/// build and from a build that carries both forms.
+///
+/// # Arguments
+///
+/// * `threshold` - the recovery tier's threshold `t`, the minimum share
+///   count that a recovery entry verifies, whose floor is two shares
+/// * `share_count` - the recovery tier's share count `n`, at least the
+///   threshold
+/// * `form` - the wire form the ceremony mints its byte strings in
+/// * `rng` - the entropy source the key minting draws from
+///
+/// # Errors
+///
+/// Reports the same rejections [`run`] reports. An aborted ceremony
+/// publishes nothing.
+pub fn run_with_wire_form<R: CryptoRng>(
+    threshold: usize,
+    share_count: usize,
+    form: crate::wire::WireForm,
+    rng: &mut R,
+) -> Result<Genesis, Error> {
     if threshold < 2 {
         return Err(GenesisError::ThresholdTooLow { threshold }.into());
     }
@@ -161,13 +199,13 @@ pub fn run<R: CryptoRng>(
     let recovery = step("key minting", mint_stateful_key(rng))?;
     // the ephemeral pair of the genesis binding: it signs exactly twice
     let ephemeral = step("key minting", mint_stateful_key(rng))?;
-    let primary_public = step("key minting", public_key_bytes(&primary))?;
-    let recovery_public = step("key minting", public_key_bytes(&recovery))?;
+    let primary_public = step("key minting", public_key_bytes(&primary, form))?;
+    let recovery_public = step("key minting", public_key_bytes(&recovery, form))?;
     let ephemeral_public = step("key minting", public_key(&ephemeral))?;
 
     // the genesis lock: the canonical genesis lock over the ephemeral
     // public key, whose message the VLAD commit binds
-    let genesis_lock = genesis_lock(&primary_handle_bytes(&ephemeral_public));
+    let genesis_lock = genesis_lock(&primary_handle_bytes(&ephemeral_public, form));
     step(
         "genesis container",
         check_authorization_container(&genesis_lock),
@@ -182,7 +220,7 @@ pub fn run<R: CryptoRng>(
         "identity commit",
         VladBuilder::default()
             .with_signing_key(&ephemeral)
-            .with_message(&crate::wire::vlad_message_bytes(&genesis_lock)?)
+            .with_message(&form.vlad_message(&genesis_lock)?)
             .try_build_advance(),
     )?;
 
@@ -214,11 +252,11 @@ pub fn run<R: CryptoRng>(
     // over: the committed state is empty, and the ops of the entry
     // publish every name it writes
     let staging = crate::entry::Entry::staged(
-        crate::wire::DEFAULT_WIRE_FORM,
+        form,
         crate::types::Version::CURRENT,
         vlad.clone(),
-        crate::wire::DEFAULT_WIRE_FORM.null_link(),
-        crate::wire::DEFAULT_WIRE_FORM.null_link(),
+        form.null_link(),
+        form.null_link(),
         SeqNo::FIRST,
         ops.clone(),
         bindings.clone(),
@@ -235,15 +273,16 @@ pub fn run<R: CryptoRng>(
     // drops with the map, and no ephemeral material ever persists.
     let successors: Arc<Mutex<BTreeMap<Vec<u8>, Multikey>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let persister = Arc::clone(&successors);
-    let provider = PlogProvider::new(
+    let provider = PlogProvider::with_wire_form(
         Purpose::EventAuthorization,
+        form,
         vec![primary.clone(), recovery.clone(), leaf_one.clone()],
     )
     .persist_with(move |advanced: &Multikey| {
         if let Ok(public) = public_key(advanced)
             && let Ok(mut map) = persister.lock()
         {
-            map.insert(primary_handle_bytes(&public), advanced.clone());
+            map.insert(primary_handle_bytes(&public, form), advanced.clone());
         }
     });
 
@@ -256,7 +295,7 @@ pub fn run<R: CryptoRng>(
         op_signers: vec![Some(primary_public.clone()), Some(recovery_public.clone())],
         change_signers: BTreeMap::new(),
         authorization_lock: genesis_lock.clone(),
-        authorization_signer: primary_handle_bytes(&ephemeral_public),
+        authorization_signer: primary_handle_bytes(&ephemeral_public, form),
         genesis: true,
     };
     let genesis_entry = EntryBuilder::new()
@@ -318,6 +357,7 @@ pub fn run<R: CryptoRng>(
     let mut log = step(
         "genesis assembly",
         crate::log::Builder::new()
+            .with_wire_form(form)
             .with_vlad(&vlad)
             .append_entry(&genesis_entry)
             .try_build(),
@@ -404,19 +444,22 @@ fn public_key(secret: &Multikey) -> Result<Multikey, multi_key::Error> {
 /// the canonical public-key bytes the ops pin and the provers sign under
 ///
 /// The ops publish these bytes as one data value: the key bytes of the
-/// default wire form, whose decode accepts the byte form of either
+/// ceremony's wire form, whose decode accepts the byte form of either
 /// feature.
-fn public_key_bytes(secret: &Multikey) -> Result<Vec<u8>, multi_key::Error> {
-    Ok(crate::wire::DEFAULT_WIRE_FORM.key_bytes(&public_key(secret)?))
+fn public_key_bytes(
+    secret: &Multikey,
+    form: crate::wire::WireForm,
+) -> Result<Vec<u8>, multi_key::Error> {
+    Ok(form.key_bytes(&public_key(secret)?))
 }
 
-/// the handle bytes of one derived public key
+/// the handle bytes of one derived public key, in the ceremony's form
 ///
-/// The handle bytes are the key bytes of the default wire form, so the
-/// provider map and the published keys of the ops name every key the
+/// The handle bytes are the key bytes of the ceremony's wire form, so
+/// the provider map and the published keys of the ops name every key the
 /// same way.
-fn primary_handle_bytes(public: &Multikey) -> Vec<u8> {
-    crate::wire::DEFAULT_WIRE_FORM.key_bytes(public)
+fn primary_handle_bytes(public: &Multikey, form: crate::wire::WireForm) -> Vec<u8> {
+    form.key_bytes(public)
 }
 
 /// the key of one ceremony path constant
@@ -660,7 +703,8 @@ mod tests {
         assert_eq!(genesis.recovery_shares.len(), 3);
         // the primary state is a fresh merkle-Lamport key: its derived
         // public key equals the published primary key
-        let public = public_key_bytes(&genesis.primary_key).expect("the public derives");
+        let public = public_key_bytes(&genesis.primary_key, crate::wire::DEFAULT_WIRE_FORM)
+            .expect("the public derives");
         assert_eq!(
             public,
             published_bytes(&genesis.genesis_entry, PRIMARY_PATH)

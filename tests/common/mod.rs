@@ -90,13 +90,24 @@ pub fn ml_dsa_key_of(seed: u8) -> Multikey {
 /// the same form.
 #[must_use]
 pub fn public_bytes(secret: &Multikey) -> Vec<u8> {
+    public_bytes_in(secret, provenance_log::wire::DEFAULT_WIRE_FORM)
+}
+
+/// the canonical public-key bytes one secret key derives, in the form
+///
+/// The byte form routes the fixtures over a log of one form: a vbare
+/// site publishes, handles, and ring-files every key in the sealed byte
+/// form, a multiformats site in the multiformats frame, so a run's
+/// provider shares the byte form of one log.
+#[must_use]
+pub fn public_bytes_in(secret: &Multikey, form: provenance_log::wire::WireForm) -> Vec<u8> {
     let public = ViewBuilder::new(secret)
         .conv()
         .build()
         .expect("the public key view dispatches")
         .to_public_key()
         .expect("the public key derives");
-    provenance_log::wire::DEFAULT_WIRE_FORM.key_bytes(&public)
+    form.key_bytes(&public)
 }
 
 /// the multihash of one byte string, over the entry-address codec
@@ -195,15 +206,39 @@ impl Site {
     /// the site construction as sound.
     #[must_use]
     pub fn new() -> Self {
+        Self::build(provenance_log::wire::DEFAULT_WIRE_FORM)
+    }
+
+    /// runs the fixture ceremony in the given wire form, and replays its
+    /// genesis entry
+    ///
+    /// Every byte string the site mints rides the given form: the
+    /// published keys, the VLAD commit, the signer handles, the log, and
+    /// the provider of every build pass. A vbare site's verify paths then
+    /// route the same form, so the site replays in every build that
+    /// carries the form.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a well formed fixture step rejects: the suite treats
+    /// the site construction as sound.
+    #[must_use]
+    pub fn with_wire_form(form: provenance_log::wire::WireForm) -> Self {
+        Self::build(form)
+    }
+
+    /// the shared body of the two constructors
+    fn build(form: provenance_log::wire::WireForm) -> Self {
         let primary = ml_dsa_key();
         let recovery = ml_dsa_key();
-        let primary_public = public_bytes(&primary);
-        let recovery_public = public_bytes(&recovery);
+        let primary_public = public_bytes_in(&primary, form);
+        let recovery_public = public_bytes_in(&recovery, form);
         let root_lock = site_lock(&primary_public);
         let vlad = VladBuilder::default()
             .with_signing_key(&primary)
             .with_message(
-                &provenance_log::wire::vlad_message_bytes(&root_lock)
+                &form
+                    .vlad_message(&root_lock)
                     .expect("the root lock of the fixture wires"),
             )
             .try_build()
@@ -226,7 +261,7 @@ impl Site {
                 .expect("the fixture genesis state applies");
         }
 
-        let mut signer = Signer::with_keys(vec![primary, recovery.clone()]);
+        let mut signer = Signer::with_wire_form(vec![primary, recovery.clone()], form);
         let provider = signer.provider(Purpose::EventAuthorization);
         let input = BuildInputs {
             bindings: bindings.clone(),
@@ -240,6 +275,7 @@ impl Site {
             genesis: true,
         };
         let genesis_entry = provenance_log::entry::Builder::new()
+            .with_wire_form(form)
             .with_vlad(&vlad)
             .with_seqno(&SeqNo::FIRST)
             .with_ops(&ops)
@@ -250,6 +286,7 @@ impl Site {
 
         let committed = proposed.clone();
         let mut log = provenance_log::log::Builder::new()
+            .with_wire_form(form)
             .with_vlad(&vlad)
             .append_entry(&genesis_entry)
             .try_build()
@@ -299,6 +336,8 @@ impl Default for Site {
 #[derive(Clone)]
 pub struct Signer {
     keys: Vec<Multikey>,
+    /// the wire form the provider, the handles, and the ring naming ride
+    form: provenance_log::wire::WireForm,
     sink: Arc<Mutex<BTreeMap<Vec<u8>, Multikey>>>,
 }
 
@@ -310,10 +349,25 @@ impl Signer {
     }
 
     /// a signer over the given ring of secret states
+    ///
+    /// The signer mints its handles and providers in the build's default
+    /// wire form, like the default site. A run over a log of another
+    /// form constructs through [`Signer::with_wire_form`].
     #[must_use]
     pub fn with_keys(keys: Vec<Multikey>) -> Self {
+        Self::with_wire_form(keys, provenance_log::wire::DEFAULT_WIRE_FORM)
+    }
+
+    /// a signer over the given ring of secret states and wire form
+    ///
+    /// The signer's build provider files every key under the handle
+    /// bytes of the given form, and every handle and published byte form
+    /// the fixtures mint through it speak the given form: the one byte
+    /// form of one log.
+    #[must_use]
+    pub fn with_wire_form(keys: Vec<Multikey>, form: provenance_log::wire::WireForm) -> Self {
         let sink = Arc::new(Mutex::new(BTreeMap::new()));
-        Self { keys, sink }
+        Self { keys, form, sink }
     }
 
     /// the build provider over the signer's current ring
@@ -321,17 +375,30 @@ impl Signer {
     /// The provider's purpose is the entry-authorization purpose, and the
     /// signature codecs of the post-quantum allowlist serve both protocol
     /// purposes, so one provider signs the entry proof and every
-    /// possession proof of the build.
+    /// possession proof of the build. The provider mints in the wire
+    /// form of the signer, so the bytes of one run speak the one form of
+    /// one log.
     #[must_use]
     pub fn provider(&self, purpose: Purpose) -> provenance_log::provider::PlogProvider {
         let sink = Arc::clone(&self.sink);
-        provenance_log::provider::PlogProvider::new(purpose, self.keys.clone()).persist_with(
-            move |advanced: &Multikey| {
+        let form = self.form;
+        provenance_log::provider::PlogProvider::with_wire_form(purpose, form, self.keys.clone())
+            .persist_with(move |advanced: &Multikey| {
                 if let Ok(mut sink) = sink.lock() {
-                    sink.insert(public_bytes(advanced), advanced.clone());
+                    sink.insert(public_bytes_in(advanced, form), advanced.clone());
                 }
-            },
-        )
+            })
+    }
+
+    /// the wire form the signer mints its bytes in
+    ///
+    /// The handles, the published key bytes, and the build provider of
+    /// the signer speak this form: the wire form of the log the signer
+    /// builds over. The entry builders of the suites route this form, so
+    /// one staged entry stages in the byte form of its signer.
+    #[must_use]
+    pub fn form(&self) -> provenance_log::wire::WireForm {
+        self.form
     }
 
     /// folds the successor states the last build left into the ring
@@ -344,7 +411,11 @@ impl Signer {
                 return;
             }
             let keys = self.keys.clone();
-            for (position, public) in keys.iter().map(public_bytes).enumerate() {
+            for (position, public) in keys
+                .iter()
+                .map(|key| public_bytes_in(key, self.form))
+                .enumerate()
+            {
                 if let Some(next) = sink.get(&public) {
                     self.keys[position] = next.clone();
                 }
@@ -374,9 +445,11 @@ impl Signer {
     }
 
     /// the canonical public-key bytes the ring member at the index derives
+    ///
+    /// The bytes ride the wire form of the signer.
     #[must_use]
     pub fn public_of(&self, index: usize) -> Vec<u8> {
-        public_bytes(&self.keys[index])
+        public_bytes_in(&self.keys[index], self.form)
     }
 
     /// the first ring member's current secret state
@@ -500,6 +573,7 @@ pub fn build_entry(
     }
     let provider = signer.provider(Purpose::EventAuthorization);
     let built = provenance_log::entry::Builder::new()
+        .with_wire_form(signer.form())
         .with_vlad(vlad)
         .with_prev(prev)
         .with_lipmaa(lipmaa)

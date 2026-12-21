@@ -161,6 +161,56 @@ impl WireForm {
         }
     }
 
+    /// the canonical wire of one container, in the form
+    ///
+    /// The multiformats form carries the multiformats frame of the
+    /// container, and the sealed form carries the sealed message of the
+    /// container schema. The run paths of a log route this method with
+    /// the form of the entry the run processes, so the bytes of one
+    /// container hash the form of the log that carries it.
+    ///
+    /// # Errors
+    ///
+    /// Reports the container error of the sealed form for a container
+    /// whose instructions the sealed schema of the build carries no union
+    /// member of.
+    #[cfg(any(feature = "multiformats", feature = "vbare"))]
+    pub fn container_wire(self, container: &Multiproof) -> Result<Vec<u8>, Error> {
+        match self {
+            #[cfg(feature = "multiformats")]
+            Self::Multiformats => Ok(container.encode()),
+            #[cfg(feature = "vbare")]
+            Self::Vbare => Ok(container.seal()?),
+        }
+    }
+
+    /// the message bytes of the VLAD that commits one container, in the
+    /// form
+    ///
+    /// The front of the message is the sigil header the container-form
+    /// check of the VLAD reads in every form, and the container of the
+    /// form rides behind it: the multiformats form writes the container
+    /// frame itself, whose front is the same header, and the sealed form
+    /// rides its sealed message behind the same header. The verify paths
+    /// of a genesis log route this method with the form of the decoded
+    /// entry, so the combined-signature check binds the message bytes of
+    /// the log's form.
+    ///
+    /// # Errors
+    ///
+    /// Reports the container error of the sealed form for a container
+    /// whose instructions the sealed schema of the build carries no union
+    /// member of.
+    #[cfg(any(feature = "multiformats", feature = "vbare"))]
+    pub fn vlad_message(self, container: &Multiproof) -> Result<Vec<u8>, Error> {
+        match self {
+            #[cfg(feature = "multiformats")]
+            Self::Multiformats => Ok(container.encode()),
+            #[cfg(feature = "vbare")]
+            Self::Vbare => Ok(multi_vlad::container(&container.seal()?)),
+        }
+    }
+
     /// the handle bytes of one public key, in the form
     ///
     /// The multiformats form carries the multiformats key bytes, and
@@ -180,11 +230,12 @@ impl WireForm {
 
 /// the canonical wire of one container, in the form of the build
 ///
-/// The multiformats form carries the multiformats frame of the
-/// container, and the sealed form carries the sealed message of the
-/// container schema, so the bytes of one build match the bytes the
-/// build's own values, possession transcripts, and vlad ceremonies
-/// carry.
+/// The default form of the build is the form one build mints fresh
+/// containers in: the ceremony, the fixtures, and the examples mint
+/// every container they create in the build's default form. The run
+/// paths of a log route [the form](crate::wire::WireForm) of the entry
+/// they process instead, so the bytes of one container hash the form of
+/// the log that carries it.
 ///
 /// # Errors
 ///
@@ -193,21 +244,17 @@ impl WireForm {
 /// member of.
 #[cfg(any(feature = "multiformats", feature = "vbare"))]
 pub fn container_wire(container: &Multiproof) -> Result<Vec<u8>, Error> {
-    match DEFAULT_WIRE_FORM {
-        #[cfg(feature = "multiformats")]
-        WireForm::Multiformats => Ok(container.encode()),
-        #[cfg(feature = "vbare")]
-        WireForm::Vbare => Ok(container.seal()?),
-    }
+    DEFAULT_WIRE_FORM.container_wire(container)
 }
 
-/// the message bytes of the VLAD that commits one container
+/// the message bytes of the VLAD that commits one container, in the
+/// form of the build
 ///
-/// The front of the message is the sigil header the container-form check
-/// of the VLAD reads in every form, and the container of the form rides
-/// behind it: the multiformats form writes the container frame itself,
-/// whose front is the same header, and the sealed form rides its sealed
-/// message behind the same header.
+/// The same build-default rule as [the container wire](container_wire)
+/// holds: the ceremony mints the message of a fresh VLAD commit in the
+/// build's default form, and the verify paths of a genesis log route
+/// [the message of the form](crate::wire::WireForm::vlad_message) of the
+/// decoded entry instead.
 ///
 /// # Errors
 ///
@@ -216,12 +263,7 @@ pub fn container_wire(container: &Multiproof) -> Result<Vec<u8>, Error> {
 /// member of.
 #[cfg(any(feature = "multiformats", feature = "vbare"))]
 pub fn vlad_message_bytes(container: &Multiproof) -> Result<Vec<u8>, Error> {
-    match DEFAULT_WIRE_FORM {
-        #[cfg(feature = "multiformats")]
-        WireForm::Multiformats => Ok(container.encode()),
-        #[cfg(feature = "vbare")]
-        WireForm::Vbare => Ok(multi_vlad::container(&container.seal()?)),
-    }
+    DEFAULT_WIRE_FORM.vlad_message(container)
 }
 
 /// the body of one container message behind the sigil front

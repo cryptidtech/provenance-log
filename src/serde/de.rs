@@ -305,27 +305,34 @@ impl<'de> Visitor<'de> for LockBindingVisitor {
     }
 }
 
-/// the lock binding of one wire ride, in the form of the build
+/// the lock binding of one wire ride, in the bytes' own form
+///
+/// The ride bytes carry their form: the sealed header opens through the
+/// sealed reader, and every other byte sequence decodes the
+/// multiformats frame, so a readable entry whose ride bytes frame one
+/// form decodes that form in every build that carries it.
 ///
 /// # Errors
 ///
-/// Reports the serde error of the ride rejection of the form.
+/// Reports the serde error of the ride rejection of the bytes' form.
 fn lock_binding_from_wire<E: Error>(bytes: &[u8]) -> Result<LockBinding, E> {
-    match crate::wire::DEFAULT_WIRE_FORM {
-        #[cfg(feature = "multiformats")]
-        crate::wire::WireForm::Multiformats => {
-            let (path, rest) = Key::try_decode_from(bytes).map_err(|e| E::custom(e.to_string()))?;
-            let (container, rest) =
-                crate::entry::container_of_frame(rest).map_err(|e| E::custom(e.to_string()))?;
-            if !rest.is_empty() {
-                return Err(E::custom("trailing octets follow the binding ride"));
-            }
-            LockBinding::new(path, container).map_err(Error::custom)
+    #[cfg(feature = "vbare")]
+    if crate::wire::is_sealed_header(bytes) {
+        return crate::serde::vbare::lock_binding::open(bytes).map_err(Error::custom);
+    }
+    #[cfg(feature = "multiformats")]
+    {
+        let (path, rest) = Key::try_decode_from(bytes).map_err(|e| E::custom(e.to_string()))?;
+        let (container, rest) =
+            crate::entry::container_of_frame(rest).map_err(|e| E::custom(e.to_string()))?;
+        if !rest.is_empty() {
+            return Err(E::custom("trailing octets follow the binding ride"));
         }
-        #[cfg(feature = "vbare")]
-        crate::wire::WireForm::Vbare => {
-            crate::serde::vbare::lock_binding::open(bytes).map_err(Error::custom)
-        }
+        LockBinding::new(path, container).map_err(Error::custom)
+    }
+    #[cfg(not(feature = "multiformats"))]
+    {
+        crate::serde::vbare::lock_binding::open(bytes).map_err(Error::custom)
     }
 }
 

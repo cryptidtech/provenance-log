@@ -6,6 +6,13 @@
 //! string member of the postcard envelope: the sealed message under the
 //! `vbare` feature. The readable form carries the named struct of the
 //! value, the op, the binding, the entry, and the log.
+//!
+//! The six guideline formats exercise the two branches of the serde
+//! impls: the three readable formats carry the named struct (serde_json,
+//! toml, yaml_serde), and the three binary formats carry the frame of
+//! the value (postcard, serde_bare, serde_cbor_2). The binary frame body
+//! is the same in every wire form, so the round trip of one format
+//! pins the same bytes across the builds.
 
 #![allow(clippy::pedantic, clippy::restriction)]
 
@@ -103,4 +110,52 @@ fn test_the_value_round_trips_json() {
         let decoded: Value = serde_json::from_str(&text).expect("the value deserializes");
         assert_eq!(decoded, value);
     }
+}
+
+#[test]
+fn test_the_entry_and_value_round_trips_toml() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let text = toml::to_string(&entry).expect("the entry serializes");
+    let decoded: Entry = toml::from_str(&text).expect("the entry deserializes");
+    assert_eq!(decoded, entry);
+    let value = Value::Data(vec![0x07]);
+    let text = toml::to_string(&value).expect("the value serializes");
+    let decoded: Value = toml::from_str(&text).expect("the value deserializes");
+    assert_eq!(decoded, value);
+}
+
+#[test]
+fn test_the_entry_and_value_round_trips_yaml() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let text = yaml_serde::to_string(&entry).expect("the entry serializes");
+    let decoded: Entry = yaml_serde::from_str(&text).expect("the entry deserializes");
+    assert_eq!(decoded, entry);
+    let value = Value::Data(vec![0x07]);
+    let text = yaml_serde::to_string(&value).expect("the value serializes");
+    let decoded: Value = yaml_serde::from_str(&text).expect("the value deserializes");
+    assert_eq!(decoded, value);
+}
+
+#[test]
+fn test_the_entry_and_value_round_trips_bare() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let bytes = serde_bare::to_vec(&entry).expect("the entry serializes");
+    let decoded: Entry = serde_bare::from_slice(&bytes).expect("the entry deserializes");
+    assert_eq!(decoded, entry);
+    let value = Value::Str("one".to_string());
+    let bytes = serde_bare::to_vec(&value).expect("the value serializes");
+    let decoded: Value = serde_bare::from_slice(&bytes).expect("the value deserializes");
+    assert_eq!(decoded, value);
+}
+
+#[test]
+fn test_the_entry_and_value_round_trips_cbor_two() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let bytes = serde_cbor_2::to_vec(&entry).expect("the entry serializes");
+    let decoded: Entry = serde_cbor_2::from_slice(&bytes).expect("the entry deserializes");
+    assert_eq!(decoded, entry);
+    let value = Value::Data(vec![0x07]);
+    let bytes = serde_cbor_2::to_vec(&value).expect("the value serializes");
+    let decoded: Value = serde_cbor_2::from_slice(&bytes).expect("the value deserializes");
+    assert_eq!(decoded, value);
 }

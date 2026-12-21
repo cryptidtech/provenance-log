@@ -368,7 +368,13 @@ impl<C> RunCore<'_, C> {
         bindings
             .iter()
             .find(|binding| binding.path() == &path)
-            .and_then(|binding| crate::wire::container_wire(binding.lock()).ok())
+            .and_then(|binding| {
+                // the container of the binding rides the wire form of the
+                // entry the run processes, so the bytes the run hashes are
+                // the bytes of the log's form, not the bytes of the build
+                // default
+                self.entry.wire_form().container_wire(binding.lock()).ok()
+            })
     }
 
     /// the values of the reserved `/proofs` folder, by proof name
@@ -1082,10 +1088,16 @@ impl<'a, C> GenesisContext<'a, C> {
         role: TranscriptRole,
         signer: Option<Vec<u8>>,
     ) -> Result<Self, EvalError> {
+        // the message bytes the VLAD carries, which the combined
+        // signature checks, ride the wire form of the decoded entry, so
+        // the check binds the bytes of the log's form in every build
         let container =
-            crate::wire::vlad_message_bytes(genesis).map_err(|why| EvalError::Provider {
-                source: Box::new(why),
-            })?;
+            entry
+                .wire_form()
+                .vlad_message(genesis)
+                .map_err(|why| EvalError::Provider {
+                    source: Box::new(why),
+                })?;
         Ok(Self {
             core: RunCore::new(
                 stack,

@@ -402,14 +402,14 @@ pub fn decode_multisig(bytes: &[u8]) -> Result<Multisig, ProviderError> {
     Ok(ms)
 }
 
-/// the wire bytes of one signature object, in the form the build
-/// enables
+/// the wire bytes of one signature object, in the given wire form
 ///
-/// The `sign` outputs of the provider ride one wire form: the canonical
-/// multiformats sigil frame under the `multiformats` feature, and the
-/// sealed VBARE message under the `vbare` feature.
-pub fn multisig_wire_bytes(ms: &Multisig) -> Vec<u8> {
-    match crate::wire::DEFAULT_WIRE_FORM {
+/// The `sign` outputs of the provider ride the wire form of the log the
+/// provider runs over: the canonical multiformats sigil frame for a log
+/// of the multiformats form, and the sealed VBARE message for a log of
+/// the sealed form.
+pub fn multisig_wire_bytes(ms: &Multisig, form: crate::wire::WireForm) -> Vec<u8> {
+    match form {
         #[cfg(feature = "multiformats")]
         crate::wire::WireForm::Multiformats => Vec::<u8>::from(ms),
         #[cfg(feature = "vbare")]

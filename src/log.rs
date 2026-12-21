@@ -540,7 +540,7 @@ impl<'a> VerifyIter<'a> {
         // of the check that passed
         let pass = match authorization {
             crate::proposal::RunAuthority::Authorization(lock) => {
-                let provider = run_provider(*lock.purpose(), &ledger);
+                let provider = run_provider(entry, *lock.purpose(), &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::EntryContext::new(
                     &mut stack,
@@ -559,7 +559,7 @@ impl<'a> VerifyIter<'a> {
                 authorization_pass(pass, entry)?
             }
             crate::proposal::RunAuthority::Genesis(lock, vlad_multisig) => {
-                let provider = run_provider(Purpose::EventAuthorization, &ledger);
+                let provider = run_provider(entry, Purpose::EventAuthorization, &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::GenesisContext::new(
                     &mut stack,
@@ -636,7 +636,7 @@ impl<'a> VerifyIter<'a> {
                 }
             })?;
             let challenge = crate::provider::possession_challenge(&body, *index)?;
-            let provider = run_provider(Purpose::KeyPublication, &ledger);
+            let provider = run_provider(entry, Purpose::KeyPublication, &ledger);
             let check = provider
                 .check_possession(
                     crate::provider::POSSESSION_CONTEXT,
@@ -667,7 +667,7 @@ impl<'a> VerifyIter<'a> {
         let mut reported: Vec<(&str, usize, ReportedRun)> = Vec::with_capacity(schedule.len());
         for run in schedule {
             let lock = governing[run.binding].lock();
-            let provider = run_provider(*lock.purpose(), &ledger);
+            let provider = run_provider(entry, *lock.purpose(), &ledger);
             let mut stack = multi_proof::Stack::new();
             let op = run.op.and_then(|index| entry.ops().get(index));
             let outcome = crate::context::BindingContext::new(
@@ -795,8 +795,12 @@ fn authorization_pass(pass: Option<Pass>, entry: &Entry) -> Result<Pass, crate::
 }
 
 /// one provider for one lock run, seeded on the threaded ledger
-fn run_provider(purpose: Purpose, seed: &OneTimePairs) -> PlogProvider {
-    PlogProvider::new(purpose, Vec::new()).with_seed(seed)
+///
+/// The provider hashes and mints in the wire form of the entry the run
+/// processes, so the run values of a vbare log squeeze the digest
+/// framings of the vbare form in every build that verifies it.
+fn run_provider(entry: &Entry, purpose: Purpose, seed: &OneTimePairs) -> PlogProvider {
+    PlogProvider::with_wire_form(purpose, entry.wire_form(), Vec::new()).with_seed(seed)
 }
 
 /// the run-failure wrap of one context construction

@@ -15,7 +15,7 @@ use common::{Site, kv_entry, value_op};
 use multi_base::Base;
 use multi_base::encode as encode_multibase;
 use provenance_log::key::Key;
-use provenance_log::lock::LockBinding;
+use provenance_log::lock::{LockBinding, ProofName};
 use provenance_log::op::Op;
 use provenance_log::value::Value;
 use provenance_log::{Entry, Log};
@@ -83,6 +83,48 @@ fn test_the_entry_round_trips_json() {
     let text = serde_json::to_string(&entry).expect("the entry serializes");
     let decoded: Entry = serde_json::from_str(&text).expect("the entry deserializes");
     assert_eq!(decoded, entry);
+}
+
+/// the readable entry rejects an invalid proof name
+///
+/// Every key of the readable proofs map is one validated proof-name
+/// form: a name that names no form of the set rejects, a name whose
+/// index breaks the decimal-count rule rejects, and the empty name
+/// rejects. The three crafted names ride the entry JSON of the fixture
+/// entry, whose possession proof carries the name each of them replaces.
+#[test]
+fn test_the_readable_entry_rejects_an_invalid_proof_name() {
+    // the genesis entry of the fixture carries the entry proof and the
+    // possession proofs of its published keys
+    let site = Site::new();
+    let genesis = site.log.iter().next().expect("the genesis entry");
+    assert!(
+        genesis
+            .proof_names()
+            .any(|name| *name == ProofName::op_possession(0)),
+        "the genesis entry carries the possession proof",
+    );
+    let text = serde_json::to_string(genesis).expect("the entry serializes");
+    assert!(
+        text.contains("\"op/0/possession\""),
+        "the possession proof name rides the entry JSON: {text}",
+    );
+    for (broken, rule) in [
+        ("op/0/POSSESSION", "invalid proof name"),
+        ("op/00/possession", "invalid proof name"),
+        ("", "invalid proof name"),
+    ] {
+        let patched = text.replace("op/0/possession", broken);
+        assert_ne!(patched, text, "the name of the rule {broken:?} patches");
+        let error = serde_json::from_str::<Entry>(&patched).expect_err(&format!(
+            "the proof name {broken:?} of the readable entry rejects"
+        ));
+        let shown = error.to_string();
+        assert!(
+            shown.contains(rule),
+            "the readable rejection carries the proof-name rule {rule:?}: {shown}",
+        );
+    }
 }
 
 #[test]

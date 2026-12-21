@@ -499,7 +499,11 @@ pub(crate) fn check_exact_proofs(
 pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<Runs, crate::Error> {
     let authorization = if entry.is_genesis() {
         let vlad_wire = entry.vlad_bytes();
-        let vlad = match crate::wire::DEFAULT_WIRE_FORM {
+        // the VLAD of the entry decodes in the entry's own form: the form
+        // record of the decoded entry carries the wire form its bytes used,
+        // so the decode of a vbare entry reads the sealed VLAD of that form
+        // in every build, and the decode never rides the build default
+        let vlad = match entry.wire_form() {
             #[cfg(feature = "multiformats")]
             crate::wire::WireForm::Multiformats => {
                 let (vlad, tail) = Vlad::try_decode_from(vlad_wire.as_slice()).map_err(|why| {

@@ -8,6 +8,11 @@
 //! `vbare-compiler` prints its own `cargo:rerun-if-changed` line for the
 //! schema directory.
 //!
+//! The schema folder `lock_binding` carries the schema the plan names
+//! `lock-binding`: vbare-gen 0.2.0 rejects dash folder names, so the
+//! folder writes the underscore and the plan's lock-binding name applies
+//! to the same schema.
+//!
 //! The build runs with the `vbare` feature only: the dep block of the
 //! feature activates the optional `vbare-compiler` build dependency, and
 //! every other build runs the empty script.

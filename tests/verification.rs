@@ -93,8 +93,10 @@ fn a_site_log_verifies_and_reports_its_flows() {
     // the entry carries exactly its root binding, and the binding lock
     // is the lock the site bound at the ceremony
     assert_eq!(entry.locks().len(), 1);
-    let entry_lock = LockAddress::of_lock(entry.locks()[0].lock()).expect("the lock digests");
-    let site_lock = LockAddress::of_lock(&site.root_lock).expect("the site lock digests");
+    let entry_lock =
+        LockAddress::of_lock(entry.locks()[0].lock(), site.log.form).expect("the lock digests");
+    let site_lock =
+        LockAddress::of_lock(&site.root_lock, site.log.form).expect("the site lock digests");
     assert_eq!(entry_lock, site_lock, "the entry carries the site lock");
 }
 
