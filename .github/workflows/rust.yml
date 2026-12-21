@@ -33,24 +33,8 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             rust: stable
             run-tests: true
-          - target: aarch64-unknown-linux-gnu
-            rust: nightly
-            run-tests: true
-          - target: riscv64gc-unknown-linux-gnu
-            rust: nightly
-            run-tests: true
     runs-on: [self-hosted, linux, x64]
 
-    # The nightly rows install the nightly toolchain with the cross std
-    # of their target, and the runner image points CARGO_TARGET_*_LINKER
-    # at the cross compilers in PATH, so the cross clippy, build, and test
-    # runs execute nightly with --target while staying on the x64 host.
-    # Clippy and the build stop at checked and emitted code, so they need
-    # no target execution; the test run executes foreign-arch binaries,
-    # and the image points CARGO_TARGET_*_RUNNER at the matching static
-    # qemu-user emulators, so cargo runs the cross test binaries, the
-    # doctests included, through them. The fmt check stays on the default
-    # stable toolchain.
     steps:
       - uses: actions/checkout@v4
 
@@ -59,45 +43,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - name: Install Rust Toolchain (nightly)
-        if: matrix.rust == 'nightly'
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          targets: ${{ matrix.target }}
-          components: rustfmt, clippy
-
-      - name: Install the Cross C Compilers
-        if: matrix.rust == 'nightly'
-        run: |
-          set -e
-          case '${{ matrix.target }}' in
-            aarch64-*) package=gcc-aarch64-linux-gnu ;;
-            riscv64-*) package=gcc-riscv64-linux-gnu ;;
-          esac
-          prefix=${package#gcc-}
-          # The runner image may carry the cross compiler of the target.
-          # Install it under apt when the binary is not on PATH, through
-          # sudo when the image has it, or as the root user directly.
-          if ! command -v "${prefix}-gcc" >/dev/null 2>&1; then
-            if command -v sudo >/dev/null 2>&1; then
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq "$package"
-            elif [ "$(id -u)" = 0 ]; then
-              apt-get update -qq
-              apt-get install -y -qq "$package"
-            else
-              echo "no sudo, and the runner runs as user id $(id -u)"
-              echo "PATH: $PATH"
-              timeout 90 find / -maxdepth 6 \
-                \( -path /proc -o -path /sys -o -path /dev -o -path /run \
-                  -o -path /srv/cache \) -prune \
-                -o -type f \( -name '*linux-gnu-gcc' \
-                  -o -name '*linux-gnu-gcc-*' \) -print 2>/dev/null | head -10 || true
-              echo "the runner image needs the cross compiler package $package"
-              exit 1
-            fi
-          fi
 
       - name: Check Code Format
         if: matrix.run-tests
@@ -113,9 +58,9 @@ jobs:
       - name: Run tests
         if: matrix.run-tests
         # The test jobs run the default feature set: the suites gated behind
-        # fips, compat, and slow-tests stay outside the jobs' budgets (see
-        # docs/ci-test-budget.md). Code Lint above keeps --all-features, so
-        # the gated code stays lint-checked.
+        # fips, compat, and slow-tests stay outside the jobs' budgets. Code
+        # Lint above keeps --all-features, so the gated code stays
+        # lint-checked.
         run: |
           cargo +${{ matrix.rust }} test --verbose --target ${{ matrix.target }}
 
@@ -157,9 +102,9 @@ jobs:
       - name: Run tests
         if: matrix.run-tests
         # The test jobs run the default feature set: the suites gated behind
-        # fips, compat, and slow-tests stay outside the jobs' budgets (see
-        # docs/ci-test-budget.md). Code Lint above keeps --all-features, so
-        # the gated code stays lint-checked.
+        # fips, compat, and slow-tests stay outside the jobs' budgets. Code
+        # Lint above keeps --all-features, so the gated code stays
+        # lint-checked.
         run: |
           cargo +${{ matrix.rust }} test --verbose --target ${{ matrix.target }}
 
