@@ -1009,9 +1009,9 @@ fn a_full_set_container_with_an_out_of_set_instruction_fails_the_rebind() {
     );
 }
 
-// the phase 8 evaluation clusters
+// the evaluation clusters
 //
-// The clusters below take the test list of the evaluation phase: the
+// The clusters below take the test list of the evaluation stage: the
 // root-to-leaf collection, the binding-list checks, the forged, stale,
 // and missing `entry` proofs, the possession cluster of the key
 // publications, the binding changes under governance, the proof-name
