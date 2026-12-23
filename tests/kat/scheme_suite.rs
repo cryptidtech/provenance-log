@@ -17,7 +17,7 @@ use provenance_log::provider::allowlist;
 
 #[cfg(not(feature = "pqc"))]
 // >>> begin auto constant pq_codes
-const PQ_CODES: &str = "13636396,13636397,13636398,13636368,13636369,13636364,13636370,13636371,13636372,13636373,13636374,13636375,13636376,13636377,13636378,13636379,13636380,13636381,13636386,13636387,13636366,13636367,6804,6805,6806,6807,6808,6809,6810,6811,6812,6813,6814";
+const PQ_CODES: &str = "13636396,13636397,13636398,13636368,13636369,13636364,13636370,13636371,13636372,13636373,13636374,13636375,13636376,13636377,13636378,13636379,13636380,13636381,13636386,13636387,13636366,13636367,6804,6805,6806,6807,6808,6809,6810,6811,6812,6815,6813,6814";
 // <<< end auto constant pq_codes
 
 #[cfg(not(feature = "pqc"))]
@@ -72,7 +72,6 @@ pub fn auto_constants() -> Vec<(&'static str, String)> {
 
 #[test]
 #[cfg(not(feature = "pqc"))]
-#[ignore = "the pinned spans trail the codec allowlists until the known-answer regeneration rewrites them: the `pq` span lacks the `BLAKE3-512` Lamport row the list now carries"]
 fn the_lists_bind_their_pinned_codec_numbers() {
     for (name, recomputed, pinned) in [
         ("pq_codes", codes(&list("pq")), PQ_CODES),

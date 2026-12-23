@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 7.0.x   | :white_check_mark: |
-| < 7.0   | :x: |
+| 8.0.x   | :white_check_mark: |
+| < 8.0   | :x: |
 
 ## Reporting a Vulnerability
 
@@ -13,8 +13,19 @@ Report vulnerabilities by email to dwg@linuxprogrammer.org. Do not file public i
 
 ## Scope of This Document
 
-This document describes the security model of the 7.0.0 design of the
-`provenance-log` crate. A log evaluates every entry through the
+This document describes the security model of the 8.0.0 design of the
+`provenance-log` crate. 8.0.0 reads wire version 7 alone, and a 7.0.0
+log does not verify in 8.0.0: the 7.0.0 genesis rides the withdrawn
+wire version and the withdrawal of the version-6 read, so a 7.0.0 log
+needs a new genesis entry, and no migration ships. The genesis lock
+mints over the one-time merkle `Lamport²` keys of the `BLAKE3-512`
+family at depth one, the recovery path runs the threshold lock, and a
+rotation publishes a fresh `/keys/recovery` key and a fresh
+`/keys/primary` key, whose possession the entry proves. The `pqc`
+profile is a build-wide profile: the MPC-in-the-head proofs and the
+`hash_data` digests carry 64 octets, and a `pqc` build and a
+non-`pqc` build never verify the proofs of each other. A log evaluates
+every entry through the
 container model: the entry-authorization run over the
 committed `/entry` lock, one leaf run per key publication, and the
 fail-closed gate ahead of the runs. The container rules, the decode

@@ -26,8 +26,9 @@ mod xeddsa_kat;
 
 /// the known-answer files of the suite, with their recomputed constants
 ///
-/// The constant pins trail the `pqc` build's codec lists until the
-/// regeneration runs, which never runs over that profile.
+/// The regeneration never runs over the `pqc` profile: the pins hold
+/// the plain and `fips` build's values, and the `pqc` build recomputes
+/// its own lists, whose names the pins do not bound.
 #[cfg(not(feature = "pqc"))]
 fn files() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
     #[allow(unused_mut)]
@@ -82,7 +83,7 @@ fn rewrite(source: &str, name: &str, value: &str) -> String {
     let (span_body, rest) = span(source, name);
     let prefix_len = source.len() - span_body.len() - rest.len();
     let upper = name.to_uppercase();
-    let updated_span = format!("\nconst {upper}: &str = \"{value}\";\n");
+    let updated_span = format!("const {upper}: &str = \"{value}\";\n");
     let mut updated = String::with_capacity(source.len() + updated_span.len());
     updated.push_str(&source[..prefix_len]);
     updated.push_str(&updated_span);
@@ -92,7 +93,6 @@ fn rewrite(source: &str, name: &str, value: &str) -> String {
 
 #[test]
 #[cfg(not(feature = "pqc"))]
-#[ignore = "the pinned spans trail the codec allowlists until the known-answer regeneration: lift the ignore, then run PLOG_KAT_REGEN=1 over this target, once plain and once under --features fips"]
 fn regenerate() {
     let regen = std::env::var("PLOG_KAT_REGEN").is_ok_and(|value| value == "1");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

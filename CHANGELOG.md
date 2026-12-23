@@ -5,6 +5,90 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.0.0] - 2026-12-23
+
+The post-quantum hardening release. The log reads wire version 7
+alone, the genesis lock mints over the one-time merkle `Lamport²`
+keys of the `BLAKE3-512` family, the recovery path runs the threshold
+lock, and a rotation publishes a fresh recovery key and a fresh
+primary key. The provider seam opens to custom crypto providers, the
+entry schedule replays root to leaf, and the possession channel runs
+through the standing binding at `/keys`.
+
+### Added
+
+- **The generic provider seam.** `ProviderFactory` and its default
+  construction `PlogProviders` are the seam the caller plugs its own
+  `CryptoProvider` into. Every run of a build or a replay constructs
+  its provider through the factory, over the run's purpose, and the
+  factory returns the consumed provider state when the run collects
+  its one-time leaves back into the ledger. The replay fixes the shape
+  of the run — the order of the runs, the purposes, and the providers'
+  calls — and the factory names only what the run builds.
+- **The root-to-leaf schedule.** The entry's runs replay root to leaf
+  over a fixed schedule: the binding at `/` runs one time per entry
+  over the whole body with the `entry` proof, and each other binding
+  runs one time per target in op order with its
+  `op/<i>/lock/<j>`, `bind/<k>/lock/<j>`, or `unbind/<k>/lock/<j>`
+  proof, root first and then in binding order. The first failed run
+  stops the entry. A re-declared binding whose path and lock match one
+  standing binding carries no run of its own.
+- **The `/keys` possession lock.** The standing key-publication lock
+  at `/keys` runs the possession proof of every key an entry
+  publishes, under the name `op/<i>/lock/<j>`, and the possession
+  verification runs under the verifier-chosen
+  `CheckPossessionVerify` context. The possession challenge derives
+  from the entry body, the op index, and the published key, and the
+  two squeezes of one entry's two publications differ per op index.
+  No integration flow replaces or removes the standing binding yet.
+- **The proof cap of 256.** `MAX_PROOFS_PER_ENTRY` rises from 16 to
+  256, and `TooManyProofs(count, 256)` reports the cap at every site:
+  the builder checks before it signs, the binary decoder checks the
+  proof count before it deserializes the proofs map, the readable
+  decoder checks after the full proof map deserializes, and the
+  verifier checks before it schedules the runs.
+
+### Changed
+
+- **Breaking — the dependency family.** The crate rides the published
+  family with their default features off: `multi-codec` 4.2,
+  `multi-hash` 5.1, `multi-key` 5.0, `multi-sig` 4.1, `multi-sponge`
+  0.7, `multi-vlad` 0.10, `multi-mpcith` 0.6, `multi-cid` 0.7, and
+  `multi-proof` 0.9.1.
+- **The genesis keys.** The genesis ceremony mints its lock over the
+  one-time merkle `Lamport²` keys of the `BLAKE3-512` family at depth
+  one. The genesis lock and the combined commit of its VLAD carry the
+  same bytes in every non-`pqc` build, and the `pqc` build's VLAD gate
+  admits only the merkle rows. The same-suite rule of the key
+  hierarchy narrows for the logs out of the ceremony: a standing key
+  of a non-ceremony log needs one multikey decode, and never a
+  downgrade, while a ceremony log holds its recovered keys to the full
+  same-suite rule.
+- **The threshold recovery.** The recovery path runs the threshold
+  lock, and the tier rule of the key hierarchy holds the recoveries
+  fail-closed: a rotation detail or a decode error fails the path.
+- **The rotation rule.** A recovery entry publishes a fresh
+  `/keys/recovery` key and a fresh `/keys/primary` key, and the entry's
+  possession runs prove both. A partial rotation, a spent share, and a
+  cryptographic-threshold miss reject.
+- **The `pqc` profile.** `pqc` is a build-wide profile: the
+  MPC-in-the-head proofs and the `hash_data` digests carry 64 octets,
+  and a `pqc` build and a non-`pqc` build never verify the proofs of
+  each other. The known-answer pins hold the plain and `fips` builds'
+  bytes, and the transcript pin tests gate off the profile.
+- **The possession proof names.** The possession proof of a published
+  key carries the lock-run name `op/<i>/lock/<j>` in place of
+  `op/<i>/possession`, and `possession_challenge` leaves the provider
+  API: the possession contract is the `/keys` lock run the entry
+  schedule orders.
+
+### Removed
+
+- **The read of wire version 6.** 8.0.0 reads only wire version 7, and
+  the version-6 encode and decode paths leave. A 7.0.0 log does not
+  verify in 8.0.0, and it needs a new genesis entry, because no
+  migration ships.
+
 ## [7.0.0] - 2026-12-21
 
 The hardening release, and the first crates.io release of the crate.
