@@ -202,7 +202,7 @@ pub mod proof;
 
 /// The runtime crypto provider of the log and the container user
 pub mod provider;
-pub use provider::{PassDetail, PassDetailled};
+pub use provider::{PassDetail, PassDetailled, PlogProviders, ProviderFactory};
 
 /// Type-safe wrappers
 pub mod types;

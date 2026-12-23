@@ -676,6 +676,83 @@ impl CryptoProvider for PlogProvider {
     }
 }
 
+/// The factory of the run providers of a log
+///
+/// A log replay builds one provider per lock run, seeded on the
+/// one-time ledger the pass threads, and snapshots the record the run
+/// collected back into the ledger. The factory is the seam the caller
+/// plugs its own crypto provider into: [`PlogProviders`] reproduces the
+/// default provider construction exactly, and a custom factory serves
+/// its own [`CryptoProvider`] for the same calls.
+///
+/// The factory carries no behavior of its own: the shape of the run —
+/// the order of the runs, the purposes, and the providers' calls — the
+/// replay fixes, and the factory names only what the run builds.
+pub trait ProviderFactory {
+    /// The provider the factory builds for one run
+    ///
+    /// The check type of the provider carries the pass detail the
+    /// passes of the replay record, exactly as the check of
+    /// [`PlogProvider`] carries.
+    type Provider: CryptoProvider<Check: PassDetailled>;
+
+    /// one provider for one run of the purpose, seeded on the ledger
+    ///
+    /// The seeded leaf positions join the provider's consumed state, so
+    /// a run rejects a leaf position the record already holds, the same
+    /// rule the default provider runs with
+    /// [`PlogProvider::with_seed`].
+    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider;
+
+    /// the record the run's provider collected
+    ///
+    /// The record carries the seeded consumption and every position the
+    /// run's checks and signs consumed, so the ledger the replay
+    /// threads across the runs and the entries never loses a consumed
+    /// position.
+    fn consumed(provider: &Self::Provider) -> OneTimePairs;
+}
+
+impl<F> ProviderFactory for &F
+where
+    F: ProviderFactory + ?Sized,
+{
+    type Provider = F::Provider;
+
+    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider {
+        (*self).for_run(purpose, seed)
+    }
+
+    fn consumed(provider: &Self::Provider) -> OneTimePairs {
+        F::consumed(provider)
+    }
+}
+
+/// The default provider factory of the log
+///
+/// A unit struct whose every run builds [`PlogProvider::new`] over the
+/// run purpose with an empty keyring seeded on the ledger, and whose
+/// record snapshot is [`PlogProvider::consumed_snapshot`]. The wrapper
+/// entry points [`crate::log::Log::verify`] and
+/// [`crate::log::Log::try_append`] pin it, and the default
+/// [`crate::genesis::run`] threads it through the validation replay,
+/// so the default behavior of the log stays byte-compatible with the
+/// construction the factory carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlogProviders;
+
+impl ProviderFactory for PlogProviders {
+    type Provider = PlogProvider;
+
+    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider {
+        PlogProvider::new(purpose, Vec::new()).with_seed(seed)
+    }
+
+    fn consumed(provider: &Self::Provider) -> OneTimePairs {
+        provider.consumed_snapshot()
+    }
+}
+
 /// the `Multikey` wire bytes of the public key one held key derives
 ///
 /// # Errors

@@ -50,7 +50,7 @@ use crate::op::Op;
 use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::{Multiproof, Purpose};
 use crate::provider::guard::LeafViolation;
-use crate::provider::{PlogProvider, SignStateGuard};
+use crate::provider::{PlogProvider, PlogProviders, ProviderFactory, SignStateGuard};
 use crate::transcripts::genesis_lock;
 use crate::types::SeqNo;
 use crate::value::Value;
@@ -146,6 +146,50 @@ pub fn run<R: CryptoRng>(
     share_count: usize,
     rng: &mut R,
 ) -> Result<Genesis, Error> {
+    run_with(threshold, share_count, rng, PlogProviders)
+}
+
+/// run the canonical genesis ceremony over a caller's provider factory
+///
+/// The ceremony builds the whole genesis set exactly as [`run`] does,
+/// and threads the factory into the one place a run of the log reads it:
+/// the validation replay of the assembled log runs over
+/// [`crate::log::Log::verify_with`], so every run's provider comes from
+/// [`ProviderFactory::for_run`] over the run's purpose and the threaded
+/// ledger.
+///
+/// The factory carries the replay alone: the ceremony's build provider
+/// stays the canonical [`PlogProvider`], because the build must hold the
+/// minted secret keys of the ceremony and the persister of their
+/// successors, which `for_run(purpose, seed)` carries not. A factory
+/// whose provider serves the genesis lock's checks the same way the
+/// default provider does validates the assembled set; a factory whose
+/// provider answers them otherwise rejects it, and an aborted ceremony
+/// publishes nothing.
+///
+/// # Arguments
+///
+/// * `threshold` - the recovery tier's threshold `t`, the minimum share
+///   count that a recovery entry verifies, whose floor is two shares
+/// * `share_count` - the recovery tier's share count `n`, at least the
+///   threshold
+/// * `rng` - the entropy source the key minting draws from
+/// * `factory` - the provider factory the validation replay runs
+///
+/// # Errors
+///
+/// Reports the same rejections [`run`] reports, with the provider calls
+/// the replay makes answered by the factory's provider.
+pub fn run_with<F, R>(
+    threshold: usize,
+    share_count: usize,
+    rng: &mut R,
+    factory: F,
+) -> Result<Genesis, Error>
+where
+    F: ProviderFactory,
+    R: CryptoRng,
+{
     if threshold < 2 {
         return Err(GenesisError::ThresholdTooLow { threshold }.into());
     }
@@ -328,7 +372,7 @@ pub fn run<R: CryptoRng>(
     // next entry's runs from a record that already marks them, and a
     // replayed leaf rejects at the first append
     let mut consumed = OneTimePairs::new();
-    for item in log.verify() {
+    for item in log.verify_with(factory) {
         let report = step("genesis validation", item)?;
         consumed.merge(&report.consumed);
     }

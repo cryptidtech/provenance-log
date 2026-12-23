@@ -52,12 +52,13 @@ use crate::lock::LockBinding;
 use crate::lock::ProofName;
 use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::Purpose;
-use crate::provider::PlogProvider;
+use crate::provider::{PlogProviders, ProviderFactory};
 use crate::types::{CheckCount, Pass, Version};
 use multi_base::Base;
 use multi_cid::Cid;
 use multi_codec::Codec;
 use multi_proof::Context;
+use multi_proof::Verdict;
 use multi_proof::provider::CryptoProvider;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, Null, TryDecodeFrom};
 use multi_util::{BaseEncoded, CodecInfo as CodecInfoTrait, EncodingInfo};
@@ -270,8 +271,10 @@ impl<'a> Iterator for EntryIter<'a> {
 /// The pass walks the entries in sequence-number order. Every entry
 /// pairs with its alleged link, the map key it is stored under, and the
 /// pass confirms the entry against its link before the chain checks
-/// run, because the decode paths insert the keys unchecked.
-struct VerifyIter<'a> {
+/// run, because the decode paths insert the keys unchecked. The pass
+/// owns the factory every run's provider comes from, and the type is
+/// shared by the wrapper and the `_with` entry points of the log.
+struct VerifyIter<'a, F> {
     /// the entries of the pass with their alleged links, in entry order
     entries: Vec<(Cid, &'a Entry)>,
     /// the number of entries the pass validated
@@ -293,9 +296,11 @@ struct VerifyIter<'a> {
     appended: Option<usize>,
     /// the record the pass threads across the entries
     record: OneTimePairs,
+    /// the factory the pass builds each run's provider from
+    factory: F,
 }
 
-impl<'a> Iterator for VerifyIter<'a> {
+impl<'a, F: ProviderFactory> Iterator for VerifyIter<'a, F> {
     type Item = Result<ReportedEntry, crate::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -316,7 +321,7 @@ impl<'a> Iterator for VerifyIter<'a> {
     }
 }
 
-impl<'a> VerifyIter<'a> {
+impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
     /// the fail-closed validation of one entry, in specification order
     fn validate(
         &mut self,
@@ -414,6 +419,7 @@ impl<'a> VerifyIter<'a> {
             &self.governing,
             &seed,
             &record_seed,
+            &self.factory,
         )?;
 
         // the replay state applies the ops of the validated entry, and
@@ -458,6 +464,7 @@ impl<'a> VerifyIter<'a> {
         governing: &[LockBinding],
         seed: &OneTimePairs,
         record_seed: &OneTimePairs,
+        factory: &F,
     ) -> Result<EntryRun, crate::Error> {
         // the resolved runs of the entry over the governing list
         let runs = crate::proposal::resolve_runs(entry, governing)?;
@@ -471,6 +478,7 @@ impl<'a> VerifyIter<'a> {
             &runs.authorization,
             &runs.possessions,
             &runs.bindings,
+            factory,
         )
     }
 
@@ -516,6 +524,7 @@ impl<'a> VerifyIter<'a> {
         authorization: &crate::proposal::RunAuthority,
         possessions: &[usize],
         schedule: &[crate::proposal::RequiredRun],
+        factory: &F,
     ) -> Result<EntryRun, crate::Error> {
         // the schedule is the sole authority for the order of the op and
         // binding runs of the target: the run order varies with the
@@ -527,7 +536,7 @@ impl<'a> VerifyIter<'a> {
         // of the check that passed
         let pass = match authorization {
             crate::proposal::RunAuthority::Authorization(lock) => {
-                let provider = run_provider(*lock.purpose(), &ledger);
+                let provider = factory.for_run(*lock.purpose(), &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::EntryContext::new(
                     &mut stack,
@@ -541,12 +550,12 @@ impl<'a> VerifyIter<'a> {
                 )
                 .map_err(run_failed(entry))?
                 .evaluate();
-                ledger = provider.consumed_snapshot();
+                ledger = F::consumed(&provider);
                 let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
                 authorization_pass(pass, entry)?
             }
             crate::proposal::RunAuthority::Genesis(lock, vlad_multisig) => {
-                let provider = run_provider(Purpose::EventAuthorization, &ledger);
+                let provider = factory.for_run(Purpose::EventAuthorization, &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::GenesisContext::new(
                     &mut stack,
@@ -561,7 +570,7 @@ impl<'a> VerifyIter<'a> {
                 )
                 .map_err(run_failed(entry))?
                 .evaluate();
-                ledger = provider.consumed_snapshot();
+                ledger = F::consumed(&provider);
                 let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
                 authorization_pass(pass, entry)?
             }
@@ -623,7 +632,7 @@ impl<'a> VerifyIter<'a> {
                 }
             })?;
             let challenge = crate::provider::possession_challenge(&body, *index)?;
-            let provider = run_provider(Purpose::KeyPublication, &ledger);
+            let provider = factory.for_run(Purpose::KeyPublication, &ledger);
             let check = provider
                 .check_possession(
                     crate::provider::POSSESSION_CONTEXT,
@@ -636,7 +645,7 @@ impl<'a> VerifyIter<'a> {
                     seqno: Some(entry.seqno().as_u64()),
                     entry_link: Some(entry.address().clone()),
                 })?;
-            ledger = provider.consumed_snapshot();
+            ledger = F::consumed(&provider);
             if !check.passed() {
                 return Err(LogError::VerifyFailed {
                     msg: format!("the possession proof of op {index} rejected"),
@@ -654,7 +663,7 @@ impl<'a> VerifyIter<'a> {
         let mut reported: Vec<(&str, usize, ReportedRun)> = Vec::with_capacity(schedule.len());
         for run in schedule {
             let lock = governing[run.binding].lock();
-            let provider = run_provider(*lock.purpose(), &ledger);
+            let provider = factory.for_run(*lock.purpose(), &ledger);
             let mut stack = multi_proof::Stack::new();
             let op = run.op.and_then(|index| entry.ops().get(index));
             let outcome = crate::context::BindingContext::new(
@@ -671,7 +680,7 @@ impl<'a> VerifyIter<'a> {
             )
             .map_err(run_failed(entry))?
             .evaluate();
-            ledger = provider.consumed_snapshot();
+            ledger = F::consumed(&provider);
             let pass = run_pass_of(outcome, format!("the binding run {}", run.name), entry)?;
             let Some(pass) = pass else {
                 return Err(LogError::VerifyFailed {
@@ -779,11 +788,6 @@ fn authorization_pass(pass: Option<Pass>, entry: &Entry) -> Result<Pass, crate::
         .into());
     }
     Ok(pass)
-}
-
-/// one provider for one lock run, seeded on the threaded ledger
-fn run_provider(purpose: Purpose, seed: &OneTimePairs) -> PlogProvider {
-    PlogProvider::new(purpose, Vec::new()).with_seed(seed)
 }
 
 /// the run-failure wrap of one context construction
@@ -942,7 +946,7 @@ struct ForkState {
 ///
 /// Reports the first replay failure of the prefix.
 fn fork_state(log: &Log, seqno: u64) -> Result<ForkState, crate::Error> {
-    let mut pass = build_pass(log, None, None);
+    let mut pass = build_pass(log, None, None, PlogProviders);
     let position = pass
         .entries
         .partition_point(|(_, entry)| entry.seqno().as_u64() < seqno);
@@ -1056,6 +1060,7 @@ fn validate_fork_candidate(
         &governing,
         &fork.seed,
         &fork.seed,
+        &PlogProviders,
     )?;
     let EntryRun {
         pass,
@@ -1113,11 +1118,12 @@ fn pass_entries(log: &Log) -> Vec<(Cid, &Entry)> {
 /// sequence numbers keep the ascending link order of the map and every
 /// sequence-number competition rejects in the continuity checks before
 /// any run reads it.
-fn build_pass<'a>(
+fn build_pass<'a, F: ProviderFactory>(
     log: &'a Log,
     committed_seed: Option<&OneTimePairs>,
     appended: Option<&Entry>,
-) -> VerifyIter<'a> {
+    factory: F,
+) -> VerifyIter<'a, F> {
     let entries = pass_entries(log);
     let appended = appended.and_then(|appended| {
         entries
@@ -1135,6 +1141,7 @@ fn build_pass<'a>(
         committed_seed: committed_seed.cloned(),
         appended,
         record: OneTimePairs::new(),
+        factory,
     }
 }
 
@@ -1158,7 +1165,29 @@ impl Log {
     /// ops leave, and the one-time positions the entry's runs consumed.
     /// The first failure ends the pass.
     pub fn verify(&self) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + '_ {
-        build_pass(self, None, None)
+        self.verify_with(PlogProviders)
+    }
+
+    /// verify every entry of the log over a caller's provider factory
+    ///
+    /// The pass replays exactly as [`Log::verify`] does, except that
+    /// every run's provider comes from `factory`: one provider per run
+    /// built by [`ProviderFactory::for_run`] over the run's purpose and
+    /// the threaded ledger, and one
+    /// [`ProviderFactory::consumed`] snapshot per run back into the
+    /// ledger. A provider whose check verdicts carry pass detail serves
+    /// the pass fully; a provider the caller owns serves its own schemes
+    /// under the wire the log fixes.
+    ///
+    /// The factory moves into the pass, so the caller passes an owned
+    /// factory or a reference to one it holds: a reference type
+    /// implements [`ProviderFactory`] through the blanket reference
+    /// implementation.
+    pub fn verify_with<F: ProviderFactory>(
+        &self,
+        factory: F,
+    ) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + use<'_, F> {
+        build_pass(self, None, None, factory)
     }
 
     /// try to add one entry to the log
@@ -1180,6 +1209,31 @@ impl Log {
     /// record, the replay failure of the log, and the gate rejections of
     /// [`crate::proposal::gate`].
     pub fn try_append(&mut self, entry: &Entry) -> Result<(), crate::Error> {
+        self.try_append_with(entry, PlogProviders)
+    }
+
+    /// try to add one entry to the log over a caller's provider factory
+    ///
+    /// The append re-verifies the whole log exactly as
+    /// [`Log::try_append`] does, except that every run's provider comes
+    /// from `factory`: the replay seeds the appended entry's runs from
+    /// the threaded ledger and the site's committed record, the runs
+    /// build their providers through [`ProviderFactory::for_run`], and
+    /// the structural acceptance gate runs once more over the committed
+    /// state the entry lands on. The entry, the head link, and the grown
+    /// one-time record commit only after every step passes, so a
+    /// rejected append leaves the log unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Reports the same rejections [`Log::try_append`] reports, with the
+    /// provider calls the replay makes answered by the factory's
+    /// provider.
+    pub fn try_append_with<F: ProviderFactory>(
+        &mut self,
+        entry: &Entry,
+        factory: F,
+    ) -> Result<(), crate::Error> {
         // the log plays only its own current entry version
         if entry.version() != Version::CURRENT {
             return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
@@ -1194,7 +1248,8 @@ impl Log {
         let link = entry.address().clone();
         let mut pending = self.clone();
         pending.entries.insert(link.clone(), entry.clone());
-        let (mut record, committed_state) = replay(&pending, Some(&committed_seed), entry)?;
+        let (mut record, committed_state) =
+            replay(&pending, Some(&committed_seed), entry, factory)?;
 
         // the gate re-checks the structural duties over the state the
         // entry lands on: the well-formed log plays by them
@@ -1418,12 +1473,13 @@ impl Log {
 /// # Errors
 ///
 /// Reports the first replay failure of the log.
-fn replay(
+fn replay<F: ProviderFactory>(
     log: &Log,
     committed_seed: Option<&OneTimePairs>,
     appended: &Entry,
+    factory: F,
 ) -> Result<(OneTimePairs, Kvp), crate::Error> {
-    let mut pass = build_pass(log, committed_seed, Some(appended));
+    let mut pass = build_pass(log, committed_seed, Some(appended), factory);
     let appended_index = pass.appended;
     let mut state_before: Option<Kvp> = None;
     let mut previous_state: Option<Kvp> = None;
@@ -1600,7 +1656,7 @@ mod tests {
         use crate::pairs::Kvp;
         use crate::proof::{Family, Purpose};
         use crate::proposal;
-        use crate::provider::PlogProvider;
+        use crate::provider::{PlogProvider, PlogProviders};
         use crate::types::SeqNo;
         use crate::value::Value;
         use multi_codec::Codec;
@@ -1787,6 +1843,7 @@ mod tests {
             &runs.authorization,
             &runs.possessions,
             &runs.bindings,
+            &PlogProviders,
         )
         .expect("the canonical order passes");
         let reverse = super::VerifyIter::run_scheduled(
@@ -1799,6 +1856,7 @@ mod tests {
             &runs.authorization,
             &runs.possessions,
             &reversed,
+            &PlogProviders,
         )
         .expect("the reverse order passes");
 

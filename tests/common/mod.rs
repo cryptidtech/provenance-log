@@ -12,6 +12,9 @@
 
 #![allow(clippy::missing_docs_in_private_items, dead_code)]
 
+/// the pinned test provider of the custom-provider suites
+pub mod fixture_provider;
+
 use multi_cid::Cid;
 use multi_codec::Codec;
 use multi_hash::{Builder as MultihashBuilder, Multihash};

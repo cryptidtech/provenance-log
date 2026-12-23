@@ -239,6 +239,11 @@ path = "tests/properties/main.rs"
 required-features = ["multiformats"]
 
 [[test]]
+name = "custom_provider"
+path = "tests/custom_provider.rs"
+required-features = ["multiformats"]
+
+[[test]]
 name = "serde_multiformats_binary"
 path = "tests/serde_multiformats_binary.rs"
 required-features = ["multiformats", "serde"]
