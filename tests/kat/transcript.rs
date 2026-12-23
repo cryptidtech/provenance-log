@@ -108,11 +108,22 @@ fn hex(bytes: &[u8]) -> String {
 /// the deterministic VLAD of the standalone fixture: one fixed signing
 /// key over the standing lock container
 fn fixed_vlad() -> Vlad {
-    VladBuilder::default()
+    // the `pqc` build's VLAD gate admits only the one-time merkle rows,
+    // whose sign the builder advances, so the fixture rides the fixed
+    // ML-DSA key everywhere else and mints the ceremony row over `pqc`
+    #[cfg(not(feature = "pqc"))]
+    let vlad = VladBuilder::default()
         .with_signing_key(&fixed_key(7))
         .with_message(&(*ENTRY_AUTHORIZATION_LOCK).encode())
         .try_build()
-        .expect("the known-answer vlad builds")
+        .expect("the known-answer vlad builds");
+    #[cfg(feature = "pqc")]
+    let (vlad, _advanced) = VladBuilder::default()
+        .with_signing_key(&lamport_vlad_key())
+        .with_message(&(*ENTRY_AUTHORIZATION_LOCK).encode())
+        .try_build_advance()
+        .expect("the known-answer vlad builds");
+    vlad
 }
 
 /// the canonical bytes of the inner multisig of one VLAD wire form,
@@ -131,6 +142,19 @@ fn fixed_key(seed: u8) -> Multikey {
         .with_key_bytes(&[seed; 32])
         .try_build()
         .expect("the known-answer key mints")
+}
+
+/// mints one depth-one merkle key the `pqc` build's VLAD gate admits
+#[cfg(feature = "pqc")]
+fn lamport_vlad_key() -> Multikey {
+    multi_key::Builder::new_from_random_bytes_with_depth(
+        Codec::LamportMerkleBlake3512Priv,
+        1,
+        &mut rand_010::rng(),
+    )
+    .expect("the known-answer vlad key stages")
+    .try_build()
+    .expect("the known-answer vlad key mints")
 }
 
 /// the canonical public-key bytes one secret key derives
@@ -388,6 +412,7 @@ impl Fixture {
             change_signers: BTreeMap::new(),
             authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
             authorization_signer: public_bytes(&self.primary),
+            entry_proof: None,
             genesis: false,
         }
     }
@@ -436,10 +461,22 @@ impl GenesisFixture {
         let genesis_lock = genesis_lock(&ephemeral_wire);
         // the combined commit of the VLAD binds the genesis container
         // bytes, exactly as the ceremony order fixes it
+        //
+        // the `pqc` build's VLAD gate admits only the one-time merkle
+        // rows, whose sign the builder advances, so the fixture rides
+        // the ephemeral key everywhere else and mints the ceremony row
+        // over `pqc`
+        #[cfg(not(feature = "pqc"))]
         let vlad = VladBuilder::default()
             .with_signing_key(&ephemeral)
             .with_message(&genesis_lock.encode())
             .try_build()
+            .expect("the genesis VLAD builds");
+        #[cfg(feature = "pqc")]
+        let (vlad, _advanced) = VladBuilder::default()
+            .with_signing_key(&lamport_vlad_key())
+            .with_message(&genesis_lock.encode())
+            .try_build_advance()
             .expect("the genesis VLAD builds");
         let ops = Vec::from([
             key_op("/keys/primary", &primary_wire),
@@ -463,6 +500,7 @@ impl GenesisFixture {
             change_signers: BTreeMap::new(),
             authorization_lock: genesis_lock.clone(),
             authorization_signer: ephemeral_wire.clone(),
+            entry_proof: None,
             genesis: true,
         };
         let genesis_entry = entry::Builder::new()

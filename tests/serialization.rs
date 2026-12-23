@@ -550,6 +550,7 @@ fn the_builder_rejects_required_runs_above_the_proof_cap() {
         governing: list,
         op_signers: vec![None; 16],
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let mut proposed = site.committed.clone();

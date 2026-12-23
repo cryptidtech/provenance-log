@@ -130,6 +130,7 @@ fn build_entry(setup: CycleSetup) -> (entry::Entry, Log) {
         change_signers: BTreeMap::new(),
         authorization_lock: root,
         authorization_signer: handle,
+        entry_proof: None,
         genesis: false,
     };
     let built = entry::Builder::new()

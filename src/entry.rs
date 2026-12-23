@@ -523,6 +523,18 @@ pub struct BuildInputs {
     /// The handle binds the relative name `signer` of the prover
     /// transcript.
     pub authorization_signer: Vec<u8>,
+    /// the prebuilt combined recovery signature the entry proof carries
+    ///
+    /// When staged, the build skips its authorization prover run and
+    /// inserts the bytes as the `/proofs/entry` value directly: the
+    /// caller prebuilt the proof outside the build, over the entry
+    /// authorization challenge the same build order computes, and the
+    /// run the lock's prover transcript carries is the build's only
+    /// other source of entry-proof bytes. The prebuilt proof rides the
+    /// recovery flow, where the guardians sign the challenge with their
+    /// shares and the builder combines the shares before it stages the
+    /// entry.
+    pub entry_proof: Option<Vec<u8>>,
     /// whether the authorization is the genesis lock of the VLAD
     pub genesis: bool,
 }
@@ -534,6 +546,7 @@ impl fmt::Debug for BuildInputs {
             .field("governing", &self.governing.len())
             .field("op_signers", &self.op_signers.len())
             .field("change_signers", &self.change_signers.len())
+            .field("entry_proof", &self.entry_proof.is_some())
             .field("authorization_carried", &!self.genesis)
             .field("genesis", &self.genesis)
             .finish_non_exhaustive()
@@ -630,6 +643,11 @@ impl Builder {
     /// the entry that carries every other proof, so the entry proof
     /// commits to every other proof. The build then seals the complete
     /// entry with its address.
+    ///
+    /// A staged [`BuildInputs::entry_proof`] replaces the authorization
+    /// prover run: the build inserts the staged bytes as the entry proof
+    /// directly, and the caller carries the responsibility for the proof
+    /// the bytes carry.
     ///
     /// # Errors
     ///
@@ -745,36 +763,42 @@ impl Builder {
             staged.insert_proof(run.name, proof_bytes);
         }
         // run the authorization prover last, over the entry that carries
-        // every other proof
-        let signer = Some(inputs.authorization_signer.clone());
-        let outcome = if inputs.genesis {
-            let vlad_multisig = proposal::vlad_multisig_bytes(&staged.vlad_bytes())?;
-            crate::context::GenesisContext::new(
-                &mut stack,
-                committed,
-                proposed,
-                &staged,
-                &inputs.authorization_lock,
-                vlad_multisig,
-                provider,
-                multi_transcript::TranscriptRole::Prover,
-                signer,
-            )?
-            .evaluate()
+        // every other proof: the prebuilt entry proof skips the run, and
+        // the bytes the caller staged carry the combined recovery
+        // signature the build inserts
+        let proof_bytes = if let Some(combined) = inputs.entry_proof.clone() {
+            combined
         } else {
-            crate::context::EntryContext::new(
-                &mut stack,
-                committed,
-                proposed,
-                &staged,
-                &inputs.authorization_lock,
-                provider,
-                multi_transcript::TranscriptRole::Prover,
-                signer,
-            )?
-            .evaluate()
+            let signer = Some(inputs.authorization_signer.clone());
+            let outcome = if inputs.genesis {
+                let vlad_multisig = proposal::vlad_multisig_bytes(&staged.vlad_bytes())?;
+                crate::context::GenesisContext::new(
+                    &mut stack,
+                    committed,
+                    proposed,
+                    &staged,
+                    &inputs.authorization_lock,
+                    vlad_multisig,
+                    provider,
+                    multi_transcript::TranscriptRole::Prover,
+                    signer,
+                )?
+                .evaluate()
+            } else {
+                crate::context::EntryContext::new(
+                    &mut stack,
+                    committed,
+                    proposed,
+                    &staged,
+                    &inputs.authorization_lock,
+                    provider,
+                    multi_transcript::TranscriptRole::Prover,
+                    signer,
+                )?
+                .evaluate()
+            };
+            proof_bytes_of(outcome)?
         };
-        let proof_bytes = proof_bytes_of(outcome)?;
         staged.insert_proof(ProofName::entry(), proof_bytes);
         // seal the complete entry with its address
         staged.seal()
@@ -985,6 +1009,7 @@ mod tests {
                     change_signers: std::collections::BTreeMap::new(),
                     authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
                     authorization_signer: vec![7u8; 8],
+                    entry_proof: None,
                     genesis: false,
                 },
             )
@@ -1330,7 +1355,7 @@ mod tests {
         let address_bytes = Vec::<u8>::from(&multihash_of(ENTRY_ADDRESS_DIGEST_LEN));
         let (cidv0, rest) =
             Cid::try_decode_from(&address_bytes).expect("the multihash frame decodes");
-        assert_eq!(rest, [], "the multihash frame ends the wire");
+        assert!(rest.is_empty(), "the multihash frame ends the wire");
         assert!(
             matches!(check_link(&cidv0), Err(EntryError::InvalidLinkVersion(_))),
             "the CIDv0 link rejects"
@@ -1351,10 +1376,14 @@ mod tests {
             "the other-target link rejects"
         );
 
-        // one digest outside the 64-octet address digest rejects
-        let short = crate::entry::entry_cid(&multihash_of(32)).expect("the short CID builds");
+        // one digest outside the address digest length rejects, over a
+        // multihash length the build itself serves: 32 octets in the
+        // standard build, 48 in the `pqc` build
+        let short_len = if cfg!(feature = "pqc") { 48 } else { 32 };
+        let short =
+            crate::entry::entry_cid(&multihash_of(short_len)).expect("the short CID builds");
         assert!(
-            matches!(check_link(&short), Err(EntryError::InvalidLinkDigest(32))),
+            matches!(check_link(&short), Err(EntryError::InvalidLinkDigest(len)) if len == short_len),
             "the short digest rejects"
         );
         assert!(check_link(&address).is_ok());

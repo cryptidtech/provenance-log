@@ -1424,6 +1424,7 @@ mod tests {
                     change_signers: BTreeMap::new(),
                     authorization_lock: (*crate::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
                     authorization_signer: vec![7u8; 8],
+                    entry_proof: None,
                     genesis: false,
                 },
             )

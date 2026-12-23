@@ -1,4 +1,4 @@
-#![cfg(feature = "compat")]
+#![cfg(all(feature = "compat", not(feature = "pqc")))]
 // SPDX-License-Identifier: Apache-2.0
 
 //! Known-answer tests for the `XEdDSA` wire forms
@@ -8,6 +8,10 @@
 //! provider gates of the `XEdDSA` codec: key publication alone in every
 //! build. The `XEdDSA` sign path mixes its nonce from random bytes, so the
 //! suite checks the signature round instead of pinning one.
+//!
+//! The suite rides the `compat` builds without `pqc`: the `pqc` profile
+//! leaves the `X25519` key material out of every key view, so the suite's
+//! subject does not exist over that profile.
 
 use multi_codec::Codec;
 use multi_key::{Builder as KeyBuilder, Multikey, ViewBuilder};

@@ -47,14 +47,17 @@
 
 use crate::entry::{Entry, SIGIL};
 use crate::error::{EntryError, LogError, ProposalError};
+use crate::key::Key;
 use crate::ladder::{Candidate, LadderError, select_winner};
 use crate::limits::MAX_PROOFS_PER_ENTRY;
 use crate::lock::LockBinding;
 use crate::lock::ProofName;
+use crate::op::Op;
 use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::Purpose;
 use crate::provider::{PlogProviders, ProviderFactory};
 use crate::types::{CheckCount, Pass, Version};
+use crate::value::Value;
 use multi_base::Base;
 use multi_cid::Cid;
 use multi_codec::Codec;
@@ -570,7 +573,9 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 .evaluate();
                 ledger = F::consumed(&provider);
                 let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
-                authorization_pass(pass, entry)?
+                let pass = authorization_pass(pass, entry)?;
+                recovery_rotation_rule(committed, &pass, entry)?;
+                pass
             }
             crate::proposal::RunAuthority::Genesis(lock, vlad_multisig) => {
                 let provider = factory.for_run(Purpose::EventAuthorization, &ledger);
@@ -590,7 +595,9 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 .evaluate();
                 ledger = F::consumed(&provider);
                 let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
-                authorization_pass(pass, entry)?
+                let pass = authorization_pass(pass, entry)?;
+                recovery_rotation_rule(committed, &pass, entry)?;
+                pass
             }
         };
 
@@ -730,6 +737,198 @@ fn authorization_pass(pass: Option<Pass>, entry: &Entry) -> Result<Pass, crate::
         .into());
     }
     Ok(pass)
+}
+
+/// the reserved path of the standing recovery key the rotation rule reads
+const RECOVERY_KEY_PATH: &str = "/keys/recovery";
+
+/// the reserved path of the standing primary key the rotation rule reads
+const PRIMARY_KEY_PATH: &str = "/keys/primary";
+
+/// the public key codec of the ceremony suite the rotation rule holds
+/// every fresh recovery key to
+///
+/// The suite mapping follows the ceremony: in the standard build the
+/// ceremony mints its standing keys over the BLAKE3-512 pair codec,
+/// whose public form is the codec the derived public key carries, and
+/// the `fips` build mints the SHA-2-512 row, so the rule's mapping runs
+/// the same feature switch the ceremony keys and the suite constant
+/// run.
+#[cfg(not(feature = "fips"))]
+const SUITE_PUBLIC_KEY_CODEC: Codec = Codec::LamportMerkleBlake3512Pub;
+
+/// the public key codec of the ceremony suite in the `fips` build: the
+/// public form of the SHA-2-512 pair codec the ceremony mints over
+#[cfg(feature = "fips")]
+const SUITE_PUBLIC_KEY_CODEC: Codec = Codec::LamportMerkleSha2512Pub;
+
+/// the rotation rule of a recovery-authorized entry
+///
+/// The entry whose entry-authorization pass speaks for the committed
+/// recovery key re-opens the log through the tier the shares back: the
+/// recovery rule binds that pass to fresh key management, so an entry
+/// the tier authorizes must publish a new recovery key and a new
+/// primary key, whose possession proofs ride the entry's
+/// key-publication runs. The fresh keys republish the reserved paths,
+/// and a published value that carries no change to the path rejects
+/// like an entry that republishes nothing: the shares the tier spends
+/// buy the fresh standing set, never a second pass over the standing
+/// one.
+///
+/// The fresh recovery key of the rotation must decode as one multikey.
+/// The committed recovery key names the tier the shares serve: a key of
+/// the ceremony suite carries the threshold split the holders hold, so
+/// its fresh replacement must name the same public codec, the codec
+/// whose leaf-one state the threshold split rides, and a standing key
+/// outside the ceremony suite carries no threshold tier, so its fresh
+/// replacement needs the multikey decode alone. A published value that
+/// is no multikey, or a ceremony replacement in another codec, is no
+/// fresh recovery key and rejects: the append never commits a recovery
+/// key the next round, whatever it rides, cannot serve. A committed
+/// recovery key that decodes as no multikey rejects closed, for the
+/// rule reads no tier shape it cannot name.
+///
+/// The rule fails closed on its own preconditions. A pass with no check
+/// detail is the pass that names no passing check: no check spoke for
+/// the committed recovery key, and the entry rejects instead of
+/// skipping the rule, because the replay may not admit a recovery pass
+/// whose key the rule cannot read.
+///
+/// The schedule the append runs and the schedule the fork resolution
+/// runs share one rule: both run the entry-authorization pass through
+/// this rule, so a candidate the tier authorizes plays by it in either
+/// walk.
+///
+/// An entry whose passing check speaks for any other key — the primary
+/// key, or the ephemeral key of a genesis entry — carries no rule, and
+/// no committed recovery key carries one.
+///
+/// # Errors
+///
+/// Reports [`LogError::RecoveryWithoutRotation`] when the passing check
+/// spoke for the committed recovery key and the entry publishes no
+/// fresh value for each of the two standing paths, a fresh recovery key
+/// that fails the multikey decode, a fresh recovery key whose codec is
+/// outside the ceremony suite over a ceremony-tier standing key, or a
+/// pass with no check detail. The decode failure and the codec
+/// mismatch share the rejection: the rule reports every no-rotation
+/// shape as one rejection. It reports [`LogError::VerifyFailed`]
+/// when a standing path constant no longer parses, which is the
+/// internal failure the rule cannot recover from and rejects closed on.
+fn recovery_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<(), crate::Error> {
+    let without_rotation = || LogError::RecoveryWithoutRotation {
+        seqno: Some(entry.seqno().as_u64()),
+        entry_link: Some(entry.address().clone()),
+    };
+    // the reserved paths of the standing keys parse under the log's own
+    // key rules. The paths are crate constants whose parse cannot fail,
+    // and the branch is the rule's last line of defense: a parse that
+    // stopped would leave the rule unable to read the standing keys, so
+    // the entry rejects on the internal rejection instead of skipping
+    // the rule
+    let (Ok(recovery), Ok(primary)) = (
+        Key::try_from(RECOVERY_KEY_PATH),
+        Key::try_from(PRIMARY_KEY_PATH),
+    ) else {
+        return Err(LogError::VerifyFailed {
+            msg: "the standing recovery and primary key paths no longer parse as key paths"
+                .to_string(),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into());
+    };
+    // a pass with no detail names no check that passed, so it speaks for
+    // no recovery key: the entry rejects closed instead of skipping the
+    // rule, and the semantic choice is that a detail-less pass is no
+    // recovery authorization, never a pass the rule walks past. The
+    // authorization gate rejects a detail-less pass before this rule
+    // runs, so the branch carries the fail-closed defense the rule owns
+    // alone
+    let Some(detail) = pass.detail.as_ref() else {
+        return Err(without_rotation().into());
+    };
+    // the committed recovery key the passing check spoke for
+    let Some(old_recovery) = committed_value(committed, &recovery) else {
+        return Ok(());
+    };
+    if detail.key != old_recovery {
+        return Ok(());
+    }
+    // the published recovery key of the entry: the last update op at the
+    // path, whose data value must be a fresh key of the suite's public
+    // codec
+    let (new_recovery, new_primary) = published_keys(entry, &recovery, &primary);
+    let Some(new_recovery) = new_recovery else {
+        return Err(without_rotation().into());
+    };
+    if new_recovery == old_recovery {
+        return Err(without_rotation().into());
+    }
+    // the committed recovery key names the tier the shares serve: a
+    // key of the ceremony suite carries the threshold split the holders
+    // hold, so its fresh replacement must carry the same public codec
+    // and admit a fresh split of the same shape, and a standing key
+    // outside the ceremony suite carries no threshold tier, so its
+    // fresh replacement needs the multikey decode alone. Both branches
+    // reject: a published value that decodes as no multikey is no
+    // recovery key in either flow, and a ceremony replacement in
+    // another codec leaves the shares a tier their next split cannot
+    // ride
+    match crate::serde::decode_multikey(&old_recovery) {
+        Ok(committed) if committed.codec() == SUITE_PUBLIC_KEY_CODEC => {
+            match crate::serde::decode_multikey(new_recovery.as_slice()) {
+                Ok(published) if published.codec() == SUITE_PUBLIC_KEY_CODEC => {}
+                _ => return Err(without_rotation().into()),
+            }
+        }
+        Ok(_) => {
+            if crate::serde::decode_multikey(new_recovery.as_slice()).is_err() {
+                return Err(without_rotation().into());
+            }
+        }
+        Err(_) => return Err(without_rotation().into()),
+    }
+    let Some(new_primary) = new_primary else {
+        return Err(without_rotation().into());
+    };
+    // the published primary key of the entry: fresh against the
+    // committed value, whose absence leaves the publication free
+    if committed_value(committed, &primary).is_some_and(|old| new_primary == old) {
+        return Err(without_rotation().into());
+    }
+    Ok(())
+}
+
+/// the data bytes of one key value of the committed state, if it reads
+fn committed_value(committed: &Kvp, path: &Key) -> Option<Vec<u8>> {
+    match committed.get_value(path) {
+        Some(Value::Data(bytes)) => Some(bytes.clone()),
+        _ => None,
+    }
+}
+
+/// the last published data values of the two standing paths of one entry
+///
+/// The ops of the entry carry the publications in order, and the last
+/// update op at a path is the published value the entry leaves.
+fn published_keys(
+    entry: &Entry,
+    recovery: &Key,
+    primary: &Key,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let mut rotated_recovery = None;
+    let mut rotated_primary = None;
+    for op in entry.ops() {
+        if let Op::Update(path, Value::Data(bytes)) = op {
+            if path == recovery {
+                rotated_recovery = Some(bytes.clone());
+            } else if path == primary {
+                rotated_primary = Some(bytes.clone());
+            }
+        }
+    }
+    (rotated_recovery, rotated_primary)
 }
 
 /// the run-failure wrap of one context construction
@@ -1594,6 +1793,12 @@ mod tests {
     /// lock's check binds the run's own proof over the challenge the
     /// entry body squeezes, whose bytes the build and the verify squeeze
     /// alike.
+    ///
+    /// The `pqc` profile runs this schedule nowhere: the profile's VLAD
+    /// gate admits only the one-time depth-one merkle-Lamport key rows,
+    /// whose leaves the two-lock schedule cannot carry, so the stateless
+    /// ML-DSA fixture drives the pass outside that profile.
+    #[cfg(not(feature = "pqc"))]
     #[test]
     fn test_the_pass_rides_the_schedule_the_rule_fixes() {
         use std::collections::BTreeMap;
@@ -1750,6 +1955,7 @@ mod tests {
             change_signers: BTreeMap::from([(1, public.clone())]),
             authorization_lock: governing[0].lock().clone(),
             authorization_signer: public.clone(),
+            entry_proof: None,
             genesis: false,
         };
         let provider = PlogProvider::new(Purpose::EventAuthorization, vec![primary]);

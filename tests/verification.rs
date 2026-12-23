@@ -45,6 +45,7 @@ use provenance_log::pairs::Kvp;
 use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::proposal::gate;
 use provenance_log::provider::ProviderError;
+use provenance_log::transcripts::KEY_PUBLICATION_LOCK;
 use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;
 use provenance_log::{Entry, Key, PlogEngine};
@@ -373,8 +374,18 @@ fn a_new_root_binding_takes_effect_for_the_following_entries() {
     let fresh_recovery_public = public_bytes(&fresh_recovery);
     site.signer.add_key(fresh_recovery.clone());
     let two_path = two_path_lock();
-    let bindings =
-        vec![LockBinding::new(Key::default(), two_path.clone()).expect("the root binds")];
+    // the swap stages the standing key-publication binding with the new
+    // root, so the following entries publish over it
+    let standing_pair = LockBinding::canonical(vec![
+        LockBinding::new(Key::default(), two_path.clone()).expect("the root binds"),
+        LockBinding::new(
+            Key::try_from("/keys/").expect("the keys path parses"),
+            (*KEY_PUBLICATION_LOCK).clone(),
+        )
+        .expect("the keys binding binds"),
+    ])
+    .expect("the binding pair canonicalizes");
+    let bindings = standing_pair.clone();
     let _swap = append_site_entry(
         &mut site,
         &[data_op("/keys/recovery", &fresh_recovery_public)],
@@ -396,15 +407,14 @@ fn a_new_root_binding_takes_effect_for_the_following_entries() {
     // the next entry signs under the primary, whose check the two-path
     // lock reads second: the pass counts the failed first check
     let mut primary = Signer::with_keys(vec![site.signer.key().clone()]);
-    let site_governing =
-        vec![LockBinding::new(Key::default(), two_path.clone()).expect("the root binds")];
     let inputs = BuildInputs {
         authorization_lock: two_path.clone(),
         authorization_signer: public_bytes(primary.key()),
-        bindings: site_governing.clone(),
-        governing: site_governing,
+        bindings: standing_pair.clone(),
+        governing: standing_pair.clone(),
         op_signers: Vec::new(),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let _primary_entry = append_entry_over(
@@ -416,24 +426,36 @@ fn a_new_root_binding_takes_effect_for_the_following_entries() {
         &mut primary,
     );
     // the next entry signs under the fresh recovery, whose check the
-    // two-path lock reads first
-    let mut recovery = Signer::with_keys(vec![fresh_recovery.clone()]);
-    let site_governing =
-        vec![LockBinding::new(Key::default(), two_path.clone()).expect("the root binds")];
+    // two-path lock reads first: the recovery pass reopens the key
+    // management, so the entry rotates both standing keys
+    let rotated_recovery = ml_dsa_key_of(45);
+    let rotated_recovery_public = public_bytes(&rotated_recovery);
+    let rotated_primary = ml_dsa_key_of(46);
+    let rotated_primary_public = public_bytes(&rotated_primary);
+    let mut recovery = Signer::with_keys(vec![
+        fresh_recovery.clone(),
+        rotated_recovery,
+        rotated_primary,
+    ]);
+    let rotation_ops = vec![
+        data_op("/keys/recovery", &rotated_recovery_public),
+        data_op("/keys/primary", &rotated_primary_public),
+    ];
     let inputs = BuildInputs {
         authorization_lock: two_path,
         authorization_signer: public_bytes(&fresh_recovery),
-        bindings: site_governing.clone(),
-        governing: site_governing,
-        op_signers: Vec::new(),
+        bindings: standing_pair.clone(),
+        governing: standing_pair,
+        op_signers: vec![Some(rotated_recovery_public), Some(rotated_primary_public)],
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let _recovered_entry = append_entry_over(
         &mut site.log,
         &site.vlad,
         &mut site.committed,
-        &[],
+        &rotation_ops,
         &inputs,
         &mut recovery,
     );
@@ -683,6 +705,7 @@ fn a_lock_without_a_prover_rejects_the_proof_run() {
         governing: site_governing,
         op_signers: Vec::new(),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     drop(provider);
@@ -1067,6 +1090,7 @@ fn custom_inputs(
         governing,
         op_signers,
         change_signers,
+        entry_proof: None,
         genesis: false,
     }
 }
@@ -2172,6 +2196,7 @@ fn eleven_bindings_on_one_target_run_root_first() {
             governing: list,
             op_signers: Vec::new(),
             change_signers,
+            entry_proof: None,
             genesis: false,
         },
         &mut site.signer,
@@ -2226,6 +2251,7 @@ fn a_subfolder_binding_runs_after_its_parent_binding() {
                 (1usize, site.signer.public()),
                 (2usize, site.signer.public()),
             ]),
+            entry_proof: None,
             genesis: false,
         },
         &mut site.signer,
@@ -2262,6 +2288,7 @@ fn a_subfolder_binding_runs_after_its_parent_binding() {
                 (1usize, parent_public),
                 (2usize, site.signer.public()),
             ]),
+            entry_proof: None,
             genesis: false,
         },
         &mut site.signer,
@@ -2309,6 +2336,7 @@ fn a_failed_root_binding_stops_the_entry_before_the_leaf_binding() {
             governing: list,
             op_signers: Vec::new(),
             change_signers: BTreeMap::from([(1usize, parent_public), (2usize, leaf_public)]),
+            entry_proof: None,
             genesis: false,
         },
         &mut site.signer,

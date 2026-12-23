@@ -19,25 +19,42 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{
-    Signer, append_entry_over, data_op, ml_dsa_key, next_seqno, public_bytes, record_of, site_lock,
-};
+use common::record_of;
+#[cfg(not(feature = "pqc"))]
+use common::{Signer, append_entry_over, data_op, ml_dsa_key, next_seqno, public_bytes, site_lock};
+#[cfg(not(feature = "pqc"))]
 use multi_cid::Cid;
+#[cfg(not(feature = "pqc"))]
 use multi_codec::Codec;
+#[cfg(not(feature = "pqc"))]
 use multi_key::Multikey;
+#[cfg(not(feature = "pqc"))]
 use multi_trait::Null as _;
+#[cfg(not(feature = "pqc"))]
 use multi_vlad::{Builder as VladBuilder, Vlad};
+#[cfg(not(feature = "pqc"))]
 use provenance_log::Key;
+#[cfg(not(feature = "pqc"))]
 use provenance_log::engine::LockInstruction;
+#[cfg(not(feature = "pqc"))]
 use provenance_log::entry::BuildInputs;
+#[cfg(not(feature = "pqc"))]
 use provenance_log::error::{Error, LogError, ProposalError};
 use provenance_log::ladder::{Candidate, LadderError, select_winner};
+#[cfg(not(feature = "pqc"))]
 use provenance_log::lock::LockBinding;
-use provenance_log::pairs::{Kvp, OneTimePairs};
+#[cfg(not(feature = "pqc"))]
+use provenance_log::pairs::Kvp;
+use provenance_log::pairs::OneTimePairs;
 use provenance_log::provider::registry::SchemeClass;
+#[cfg(not(feature = "pqc"))]
 use provenance_log::transcripts::KEY_PUBLICATION_LOCK;
-use provenance_log::types::{CheckCount, SeqNo};
+use provenance_log::types::CheckCount;
+#[cfg(not(feature = "pqc"))]
+use provenance_log::types::SeqNo;
+#[cfg(not(feature = "pqc"))]
 use provenance_log::{Entry, Log, Op};
+#[cfg(not(feature = "pqc"))]
 use std::collections::BTreeMap;
 
 /// the stateful leaf site: the ephemeral key the VLAD commit signs, the
@@ -49,6 +66,7 @@ use std::collections::BTreeMap;
 /// ephemeral key, and every appended entry signs the standing lock with
 /// the next one-time leaf the site signer carries, so the candidate
 /// states ride the one-time ledger of the site.
+#[cfg(not(feature = "pqc"))]
 struct LeafSite {
     /// the genesis VLAD the site minted
     vlad: Vlad,
@@ -70,6 +88,7 @@ struct LeafSite {
 
 /// the previous link of one competitor at `seqno`, the address of the
 /// entry before the fork position
+#[cfg(not(feature = "pqc"))]
 fn prev_at(log: &Log, seqno: u64) -> Cid {
     log.entries
         .values()
@@ -78,6 +97,7 @@ fn prev_at(log: &Log, seqno: u64) -> Cid {
 }
 
 /// the lipmaa link of one competitor at `seqno`
+#[cfg(not(feature = "pqc"))]
 fn fork_lipmaa(log: &Log, seqno: SeqNo) -> Cid {
     if seqno.is_lipmaa() {
         let target = seqno.lipmaa().as_u64();
@@ -91,6 +111,7 @@ fn fork_lipmaa(log: &Log, seqno: SeqNo) -> Cid {
 }
 
 /// the signer whose keys carry the next unconsumed leaf of the site
+#[cfg(not(feature = "pqc"))]
 #[must_use]
 fn next_signer(site: &LeafSite) -> Signer {
     let mut next = site.signer.clone();
@@ -100,6 +121,11 @@ fn next_signer(site: &LeafSite) -> Signer {
 
 /// mints one depth-three merkle-Lamport key of the ceremony suite,
 /// whose tree carries the leaves the suite's runs consume
+///
+/// The `pqc` profile's VLAD gate admits depth-one trees alone, so the
+/// depth-three leaf ladder runs in the standard, `fips`, and `compat`
+/// builds alone.
+#[cfg(not(feature = "pqc"))]
 #[must_use]
 fn leaf_key() -> Multikey {
     multi_key::Builder::new_from_random_bytes_with_depth(
@@ -112,6 +138,7 @@ fn leaf_key() -> Multikey {
     .expect("the leaf key mints")
 }
 
+#[cfg(not(feature = "pqc"))]
 #[must_use]
 fn leaf_site() -> LeafSite {
     let ephemeral = leaf_key();
@@ -155,6 +182,7 @@ fn leaf_site() -> LeafSite {
         change_signers: BTreeMap::new(),
         authorization_lock: root_lock.clone(),
         authorization_signer: lock_public.clone(),
+        entry_proof: None,
         genesis: true,
     };
     let genesis_entry = provenance_log::entry::Builder::new()
@@ -188,6 +216,7 @@ fn leaf_site() -> LeafSite {
 }
 
 /// the standing build inputs of the leaf site
+#[cfg(not(feature = "pqc"))]
 #[must_use]
 fn leaf_inputs(site: &LeafSite, bindings: Vec<LockBinding>) -> BuildInputs {
     BuildInputs {
@@ -197,12 +226,14 @@ fn leaf_inputs(site: &LeafSite, bindings: Vec<LockBinding>) -> BuildInputs {
         governing: Vec::from([site.root_binding.clone(), site.keys_binding.clone()]),
         op_signers: Vec::new(),
         change_signers: BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     }
 }
 
 /// commits one leaf entry that re-declares the standing root binding,
 /// and the site signer carries the state the entry consumed
+#[cfg(not(feature = "pqc"))]
 #[must_use]
 fn append_leaf(site: &mut LeafSite, ops: &[Op]) -> Entry {
     let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
@@ -221,6 +252,7 @@ fn append_leaf(site: &mut LeafSite, ops: &[Op]) -> Entry {
 }
 
 /// stages one leaf candidate at the open position over one signer
+#[cfg(not(feature = "pqc"))]
 #[must_use]
 fn stage_leaf(site: &LeafSite, ops: &[Op], signer: &mut Signer) -> Entry {
     let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
@@ -240,6 +272,7 @@ fn stage_leaf(site: &LeafSite, ops: &[Op], signer: &mut Signer) -> Entry {
     entry
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn an_empty_competition_reports_no_competitor() {
     let site = leaf_site();
@@ -256,6 +289,7 @@ fn an_empty_competition_reports_no_competitor() {
     );
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn disagreeing_candidates_reject_the_call() {
     let mut site = leaf_site();
@@ -289,6 +323,7 @@ fn disagreeing_candidates_reject_the_call() {
     );
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn a_fork_of_unverifiable_candidates_rejects_unresolvable() {
     let mut site = leaf_site();
@@ -308,6 +343,7 @@ fn a_fork_of_unverifiable_candidates_rejects_unresolvable() {
         governing: vec![site.root_binding.clone()],
         op_signers: Vec::new(),
         change_signers: BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let seqno = next_seqno(&site.log);
@@ -341,6 +377,7 @@ fn a_fork_of_unverifiable_candidates_rejects_unresolvable() {
     );
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn a_leaf_reuse_drops_one_candidate_and_the_call_continues() {
     let mut site = leaf_site();
@@ -358,6 +395,7 @@ fn a_leaf_reuse_drops_one_candidate_and_the_call_continues() {
     assert_eq!(winner.expect("the fresh candidate wins"), 1);
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn a_second_resolve_call_reports_the_same_winner() {
     let mut site = leaf_site();
@@ -370,6 +408,7 @@ fn a_second_resolve_call_reports_the_same_winner() {
     assert_eq!(again.expect("the second call resolves"), 0);
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn a_full_fork_tie_keeps_the_first_candidate() {
     let mut site = leaf_site();
@@ -388,6 +427,7 @@ fn a_full_fork_tie_keeps_the_first_candidate() {
     assert_eq!(winner.expect("the tie keeps the first"), 0);
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn a_losing_replacement_leaves_the_log_unchanged() {
     let mut site = leaf_site();
@@ -438,6 +478,7 @@ fn a_losing_replacement_leaves_the_log_unchanged() {
     );
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn a_winning_replacement_discards_the_later_entries() {
     let mut site = leaf_site();
@@ -510,6 +551,7 @@ fn a_winning_replacement_discards_the_later_entries() {
     assert_eq!(site.log.head, competitor.address().clone());
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn a_genesis_replacement_rejects() {
     let mut site = leaf_site();
@@ -521,6 +563,7 @@ fn a_genesis_replacement_rejects() {
     );
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn a_replace_at_an_open_position_rejects() {
     let mut site = leaf_site();
@@ -534,6 +577,7 @@ fn a_replace_at_an_open_position_rejects() {
     );
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn a_non_grant_lock_rejects_the_root_binding() {
     let mut site = leaf_site();

@@ -51,16 +51,33 @@ pub const RECOVERY_PATH: &str = "/keys/recovery";
 pub const ENTRY_PROOF_NAME: &str = "entry";
 
 /// mints one depth-one merkle-Lamport key of the ceremony suite
+///
+/// The `pqc` build refuses the 256-bit Lamport rows at the key builder,
+/// so the fixture mints the one-time BLAKE3-512 row over that profile.
 #[must_use]
 pub fn stateful_key() -> Multikey {
+    #[cfg(not(feature = "pqc"))]
+    let codec = Codec::LamportMerkleBlake3256Priv;
+    #[cfg(feature = "pqc")]
+    let codec = Codec::LamportMerkleBlake3512Priv;
+    multi_key::Builder::new_from_random_bytes_with_depth(codec, 1, &mut rand_010::rng())
+        .expect("the stateful key builder stages")
+        .try_build()
+        .expect("the stateful key mints")
+}
+
+/// mints one depth-one merkle key the `pqc` build's VLAD gate admits
+#[cfg(feature = "pqc")]
+#[must_use]
+pub fn merkle_lamport_vlad_key() -> Multikey {
     multi_key::Builder::new_from_random_bytes_with_depth(
-        Codec::LamportMerkleBlake3256Priv,
+        Codec::LamportMerkleBlake3512Priv,
         1,
         &mut rand_010::rng(),
     )
-    .expect("the stateful key builder stages")
+    .expect("the site vlad key builder stages")
     .try_build()
-    .expect("the stateful key mints")
+    .expect("the site vlad key mints")
 }
 
 /// mints one `ML-DSA` signature key
@@ -103,6 +120,29 @@ pub fn public_bytes(secret: &Multikey) -> Vec<u8> {
         .to_public_key()
         .expect("the public key derives");
     Vec::from(&public)
+}
+
+/// asserts one multi-key result the `pqc` profile gate refuses
+///
+/// The profile refuses the codec ahead of every log op, so the profile
+/// probes assert the gate error whose variant names the codec: the
+/// publication the key would seek never forms.
+///
+/// # Panics
+///
+/// Panics when the result is `Ok`, or when the error names another
+/// codec.
+#[cfg(feature = "pqc")]
+pub fn assert_gate_refuses<T>(result: Result<T, multi_key::Error>, wanted: Codec, label: &str) {
+    let Err(error) = result else {
+        panic!("{label}: the profile gate refuses {wanted:?}");
+    };
+    let multi_key::Error::Attributes(multi_key::error::AttributesError::UnsupportedCodec(codec)) =
+        &error
+    else {
+        panic!("{label}: the profile gate names {wanted:?}: {error:?}");
+    };
+    assert_eq!(*codec, wanted, "the profile gate names the refused codec");
 }
 
 /// the multihash of one byte string, over the entry-address codec
@@ -208,10 +248,21 @@ impl Site {
         let primary_public = public_bytes(&primary);
         let recovery_public = public_bytes(&recovery);
         let root_lock = site_lock(&primary_public);
+        // the `pqc` build's VLAD gate admits only the one-time merkle
+        // rows, whose sign the builder advances, so the fixture rides
+        // the primary key everywhere else and mints the ceremony row
+        // over `pqc`
+        #[cfg(not(feature = "pqc"))]
         let vlad = VladBuilder::default()
             .with_signing_key(&primary)
             .with_message(&provenance_log::wire::vlad_message_bytes(&root_lock))
             .try_build()
+            .expect("the site VLAD builds");
+        #[cfg(feature = "pqc")]
+        let (vlad, _advanced) = VladBuilder::default()
+            .with_signing_key(&merkle_lamport_vlad_key())
+            .with_message(&provenance_log::wire::vlad_message_bytes(&root_lock))
+            .try_build_advance()
             .expect("the site VLAD builds");
 
         // the genesis entry: the two key publications, the root binding,
@@ -248,6 +299,7 @@ impl Site {
             // the genesis run signs through the `signer` reference of the
             // prover transcript: the handle of the site's primary key
             authorization_signer: primary_public,
+            entry_proof: None,
             genesis: true,
         };
         let genesis_entry = provenance_log::entry::Builder::new()
@@ -451,6 +503,7 @@ pub fn standing_inputs(
         // at position one, whose runs prove the possession of the key the
         // seat holds, so the changer's handle rides the position
         change_signers: BTreeMap::from([(1usize, signer.public())]),
+        entry_proof: None,
         genesis: false,
     }
 }
@@ -470,6 +523,7 @@ pub fn inputs_over(
         governing,
         op_signers: Vec::new(),
         change_signers: BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     }
 }
@@ -596,6 +650,7 @@ pub fn append_site_entry(
         governing,
         op_signers,
         change_signers: BTreeMap::from([(1usize, site.signer.public())]),
+        entry_proof: None,
         genesis: false,
     };
     append_entry_over(
@@ -809,6 +864,7 @@ pub fn kv_entry(ops: &[Op]) -> Entry {
         governing: Vec::new(),
         op_signers: Vec::new(),
         change_signers: BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     provenance_log::entry::Builder::new()
@@ -845,6 +901,7 @@ pub fn raw_entry(ops: &[Op]) -> Entry {
         governing: Vec::new(),
         op_signers: Vec::new(),
         change_signers: BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     provenance_log::entry::Builder::new()

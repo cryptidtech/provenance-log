@@ -20,6 +20,10 @@
 //! possession of the published key, so the pinned possession pair rides
 //! the same log the signature pairs ride.
 //!
+//! The pinned golden pairs bind the standard and `fips` squeezes, whose
+//! message bytes a `pqc` build derives differently, so the pin-replayed
+//! tests run only outside the `pqc` build.
+//!
 //! The rejections name the verify failure of the locked run, the same
 //! structured errors the default provider produces.
 
@@ -27,20 +31,27 @@ mod common;
 
 use common::fixture_provider::{FixtureProvider, FixtureProviders, PINS_PRIMARY_SEED, Pins};
 use common::{
-    PRIMARY_PATH, bytes_value, custom_lock, data_op, links_of, ml_dsa_key_of, next_seqno,
-    public_bytes, push, reference, value_op,
+    PRIMARY_PATH, bytes_value, custom_lock, data_op, ml_dsa_key_of, public_bytes, push, reference,
 };
+#[cfg(not(feature = "pqc"))]
+use common::{links_of, next_seqno, value_op};
 use multi_vlad::{Builder as VladBuilder, Vlad};
+#[cfg(not(feature = "pqc"))]
+use provenance_log::Entry;
 use provenance_log::engine::LockInstruction;
 use provenance_log::entry::{BuildInputs, Builder as EntryBuilder};
 use provenance_log::error::{Error as PlogError, LogError};
 use provenance_log::lock::LockBinding;
 use provenance_log::log::Builder as LogBuilder;
+#[cfg(not(feature = "pqc"))]
 use provenance_log::op::Op;
-use provenance_log::pairs::{Kvp, OneTimePairs};
+use provenance_log::pairs::Kvp;
+#[cfg(not(feature = "pqc"))]
+use provenance_log::pairs::OneTimePairs;
 use provenance_log::proof::{Multiproof, Purpose};
+#[cfg(not(feature = "pqc"))]
 use provenance_log::value::Value;
-use provenance_log::{Entry, Key, Log, wire};
+use provenance_log::{Key, Log, wire};
 use std::collections::BTreeMap;
 
 /// the root lock of the fixture log: the standing entry-authorization
@@ -106,10 +117,20 @@ fn genesis_site(lock: &Multiproof, pins: &Pins) -> (Vlad, Log, Kvp, Vec<LockBind
         pins.primary_public,
         "the pinned primary key mints from the pinned seed"
     );
+    // the `pqc` build's VLAD gate admits only the one-time merkle rows,
+    // whose sign the builder advances, so the fixture rides the pinned
+    // primary key everywhere else and mints the ceremony row over `pqc`
+    #[cfg(not(feature = "pqc"))]
     let vlad: Vlad = VladBuilder::default()
         .with_signing_key(&primary)
         .with_message(&wire::vlad_message_bytes(lock))
         .try_build()
+        .expect("the fixture VLAD builds");
+    #[cfg(feature = "pqc")]
+    let (vlad, _advanced) = VladBuilder::default()
+        .with_signing_key(&common::merkle_lamport_vlad_key())
+        .with_message(&wire::vlad_message_bytes(lock))
+        .try_build_advance()
         .expect("the fixture VLAD builds");
     let ops = vec![data_op(PRIMARY_PATH, &pins.primary_public)];
     let bindings = LockBinding::canonical(vec![
@@ -134,6 +155,7 @@ fn genesis_site(lock: &Multiproof, pins: &Pins) -> (Vlad, Log, Kvp, Vec<LockBind
         change_signers: BTreeMap::new(),
         authorization_lock: lock.clone(),
         authorization_signer: pins.primary_public.clone(),
+        entry_proof: None,
         genesis: true,
     };
     let genesis_entry = EntryBuilder::new()
@@ -156,6 +178,7 @@ fn genesis_site(lock: &Multiproof, pins: &Pins) -> (Vlad, Log, Kvp, Vec<LockBind
 /// # Panics
 ///
 /// Panics when an op application or the build rejects.
+#[cfg(not(feature = "pqc"))]
 #[allow(clippy::too_many_arguments)]
 fn appended_entry(
     log: &Log,
@@ -182,6 +205,7 @@ fn appended_entry(
         change_signers: BTreeMap::new(),
         authorization_lock: lock.clone(),
         authorization_signer: pins.primary_public.clone(),
+        entry_proof: None,
         genesis: false,
     };
     EntryBuilder::new()
@@ -200,6 +224,7 @@ fn appended_entry(
 /// # Panics
 ///
 /// Panics when a clean fixture log fails the walk.
+#[cfg(not(feature = "pqc"))]
 fn seed_log(log: &mut Log, factory: &FixtureProviders) {
     let mut consumed = OneTimePairs::new();
     for record in log.verify_with(factory) {
@@ -230,6 +255,7 @@ fn expect_verify_reject(step: &str, rejection: Option<PlogError>) {
     );
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn builds_verifies_and_appends_over_the_fixture() {
     let fixture = FixtureProviders::new();
@@ -260,6 +286,7 @@ fn builds_verifies_and_appends_over_the_fixture() {
     );
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn rejects_a_flipped_signature_byte() {
     let fixture = FixtureProviders::new();
@@ -304,6 +331,7 @@ fn rejects_a_foreign_key() {
     expect_verify_reject("the foreign key", rejection);
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn rejects_the_pinned_signature_over_a_different_message() {
     // the appended entry carries ops the pinned entries do not, so its

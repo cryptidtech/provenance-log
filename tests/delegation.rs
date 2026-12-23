@@ -99,6 +99,7 @@ fn a_delegation_binding_authorizes_its_published_key() {
         governing: site_governing,
         op_signers: Vec::new(),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let mut delegate_signer = Signer::with_keys(Vec::from([delegate.clone()]));
@@ -150,6 +151,7 @@ fn the_delegation_chain_rotates_to_a_second_delegate() {
         governing: site_governing,
         op_signers: Vec::from([Some(second_public.clone())]),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let _rotated = append_entry_over(
@@ -177,6 +179,7 @@ fn the_delegation_chain_rotates_to_a_second_delegate() {
         governing: site_governing,
         op_signers: Vec::new(),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let relayed = append_entry_over(
@@ -229,6 +232,7 @@ fn a_binding_without_its_published_key_rejects_the_next_stage() {
         governing: site_governing,
         op_signers: Vec::new(),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let staged = common::stage_appended_entry(
@@ -281,6 +285,7 @@ fn a_foreign_proof_codec_rejects_under_the_binding() {
         governing: site_governing,
         op_signers: Vec::new(),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let seqno = next_seqno(&site.log);
@@ -375,6 +380,7 @@ fn a_key_publication_without_the_keys_binding_rejects_the_build() {
         governing: bindings,
         op_signers: Vec::from([Some(delegate_public)]),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let mut proposed = site.committed.clone();
@@ -423,6 +429,7 @@ fn a_possession_proof_of_a_foreign_key_rejects_the_publication() {
             governing: bindings,
             op_signers: Vec::from([Some(foreign_public)]),
             change_signers: std::collections::BTreeMap::new(),
+            entry_proof: None,
             genesis: false,
         },
         &mut site.signer,
@@ -469,6 +476,7 @@ fn a_possession_proof_of_another_op_index_rejects_the_publication() {
             governing: bindings,
             op_signers: Vec::from([Some(first_public.clone()), Some(first_public)]),
             change_signers: std::collections::BTreeMap::new(),
+            entry_proof: None,
             genesis: false,
         },
         &mut site.signer,

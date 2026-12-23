@@ -251,6 +251,7 @@ fn the_entry_builder_rejects_an_unsupported_version() {
         governing,
         op_signers: Vec::new(),
         change_signers: BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let rejected = provenance_log::entry::Builder::new()
@@ -370,6 +371,7 @@ fn an_entry_adding_a_secondary_binding_appends() {
         governing,
         op_signers: Vec::new(),
         change_signers: BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let entry = append_entry_over(

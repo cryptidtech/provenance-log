@@ -106,6 +106,7 @@ pub const fn is_stateful_codec(codec: Codec) -> bool {
             | Codec::LamportMerkleBlake2B512Sig
             | Codec::LamportMerkleBlake2S256Sig
             | Codec::LamportMerkleBlake3256Sig
+            | Codec::LamportMerkleBlake3512Sig
             | Codec::LamportMerkleShake128Sig
             | Codec::LamportMerkleShake256Sig
     )
@@ -152,6 +153,7 @@ pub const fn acceptable_key_codecs(proof: Codec) -> &'static [Codec] {
         Codec::LamportMerkleBlake2B512Sig => &[Codec::LamportMerkleBlake2B512Pub],
         Codec::LamportMerkleBlake2S256Sig => &[Codec::LamportMerkleBlake2S256Pub],
         Codec::LamportMerkleBlake3256Sig => &[Codec::LamportMerkleBlake3256Pub],
+        Codec::LamportMerkleBlake3512Sig => &[Codec::LamportMerkleBlake3512Pub],
         Codec::LamportMerkleShake128Sig => &[Codec::LamportMerkleShake128Pub],
         Codec::LamportMerkleShake256Sig => &[Codec::LamportMerkleShake256Pub],
         Codec::EddsaMsig => &[Codec::Ed25519Pub],
@@ -468,6 +470,7 @@ pub const fn signing_codec_for_secret_key(codec: Codec) -> Option<Codec> {
         Codec::LamportMerkleBlake2B512Priv => Codec::LamportMerkleBlake2B512Sig,
         Codec::LamportMerkleBlake2S256Priv => Codec::LamportMerkleBlake2S256Sig,
         Codec::LamportMerkleBlake3256Priv => Codec::LamportMerkleBlake3256Sig,
+        Codec::LamportMerkleBlake3512Priv => Codec::LamportMerkleBlake3512Sig,
         Codec::LamportMerkleShake128Priv => Codec::LamportMerkleShake128Sig,
         Codec::LamportMerkleShake256Priv => Codec::LamportMerkleShake256Sig,
         Codec::SlhDsaSha2128FPriv => Codec::SlhDsaSha2128FMsig,
@@ -568,6 +571,10 @@ mod tests {
 
     /// s == floor(n/2) is low, s == floor(n/2) + 1 is high, per the
     /// is-high semantics of the underlying stack
+    ///
+    /// The `pqc` profile registers no `es256` suites, so the bound
+    /// rides the standard build.
+    #[cfg(not(feature = "pqc"))]
     #[test]
     fn test_reject_high_s_bounds() {
         let mut data = [0u8; 64];
@@ -662,6 +669,10 @@ mod tests {
 
     /// data not exactly at the codec's r||s length rejects before the
     /// bound comparison
+    ///
+    /// The `pqc` profile registers no `es256` suites, so the form
+    /// length rides the standard build.
+    #[cfg(not(feature = "pqc"))]
     #[test]
     fn test_reject_high_s_form_lengths() {
         for len in [63usize, 65, 32, 0] {
@@ -677,6 +688,10 @@ mod tests {
 
     /// the sign-side normalization rounds a high component into the low
     /// form the verify side accepts
+    ///
+    /// The `pqc` profile registers no `es256` suites, so the
+    /// normalization rides the standard build.
+    #[cfg(not(feature = "pqc"))]
     #[test]
     fn test_normalize_low_s_rounds() {
         // a low-s component passes through unchanged
@@ -773,6 +788,10 @@ mod tests {
     }
 
     /// the leaf index rides the XMSS attribute and the Merkle header
+    ///
+    /// The `pqc` profile drops both the stateful XMSS rows and the
+    /// 256-bit Lamport rows the test drives.
+    #[cfg(not(feature = "pqc"))]
     #[test]
     fn test_stateful_leaf_index() {
         // an XMSS multisig without its sig-index attribute rejects with

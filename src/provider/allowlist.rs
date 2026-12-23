@@ -21,13 +21,18 @@ use crate::proof::Purpose;
 use multi_codec::Codec;
 
 /// the post-quantum signature codecs authorized for both protocol
-/// purposes in every build
+/// purposes in this build
 ///
 /// The list covers the XMSS, ML-DSA, SLH-DSA, MAYO, Fn-DSA, and
 /// Lamport-Merkle families. Plain Lamport codecs and signature-share
 /// codecs stay outside the list: they are not the sigil signature
-/// codecs the transcript protocol signs over.
-pub const PQ_SIGNATURE_CODECS: [Codec; 33] = [
+/// codecs the transcript protocol signs over. Under the `pqc` feature
+/// the list drops every sub-384-bit hash-based row: the XMSS-SHA2-256
+/// rows, the 256-bit Lamport-Merkle rows, and the Merkle-Lamport row of
+/// Shake128 leave it, and the BLAKE3-512 and every 512-octet digest
+/// family row stays.
+#[cfg(not(feature = "pqc"))]
+pub const PQ_SIGNATURE_CODECS: [Codec; 34] = [
     Codec::XmssSha210256Msig,
     Codec::XmssSha216256Msig,
     Codec::XmssSha220256Msig,
@@ -59,12 +64,49 @@ pub const PQ_SIGNATURE_CODECS: [Codec; 33] = [
     Codec::LamportMerkleBlake2B512Sig,
     Codec::LamportMerkleBlake2S256Sig,
     Codec::LamportMerkleBlake3256Sig,
+    Codec::LamportMerkleBlake3512Sig,
     Codec::LamportMerkleShake128Sig,
+    Codec::LamportMerkleShake256Sig,
+];
+
+/// the post-quantum signature codecs authorized for both protocol
+/// purposes in the `pqc` build
+#[cfg(feature = "pqc")]
+pub const PQ_SIGNATURE_CODECS: [Codec; 26] = [
+    Codec::MlDsa65Msig,
+    Codec::MlDsa87Msig,
+    Codec::SlhDsaSha2128FMsig,
+    Codec::SlhDsaSha2128SMsig,
+    Codec::SlhDsaSha2192FMsig,
+    Codec::SlhDsaSha2192SMsig,
+    Codec::SlhDsaSha2256FMsig,
+    Codec::SlhDsaSha2256SMsig,
+    Codec::SlhDsaShake128FMsig,
+    Codec::SlhDsaShake128SMsig,
+    Codec::SlhDsaShake192FMsig,
+    Codec::SlhDsaShake192SMsig,
+    Codec::SlhDsaShake256FMsig,
+    Codec::SlhDsaShake256SMsig,
+    Codec::Mayo1Msig,
+    Codec::Mayo3Msig,
+    Codec::Mayo5Msig,
+    Codec::FnDsa512Msig,
+    Codec::FnDsa1024Msig,
+    Codec::LamportMerkleSha3512Sig,
+    Codec::LamportMerkleSha3384Sig,
+    Codec::LamportMerkleSha2512Sig,
+    Codec::LamportMerkleSha2384Sig,
+    Codec::LamportMerkleBlake2B512Sig,
+    Codec::LamportMerkleBlake3512Sig,
     Codec::LamportMerkleShake256Sig,
 ];
 
 /// the six classic signature codecs the `compat` feature additionally
 /// authorizes for both protocol purposes
+///
+/// The `pqc` profile leaves the list empty in every build: the profile
+/// authorizes no classic signature codec, compat feature on or off.
+#[cfg(not(feature = "pqc"))]
 pub const COMPAT_SIGNATURE_CODECS: [Codec; 6] = [
     Codec::EddsaMsig,
     Codec::Es256KMsig,
@@ -74,18 +116,32 @@ pub const COMPAT_SIGNATURE_CODECS: [Codec; 6] = [
     Codec::Rs256Msig,
 ];
 
+/// the compat signature codecs of the `pqc` build: the empty list, in
+/// every feature set the build names
+#[cfg(feature = "pqc")]
+pub const COMPAT_SIGNATURE_CODECS: [Codec; 0] = [];
+
 /// the XEdDSA codec the key-publication list carries in every build
 ///
 /// The XEdDSA suite is key-publication only, so its signature codec sits
 /// in the key-publication list alone and never joins the
-/// event-authorization list.
+/// event-authorization list. The `pqc` profile leaves the list empty,
+/// which drops the XEdDSA consult for the purpose.
+#[cfg(not(feature = "pqc"))]
 pub const XEDDSA_SIGNATURE_CODECS: [Codec; 1] = [Codec::XeddsaMsig];
 
-/// the KEM public-key codecs of the 17 registered gate-pending KEM
-/// suites, in registry row order
+/// the XEdDSA key-publication codecs of the `pqc` build: the empty list
+#[cfg(feature = "pqc")]
+pub const XEDDSA_SIGNATURE_CODECS: [Codec; 0] = [];
+
+/// the KEM public-key codecs of the registered gate-pending KEM suites,
+/// in registry row order
 ///
 /// The encapsulation gate consults this list, so a run seals only to
-/// recipients whose codec pairs with a registered KEM suite.
+/// recipients whose codec pairs with a registered KEM suite. The `pqc`
+/// profile leaves the list without the four X25519 hybrid rows, whose
+/// seals mix a classic key share into the encapsulation.
+#[cfg(not(feature = "pqc"))]
 pub const KEM_CODECS: [Codec; 17] = [
     Codec::Mlkem768Pub,
     Codec::Mlkem1024Pub,
@@ -104,6 +160,25 @@ pub const KEM_CODECS: [Codec; 17] = [
     Codec::X25519Mlkem768Pub,
     Codec::X25519Frodokem640AesPub,
     Codec::X25519Frodokem640ShakePub,
+];
+
+/// the KEM public-key codecs of the `pqc` build: the pure
+/// post-quantum KEM rows, in registry row order
+#[cfg(feature = "pqc")]
+pub const KEM_CODECS: [Codec; 13] = [
+    Codec::Mlkem768Pub,
+    Codec::Mlkem1024Pub,
+    Codec::FrodoKem640AesPub,
+    Codec::FrodoKem640ShakePub,
+    Codec::FrodoKem976AesPub,
+    Codec::FrodoKem976ShakePub,
+    Codec::FrodoKem1344AesPub,
+    Codec::FrodoKem1344ShakePub,
+    Codec::Sntrup761Pub,
+    Codec::Sntrup857Pub,
+    Codec::Sntrup953Pub,
+    Codec::Sntrup1013Pub,
+    Codec::Sntrup1277Pub,
 ];
 
 /// the codec allowlist of the event-authorization purpose in this build
@@ -168,13 +243,14 @@ pub fn is_kem_codec(codec: Codec) -> bool {
 /// The consult is the gate every provider signature method runs before
 /// any key work: the codec must sit in the allowlist the purpose names
 /// in this build. The XEdDSA consult admits the XEdDSA codec for the
-/// key-publication purpose alone.
+/// key-publication purpose alone, and the `pqc` profile drops the
+/// consult for the whole build.
 #[must_use]
 pub fn authorize(purpose: Purpose, codec: Codec) -> bool {
     match purpose {
         Purpose::EventAuthorization => is_pq_signature_codec(codec) || compat_active(codec),
         Purpose::KeyPublication => {
-            super::xeddsa::is_xeddsa_codec(codec)
+            (!cfg!(feature = "pqc") && super::xeddsa::is_xeddsa_codec(codec))
                 || is_pq_signature_codec(codec)
                 || compat_active(codec)
         }
@@ -231,6 +307,7 @@ mod tests {
     }
 
     /// the XEdDSA codec serves the key-publication purpose alone
+    #[cfg(not(feature = "pqc"))]
     #[test]
     fn test_xeddsa_is_key_publication_only() {
         assert!(authorize(
@@ -267,14 +344,33 @@ mod tests {
     }
 
     /// under the compat feature the classic codecs join both signature
-    /// lists
-    #[cfg(feature = "compat")]
+    /// lists, and the `pqc` profile leaves them out of every build
+    #[cfg(all(feature = "compat", not(feature = "pqc")))]
     #[test]
     fn test_classic_codecs_authorize_under_compat() {
         for codec in COMPAT_SIGNATURE_CODECS {
             assert!(authorize(Purpose::EventAuthorization, codec));
             assert!(authorize(Purpose::KeyPublication, codec));
             assert!(is_compat_signature_codec(codec));
+        }
+    }
+
+    /// under the `pqc` profile the compat feature carries no classic
+    /// codec: the compat list is empty and every classic codec rejects
+    #[cfg(all(feature = "compat", feature = "pqc"))]
+    #[test]
+    fn test_classic_codecs_fail_closed_under_pqc() {
+        for codec in [
+            Codec::EddsaMsig,
+            Codec::Es256KMsig,
+            Codec::Es256Msig,
+            Codec::Es384Msig,
+            Codec::Es521Msig,
+            Codec::Rs256Msig,
+        ] {
+            assert!(!authorize(Purpose::EventAuthorization, codec));
+            assert!(!authorize(Purpose::KeyPublication, codec));
+            assert!(!is_compat_signature_codec(codec));
         }
     }
 
@@ -287,7 +383,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "compat"))]
+#[cfg(all(test, feature = "compat", not(feature = "pqc")))]
 mod compat_tests {
     use super::*;
 

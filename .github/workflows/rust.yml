@@ -109,6 +109,23 @@ jobs:
         run: |
           cargo +${{ matrix.rust }} test --verbose --target ${{ matrix.target }}
 
+  pqc:
+    needs: msrv
+    name: Test pqc
+    runs-on: [self-hosted, linux, x64]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        # The pqc profile rebuilds the provider allowlists and the digest
+        # sizes, and the suites bind their codec expectations per feature
+        # set, so the profile runs the whole test tree on its own.
+        run: cargo test --features pqc
+
   audit:
     needs: [build_linux, build_macos]
     name: Security Audit

@@ -9,9 +9,12 @@
 
 mod common;
 
+#[cfg(not(feature = "pqc"))]
 use common::Site;
+#[cfg(not(feature = "pqc"))]
 use multi_trait::EncodeInto as _;
 use provenance_log::{Entry, Kvp, Log, OneTimePairs};
+#[cfg(not(feature = "pqc"))]
 use std::sync::{Arc, Barrier};
 
 /// static Send and Sync assertions for the log's types
@@ -28,6 +31,13 @@ fn the_log_types_are_send_and_sync() {
     statics();
 }
 
+/// the shared fixtures run over the standing site, whose VLAD rides the
+/// stateless classical key the cross-thread reads demand
+///
+/// The `pqc` profile's VLAD gate admits only the one-time depth-one
+/// merkle-Lamport key rows, so the shared-fixture tests run in the
+/// standard, `fips`, and `compat` builds.
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn the_shared_log_reads_concurrently() {
     let site = Site::new();
@@ -69,6 +79,7 @@ fn the_shared_log_reads_concurrently() {
     assert_eq!(shared.iter().count(), 1, "the shared log keeps its entries");
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn the_cloned_and_shared_entries_match_across_threads() {
     let site = Site::new();
@@ -95,6 +106,7 @@ fn the_cloned_and_shared_entries_match_across_threads() {
     }
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn the_concurrent_verification_of_one_log_is_deterministic() {
     let site = Site::new();
@@ -126,6 +138,7 @@ fn the_concurrent_verification_of_one_log_is_deterministic() {
     }
 }
 
+#[cfg(not(feature = "pqc"))]
 #[test]
 fn the_store_reads_of_one_state_race_safely() {
     let site = Site::new();

@@ -761,14 +761,19 @@ fn persist_key(persist: &Mutex<Option<PersistClosure>>, key: &Multikey) {
 ///
 /// The extendable-output `shake` codecs reject: every hash the provider
 /// serves produces one fixed output. The `blake3` codec carries one
-/// fixed default output of 32 bytes, so the one stack input of the
-/// `hash` instruction stays the codec alone.
+/// fixed default output, 32 bytes in the standard build and 64 bytes in
+/// the `pqc` build, so the one stack input of the `hash` instruction
+/// stays the codec alone. The `pqc` build serves the 64-octet digests
+/// alone, so a codec whose fixed output is not 64 octets rejects before
+/// the hashing runs.
 ///
 /// # Errors
 ///
 /// Reports [`ProviderError::CodecDecode`] for a malformed codec framing,
 /// [`ProviderError::UnknownCodec`] for a codec the hash engine does not
-/// serve, and [`ProviderError::Hash`] when the hashing itself fails.
+/// serve, [`ProviderError::DigestLength`] for a codec whose output the
+/// `pqc` build does not serve, and [`ProviderError::Hash`] when the
+/// hashing itself fails.
 fn hash_data(data: &[u8], codec: &[u8]) -> Result<Vec<u8>, ProviderError> {
     let (hash_codec, rest) = multi_codec::Codec::try_decode_from(codec)
         .map_err(|_| ProviderError::CodecDecode("hash codec"))?;
@@ -781,11 +786,12 @@ fn hash_data(data: &[u8], codec: &[u8]) -> Result<Vec<u8>, ProviderError> {
     ) {
         return Err(ProviderError::UnknownCodec(hash_codec));
     }
+    let output = natural_output(hash_codec).ok_or(ProviderError::UnknownCodec(hash_codec))?;
     let mut builder = multi_hash::Builder::new(hash_codec)
         .map_err(|_| ProviderError::UnknownCodec(hash_codec))?;
     builder.update(data);
     if hash_codec == multi_codec::Codec::Blake3 {
-        builder.output_len(32);
+        builder.output_len(output);
     }
     let digest = builder
         .try_build()
@@ -858,17 +864,29 @@ fn check_preimage(preimage: &[u8], digest: &[u8]) -> Result<Check, ProviderError
 
 /// the fixed output length of one served hash codec
 ///
-/// The `blake3` output is the 32 bytes the provider fixes for it. The
-/// other served codecs are fixed-output functions, and their output
-/// length is the length of the digest the builder makes over the empty
-/// data.
+/// The `blake3` output is the fixed length the build serves: 32 bytes in
+/// the standard build, and 64 bytes in the `pqc` build, whose every
+/// served digest is 64 octets. The other served codecs are fixed-output
+/// functions, and their output length is the length of the digest the
+/// builder makes over the empty data; under the `pqc` build a codec
+/// whose function digest is not 64 octets serves none.
 fn natural_output(codec: multi_codec::Codec) -> Option<usize> {
-    if codec == multi_codec::Codec::Blake3 {
-        return Some(32);
+    let natural = if codec == multi_codec::Codec::Blake3 {
+        // the served blake3 output is one fixed length the build serves:
+        // 32 bytes in the standard build, and 64 bytes in the `pqc`
+        // build, whose every served digest is 64 octets
+        let len = if cfg!(feature = "pqc") { 64 } else { 32 };
+        Some(len)
+    } else {
+        let mut builder = multi_hash::Builder::new(codec).ok()?;
+        builder.update(b"");
+        builder.try_build().ok().map(|digest| digest.as_ref().len())
+    };
+    if cfg!(feature = "pqc") {
+        natural.filter(|len| *len == 64)
+    } else {
+        natural
     }
-    let mut builder = multi_hash::Builder::new(codec).ok()?;
-    builder.update(b"");
-    builder.try_build().ok().map(|digest| digest.as_ref().len())
 }
 
 /// the sealed output of one encapsulation
@@ -991,9 +1009,12 @@ mod tests {
         let provider = PlogProvider::new(Purpose::EventAuthorization, vec![]);
         let codec = codec_operand(multi_codec::Codec::Blake3);
         let framed = provider.hash(b"preimage", &codec).expect("the hash runs");
+        // the served blake3 output is the fixed length the build serves:
+        // 32 octets in the standard build and 64 in the `pqc` build
+        let digest_len = if cfg!(feature = "pqc") { 64 } else { 32 };
         assert_eq!(
             framed,
-            framed_digest(multi_codec::Codec::Blake3, b"preimage", 32)
+            framed_digest(multi_codec::Codec::Blake3, b"preimage", digest_len)
         );
         let check = provider
             .check_preimage(b"preimage", &framed)
@@ -1055,9 +1076,9 @@ mod tests {
                 "expected the shake rejection for {codec:?}"
             );
         }
-        // one sha2-256 framing of 16 digest bytes is shorter than the
-        // 32 bytes the codec produces
-        let digest = framed_digest_bytes(multi_codec::Codec::Sha2256, &[0x00u8; 16]);
+        // one sha2-512 framing of 16 digest bytes is shorter than the
+        // 64 bytes the codec produces, in either build the test runs
+        let digest = framed_digest_bytes(multi_codec::Codec::Sha2512, &[0x00u8; 16]);
         let error = PlogProvider::new(Purpose::EventAuthorization, vec![])
             .check_preimage(b"data", &digest)
             .unwrap_err();
@@ -1065,7 +1086,7 @@ mod tests {
             matches!(
                 error,
                 ProviderError::DigestLength {
-                    expected: 32,
+                    expected: 64,
                     got: 16,
                     ..
                 }
@@ -1149,7 +1170,11 @@ mod tests {
 
     /// an Ed25519 sign is build-gated: outside the compat build the
     /// signing codec is not authorized for the run purpose
-    #[cfg(all(test, not(feature = "compat")))]
+    ///
+    /// The `pqc` profile carries no compat key material at all, whose
+    /// key builder refuses every compat codec, so the build gate runs
+    /// only in the standard build.
+    #[cfg(all(test, not(feature = "compat"), not(feature = "pqc")))]
     #[test]
     fn test_sign_unauthorized_without_compat() {
         let secret = KeyBuilder::new(multi_codec::Codec::Ed25519Priv)

@@ -56,26 +56,78 @@ use crate::types::SeqNo;
 use crate::value::Value;
 use multi_cid::Cid;
 use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
+use multi_sig::{Builder as MultisigBuilder, Multisig, ViewBuilder as MultisigViewBuilder};
 use multi_trait::Null as _;
+use multi_util::CodecInfo;
 use multi_vlad::{Builder as VladBuilder, Vlad};
 use rand_core::CryptoRng;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
 
 /// The suite the ceremony mints its keys over
 ///
 /// The standing key pairs, the ephemeral identity pair, and the recovery
 /// share set are all merkle-Lamport keys of one suite at tree depth one:
-/// every ceremony signature consumes a one-time leaf of its own key.
-pub const SUITE: &str = "lamport-merkle-blake3-256-v1";
+/// every ceremony signature consumes a one-time leaf of its own key. The
+/// suite is the BLAKE3-512 row of the registry, whose 64-octet digest the
+/// one-time leaves sign over; the `fips` build mints the SHA-2-512 suite
+/// instead, whose digest width is the same 64 octets.
+#[cfg(not(feature = "fips"))]
+pub const SUITE: &str = "lamport-merkle-blake3-512-v1";
+
+/// The suite the `fips` ceremony mints its keys over: the SHA-2-512 row
+/// of the registry, whose 64-octet digest the one-time leaves sign over.
+#[cfg(feature = "fips")]
+pub const SUITE: &str = "lamport-merkle-sha2-512-v1";
 
 /// the published key path of the log's active single-signer key
 const PRIMARY_PATH: &str = "/keys/primary";
 /// the published key path of the log's threshold recovery key
 const RECOVERY_PATH: &str = "/keys/recovery";
 
+/// the codec family the ceremony mints its keys and signatures over:
+/// the BLAKE3-512 rows of the multi-codec table in the standard build
+///
+/// The four forms pair through the registry: the pair codec mints the
+/// standing keys, the private-key share codec rides the recovery split,
+/// and the signature codecs carry the possession proofs, the combined
+/// signature shares, and the combined recovery signature the entry
+/// proof carries.
+#[cfg(not(feature = "fips"))]
+const GENESIS_KEY_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleBlake3512Priv;
+#[cfg(not(feature = "fips"))]
+const GENESIS_SHARE_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleBlake3512PrivShare;
+#[cfg(not(feature = "fips"))]
+const GENESIS_SIGNATURE_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleBlake3512Sig;
+#[cfg(not(feature = "fips"))]
+const GENESIS_SHARE_SIGNATURE_CODEC: multi_codec::Codec =
+    multi_codec::Codec::LamportMerkleBlake3512SigShare;
+
+/// the codec family the `fips` ceremony mints its keys and signatures
+/// over: the SHA-2-512 rows of the multi-codec table
+///
+/// The pair codec mints the standing keys, the private-key share codec
+/// rides the recovery split, and the signature codecs carry the
+/// possession proofs, the combined signature shares, and the combined
+/// recovery signature the entry proof carries.
+#[cfg(feature = "fips")]
+const GENESIS_KEY_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleSha2512Priv;
+#[cfg(feature = "fips")]
+const GENESIS_SHARE_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleSha2512PrivShare;
+#[cfg(feature = "fips")]
+const GENESIS_SIGNATURE_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleSha2512Sig;
+#[cfg(feature = "fips")]
+const GENESIS_SHARE_SIGNATURE_CODEC: multi_codec::Codec =
+    multi_codec::Codec::LamportMerkleSha2512SigShare;
+
 /// the merkle-Lamport digest size in bytes the ceremony suite names
-const LAMPORT_DIGEST_BYTES: usize = 32;
+///
+/// Both suites the two builds mint carry the same digest width: the
+/// 64 octets the BLAKE3-512 and the SHA-2-512 digest functions produce,
+/// so the one-time leaves sign over the same wire widths in the two
+/// builds.
+const LAMPORT_DIGEST_BYTES: usize = 64;
 
 /// the merkle-Lamport digest bits the suite names: the signature wires
 /// one digest element per digest bit
@@ -305,6 +357,7 @@ where
         change_signers: BTreeMap::new(),
         authorization_lock: genesis_lock.clone(),
         authorization_signer: primary_handle_bytes(&ephemeral_public),
+        entry_proof: None,
         genesis: true,
     };
     let genesis_entry = EntryBuilder::new()
@@ -434,14 +487,144 @@ pub fn record_recovery_share(
     Ok(())
 }
 
+/// sign one recovery share over the entry-authorization challenge
+///
+/// A holder signs its share's next one-time leaf over the challenge the
+/// entry-authorization run squeezed: the one threshold signature the
+/// share spends on the entry. The signature consumes the share's next
+/// leaf one-way, so the returned advanced state is the only copy the
+/// holder may persist, and the holder's ledger, which
+/// [`record_recovery_share`] keys by the published recovery key and the
+/// leaf, rejects a replayed leaf the signature of a stale share would
+/// carry.
+///
+/// # Arguments
+///
+/// * `share` - the holder's share material of the ceremony suite, whose
+///   private-key share codec the recovery split minted
+/// * `entry_message` - the challenge the authorization transcript
+///   squeezed, which the signature signs over
+///
+/// # Errors
+///
+/// Reports [`GenesisError::CeremonyFailed`] for share material of a
+/// codec outside the ceremony suite, and the multi-key sign rejections
+/// for a spent share, wrapped as [`GenesisError::CeremonyFailed`].
+pub fn recovery_share_sign(
+    share: &Multikey,
+    entry_message: &[u8],
+) -> Result<(Multisig, Zeroizing<Vec<u8>>), Error> {
+    if share.codec() != GENESIS_SHARE_CODEC {
+        return Err(GenesisError::CeremonyFailed {
+            step: "recovery share sign",
+            msg: "the share material carries a codec outside the ceremony suite".to_string(),
+        }
+        .into());
+    }
+    let view = KeyViewBuilder::new(share).sign().build().map_err(|error| {
+        GenesisError::CeremonyFailed {
+            step: "recovery share sign",
+            msg: error.to_string(),
+        }
+    })?;
+    let (signed, advanced) = view
+        .sign_advance(entry_message, true, None)
+        .map_err(|error| GenesisError::CeremonyFailed {
+            step: "recovery share sign",
+            msg: error.to_string(),
+        })?;
+    Ok((signed, Zeroizing::new(Vec::from(&advanced))))
+}
+
+/// combine the recovery shares of one entry into the recovery signature
+///
+/// The guardians' signature shares ride one accumulator of the ceremony
+/// suite's signature codec, whose threshold data carries the accumulated
+/// share blobs, and the multi-sig combine joins them into the full
+/// merkle-Lamport signature over the leaf the shares signed: the leaf-1
+/// signature the recovery check of the entry-authorization lock
+/// verifies. The entry build stages the wire form of the combined
+/// signature as the `/proofs/entry` proof.
+///
+/// # Arguments
+///
+/// * `shares` - the signature shares [`recovery_share_sign`] produced,
+///   at least `threshold` of them, all signed over one challenge
+/// * `threshold` - the recovery tier's threshold the signature needs
+///
+/// # Errors
+///
+/// Reports [`GenesisError::ShareCountBelowThreshold`] for a set shorter
+/// than the threshold, and [`GenesisError::CeremonyFailed`] for shares
+/// of a foreign codec, for shares that disagree on the entry message, or
+/// for share material whose scheme form does not combine.
+pub fn combine_recovery_shares(shares: &[Multisig], threshold: usize) -> Result<Multisig, Error> {
+    if shares.len() < threshold {
+        return Err(GenesisError::ShareCountBelowThreshold {
+            threshold,
+            count: shares.len(),
+        }
+        .into());
+    }
+    // one accumulator over the one entry message the shares all sign
+    let entry_message = shares
+        .first()
+        .ok_or_else(|| GenesisError::CeremonyFailed {
+            step: "recovery combine",
+            msg: "the combine carries no share".to_string(),
+        })?
+        .message
+        .clone();
+    for share in shares {
+        if share.codec() != GENESIS_SHARE_SIGNATURE_CODEC {
+            return Err(GenesisError::CeremonyFailed {
+                step: "recovery combine",
+                msg: "a signature share carries a codec outside the ceremony suite".to_string(),
+            }
+            .into());
+        }
+        if share.message != entry_message {
+            return Err(GenesisError::CeremonyFailed {
+                step: "recovery combine",
+                msg: "the signature shares sign over more than one entry message".to_string(),
+            }
+            .into());
+        }
+    }
+    if entry_message.is_empty() {
+        return Err(GenesisError::CeremonyFailed {
+            step: "recovery combine",
+            msg: "the signature shares carry no entry message".to_string(),
+        }
+        .into());
+    }
+    let mut combined = step(
+        "recovery combine",
+        MultisigBuilder::new(GENESIS_SIGNATURE_CODEC)
+            .with_message_bytes(&entry_message)
+            .try_build(),
+    )?;
+    for share in shares {
+        combined = step(
+            "recovery combine",
+            MultisigViewBuilder::new(&combined)
+                .threshold()
+                .build()
+                .and_then(|view| view.add_share(share)),
+        )?;
+    }
+    step(
+        "recovery combine",
+        MultisigViewBuilder::new(&combined)
+            .threshold()
+            .build()
+            .and_then(|view| view.combine()),
+    )
+}
+
 /// mint one depth-1 stateful key of the ceremony suite
 fn mint_stateful_key<R: CryptoRng>(rng: &mut R) -> Result<Multikey, multi_key::Error> {
-    multi_key::Builder::new_from_random_bytes_with_depth(
-        multi_codec::Codec::LamportMerkleBlake3256Priv,
-        1,
-        rng,
-    )?
-    .try_build()
+    multi_key::Builder::new_from_random_bytes_with_depth(GENESIS_KEY_CODEC, 1, rng)?.try_build()
 }
 
 /// the public form of one secret the ceremony minted
@@ -573,23 +756,53 @@ fn step<T, E: std::fmt::Display>(name: &'static str, result: Result<T, E>) -> Re
 #[cfg(test)]
 mod tests {
     use super::{
-        Genesis, LAMPORT_DIGEST_BITS, LAMPORT_DIGEST_BYTES, PRIMARY_PATH, RECOVERY_PATH,
-        SHARE_TAIL_BYTES, public_key_bytes, record_recovery_share, run,
+        GENESIS_SHARE_CODEC, GENESIS_SHARE_SIGNATURE_CODEC, GENESIS_SIGNATURE_CODEC, Genesis,
+        LAMPORT_DIGEST_BITS, LAMPORT_DIGEST_BYTES, PRIMARY_PATH, RECOVERY_PATH, SHARE_TAIL_BYTES,
+        combine_recovery_shares, public_key_bytes, record_recovery_share, recovery_share_sign, run,
     };
     use crate::entry::Entry;
     use crate::error::{Error, GenesisError};
     use crate::key::Key;
     use crate::lock::ProofName;
     use crate::op::Op;
-    use crate::provider::SignStateGuard;
+    use crate::proof::Purpose;
+    use crate::provider::{PassDetailled as _, PlogProvider, SignStateGuard};
     use crate::types::{CheckCount, SeqNo, Version};
     use crate::value::Value;
     use multi_cid::Cid;
+    use multi_proof::provider::CryptoProvider as _;
+    use multi_sig::Multisig;
     use multi_trait::Null as _;
+    use multi_util::CodecInfo;
 
     /// one ceremony run, fresh material per call
     fn ceremony() -> Result<Genesis, Error> {
         run(2, 3, &mut rand_010::rng())
+    }
+
+    /// one three-of-five ceremony run, fresh material per call
+    fn ceremony_of(threshold: usize, count: usize) -> Result<Genesis, Error> {
+        run(threshold, count, &mut rand_010::rng())
+    }
+
+    /// the wire length of one share-signature blob of the given depth
+    fn share_wire_len(depth: usize) -> usize {
+        2 + 2 * LAMPORT_DIGEST_BITS * LAMPORT_DIGEST_BYTES
+            + depth * LAMPORT_DIGEST_BYTES
+            + SHARE_TAIL_BYTES
+    }
+
+    /// the raw share-signature blob of one signed share
+    ///
+    /// The `Multisig` container wraps the scheme blob in the `SigData`
+    /// attribute, and the holder's ledger reads the blob wire alone.
+    fn share_material_of(signed: &Multisig) -> Vec<u8> {
+        multi_sig::ViewBuilder::new(signed)
+            .data()
+            .build()
+            .expect("the share view dispatches")
+            .sig_bytes()
+            .expect("the share material reads")
     }
 
     /// the published bytes of one key op of the genesis entry
@@ -757,6 +970,295 @@ mod tests {
         assert!(
             matches!(rejected.into_iter().next(), Some(Err(_))),
             "the leaf-pair genesis run rejects"
+        );
+    }
+
+    /// one guardian share signs the challenge and hands the successor
+    ///
+    /// The share signature rides the ceremony share-signature codec over
+    /// the entry message the holder signed, whose wire form the holder's
+    /// ledger records once, and the successor state the call returns is
+    /// the `Zeroizing` copy the holder alone may persist: the share state
+    /// whose next signature is the leaf the split carried past.
+    #[test]
+    fn test_a_recovery_share_signs_the_challenge_and_hands_the_zeroizing_successor() {
+        let genesis = ceremony_of(3, 5).expect("the ceremony runs");
+        let recovery_public = published_bytes(&genesis.genesis_entry, RECOVERY_PATH);
+        let challenge = [0x42u8; 64];
+
+        let (signed, advanced) =
+            recovery_share_sign(&genesis.recovery_shares[0], &challenge).expect("the share signs");
+        assert_eq!(
+            signed.codec(),
+            GENESIS_SHARE_SIGNATURE_CODEC,
+            "the signature rides the ceremony share-signature codec"
+        );
+        assert_eq!(
+            signed.message, challenge,
+            "the signature signs the challenge"
+        );
+        let wire = share_material_of(&signed);
+        assert_eq!(
+            wire.len(),
+            share_wire_len(1),
+            "the share-signature wire carries the depth-one blob"
+        );
+        assert_eq!(wire[0], 1, "the share blob names depth one");
+        assert_eq!(wire[1], 1, "the share blob names leaf one");
+
+        // the holder's ledger records the leaf the share spent once, and
+        // a replayed record rejects: one share signs one leaf once
+        let mut guard = SignStateGuard::new();
+        record_recovery_share(&mut guard, &recovery_public, &wire).expect("the leaf records");
+        let replay = record_recovery_share(&mut guard, &recovery_public, &wire);
+        assert!(
+            matches!(
+                replay,
+                Err(Error::Genesis(GenesisError::ShareLeafReuse { leaf: 1, .. }))
+            ),
+            "the replayed leaf rejects: {replay:?}"
+        );
+
+        // the successor state decodes to a share key of the ceremony
+        // suite, and its wire form is not the spent share's form
+        let successor = crate::serde::decode_multikey(advanced.as_slice())
+            .expect("the successor state decodes");
+        assert_eq!(
+            successor.codec(),
+            GENESIS_SHARE_CODEC,
+            "the successor carries the ceremony share codec"
+        );
+        assert_ne!(
+            advanced.as_slice(),
+            Vec::from(&genesis.recovery_shares[0]).as_slice(),
+            "the successor state is not the state the share carried"
+        );
+    }
+
+    /// two shares of a three-of-five set fail the combine
+    #[test]
+    fn test_two_shares_of_a_three_of_five_set_fail_to_combine() {
+        let genesis = ceremony_of(3, 5).expect("the ceremony runs");
+        let challenge = [0x11u8; 64];
+        let mut shares = Vec::new();
+        for share in genesis.recovery_shares.iter().take(2) {
+            let (signed, _successor) = recovery_share_sign(share, &challenge).expect("it signs");
+            shares.push(signed);
+        }
+        let combined = combine_recovery_shares(&shares, 3);
+        assert!(
+            matches!(
+                combined,
+                Err(Error::Genesis(GenesisError::ShareCountBelowThreshold {
+                    threshold: 3,
+                    count: 2
+                }))
+            ),
+            "the short set rejects: {combined:?}"
+        );
+    }
+
+    /// the cryptographic threshold of the split refuses a set the
+    /// declared threshold admits
+    ///
+    /// The share-count pre-check reads the threshold the caller
+    /// declares, and a declared threshold of two over two real shares of
+    /// a three-of-five split passes it, two being two. The refusal the
+    /// sub-threshold set earns rides the shares themselves, whose
+    /// threshold data carries the split's own three: the signature
+    /// interpolation refuses a set below the threshold the shares
+    /// carry, and the combine reports the rejection as the combine
+    /// step's ceremony failure. The declared threshold is a count,
+    /// never a license around the split's own cryptographic threshold.
+    #[test]
+    fn test_the_cryptographic_threshold_refuses_a_set_the_declared_threshold_admits() {
+        let genesis = ceremony_of(3, 5).expect("the ceremony runs");
+        let challenge = [0x44u8; 64];
+        let mut shares = Vec::new();
+        for share in genesis.recovery_shares.iter().take(2) {
+            let (signed, _successor) = recovery_share_sign(share, &challenge).expect("it signs");
+            shares.push(signed);
+        }
+        // the declared threshold of two admits the short set: the
+        // pre-check reads the caller's count alone, and the refusal
+        // rides the threshold the shares themselves carry
+        let combined = combine_recovery_shares(&shares, 2);
+        assert!(
+            matches!(
+                combined,
+                Err(Error::Genesis(GenesisError::CeremonyFailed {
+                    step: "recovery combine",
+                    ..
+                }))
+            ),
+            "the sub-threshold set rejects: {combined:?}"
+        );
+    }
+
+    /// three guardian shares combine into the leaf-one recovery signature
+    #[test]
+    fn test_three_guardian_shares_combine_into_the_leaf_one_recovery_signature() {
+        let genesis = ceremony_of(3, 5).expect("the ceremony runs");
+        let recovery_public = published_bytes(&genesis.genesis_entry, RECOVERY_PATH);
+        let challenge = [0x33u8; 64];
+        let mut shares = Vec::new();
+        for share in &genesis.recovery_shares {
+            let (signed, _successor) = recovery_share_sign(share, &challenge).expect("it signs");
+            // one holder ledger per guardian: the holder records the leaf
+            // its own share spent, once, over the published recovery key
+            let mut guard = SignStateGuard::new();
+            record_recovery_share(&mut guard, &recovery_public, &share_material_of(&signed))
+                .expect("the guardian records its leaf");
+            shares.push(signed);
+        }
+        let combined = combine_recovery_shares(&shares, 3).expect("the shares combine");
+        assert_eq!(
+            combined.codec(),
+            GENESIS_SIGNATURE_CODEC,
+            "the combined form rides the ceremony signature codec"
+        );
+        assert_eq!(
+            combined.message, challenge,
+            "the combine carries the challenge"
+        );
+
+        // the combined signature verifies over the published recovery key
+        // at the leaf the split carried, whose pass detail names the key
+        let provider = PlogProvider::new(Purpose::EventAuthorization, Vec::new());
+        let check = provider.check_detached_signature(
+            &[],
+            Vec::from(&combined).as_slice(),
+            &challenge,
+            &recovery_public,
+        );
+        let check = check.expect("the combined check runs");
+        assert!(check.passed(), "the leaf-one recovery signature verifies");
+        let detail = check.pass_detail().expect("the pass carries its detail");
+        assert_eq!(detail.key, recovery_public, "the pass speaks for the key");
+        assert_eq!(
+            detail.leaf,
+            Some(1),
+            "the recovery signature rides leaf one"
+        );
+    }
+
+    /// shares that disagree on the entry message fail the combine
+    #[test]
+    fn test_the_share_combine_rejects_shares_of_more_than_one_entry_message() {
+        let genesis = ceremony_of(3, 5).expect("the ceremony runs");
+        let first = [0x1au8; 64];
+        let second = [0x2bu8; 64];
+        let mut shares = Vec::new();
+        for (index, message) in [first, first, second].into_iter().enumerate() {
+            let (signed, _successor) =
+                recovery_share_sign(&genesis.recovery_shares[index], &message).expect("it signs");
+            shares.push(signed);
+        }
+        let combined = combine_recovery_shares(&shares, 3);
+        assert!(
+            matches!(
+                combined,
+                Err(Error::Genesis(GenesisError::CeremonyFailed {
+                    step: "recovery combine",
+                    ..
+                }))
+            ),
+            "the disagreeing shares reject: {combined:?}"
+        );
+    }
+
+    /// a share signature of a foreign codec fails the combine
+    #[test]
+    fn test_the_share_combine_rejects_a_foreign_share_signature() {
+        let genesis = ceremony_of(3, 5).expect("the ceremony runs");
+        let challenge = [0x55u8; 64];
+        let mut shares = Vec::new();
+        for share in &genesis.recovery_shares {
+            let (signed, _successor) = recovery_share_sign(share, &challenge).expect("it signs");
+            shares.push(signed);
+        }
+        let combined = combine_recovery_shares(&shares, 3).expect("the shares combine");
+        // the combined full signature rides the ceremony signature codec,
+        // which is no share-signature codec, so it rejects as foreign
+        let rejected = combine_recovery_shares(std::slice::from_ref(&combined), 1);
+        assert!(
+            matches!(
+                rejected,
+                Err(Error::Genesis(GenesisError::CeremonyFailed {
+                    step: "recovery combine",
+                    ..
+                }))
+            ),
+            "the foreign share rejects: {rejected:?}"
+        );
+    }
+
+    /// a share material of a codec outside the ceremony suite rejects the
+    /// share sign
+    #[test]
+    fn test_a_share_outside_the_suite_rejects_the_share_sign() {
+        let plain = multi_key::Builder::new_from_random_bytes_with_depth(
+            multi_codec::Codec::LamportMerkleShake256Priv,
+            1,
+            &mut rand_010::rng(),
+        )
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the foreign key mints");
+        let mut guard = SignStateGuard::new();
+        let _ = &mut guard;
+        let signed = recovery_share_sign(&plain, &[0x77u8; 64]);
+        assert!(
+            matches!(
+                signed,
+                Err(Error::Genesis(GenesisError::CeremonyFailed {
+                    step: "recovery share sign",
+                    ..
+                }))
+            ),
+            "the foreign share material rejects: {signed:?}"
+        );
+    }
+
+    /// the share the first sign advanced rejects the second sign
+    ///
+    /// A holder signs its share's next one-time leaf once per entry: the
+    /// advanced state the first call returned is the state the holder
+    /// persists, and a second call over that state refuses, because the
+    /// split's two-leaf tree carries no unused leaf the second signature
+    /// could spend. The multi-key sign rejection rides out of the
+    /// share-sign step as the structured ceremony failure.
+    #[test]
+    fn test_the_second_share_sign_rejects_a_spent_share() {
+        let genesis = ceremony_of(3, 5).expect("the ceremony runs");
+        let challenge = [0x66u8; 64];
+        let (signed, advanced) = recovery_share_sign(&genesis.recovery_shares[0], &challenge)
+            .expect("the first sign signs");
+        // the holder persists only the advanced state, and a replayed
+        // sign over that state names the spent share
+        let expired =
+            multi_key::Multikey::try_from(advanced.as_slice()).expect("the advanced state decodes");
+        let replayed = recovery_share_sign(&expired, &challenge);
+        assert!(
+            matches!(
+                replayed,
+                Err(Error::Genesis(GenesisError::CeremonyFailed {
+                    step: "recovery share sign",
+                    ..
+                }))
+            ),
+            "the spent share rejects the second sign: {replayed:?}"
+        );
+        let Err(Error::Genesis(GenesisError::CeremonyFailed { msg, .. })) = replayed else {
+            unreachable!("the preceding match asserts the ceremony failure");
+        };
+        assert!(
+            msg.contains("spent"),
+            "the rejection names the spent signing key: {msg}"
+        );
+        assert_eq!(
+            signed.message, challenge,
+            "the first signature carries the challenge"
         );
     }
 
