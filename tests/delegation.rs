@@ -7,19 +7,22 @@
 //! verifier that checks against the key the path stores, and the next
 //! entries authorize under the published key alone. The suite covers
 //! the binding change, the authorized follow-up entries, the rotation
-//! to a second delegate, and the rejections when the binding names no
-//! published key or a foreign proof rides it.
+//! to a second delegate, the rejections when the binding names no
+//! published key or a foreign proof rides it, and the contract tests of
+//! the key publication, whose possession ride rejects a build without
+//! the `/keys` seat, a foreign key's proof, and a ride of another op
+//! index.
 
 mod common;
 
 use common::{
     Signer, Site, append_entry_over, append_site_entry, data_op, ea_lock_over, links_of,
-    ml_dsa_key, next_seqno, public_bytes, standing_inputs, value_op,
+    ml_dsa_key, ml_dsa_key_of, next_seqno, public_bytes, standing_inputs, value_op,
 };
-use provenance_log::error::{Error, LogError};
+use provenance_log::error::{Error, LogError, ProposalError};
 use provenance_log::key::Key;
 use provenance_log::lock::LockBinding;
-use provenance_log::proof::Multiproof;
+use provenance_log::proof::{Multiproof, Purpose};
 use provenance_log::types::CheckCount;
 use provenance_log::value::Value;
 use provenance_log::{BuildInputs, Entry, Log};
@@ -54,7 +57,9 @@ fn counts(log: &Log) -> Vec<CheckCount> {
 #[must_use]
 fn delegate_entry(site: &mut Site, path: &str, delegate: &multi_key::Multikey) -> Entry {
     let delegate_public = public_bytes(delegate);
-    let bindings = vec![delegation_binding(path)];
+    // the stage rebinds the root beside the standing seat at /keys,
+    // which the stage keeps
+    let bindings = Vec::from([delegation_binding(path), site.keys_binding.clone()]);
     append_site_entry(
         site,
         &[data_op(path, &delegate_public)],
@@ -83,7 +88,10 @@ fn a_delegation_binding_authorizes_its_published_key() {
     // the delegate signs the next entry over its published bytes, and
     // the delegation verifier passes at its first detached check
     let delegation = verifier("/keys/delegate");
-    let site_governing = vec![delegation_binding("/keys/delegate")];
+    let site_governing = Vec::from([
+        delegation_binding("/keys/delegate"),
+        site.keys_binding.clone(),
+    ]);
     let inputs = BuildInputs {
         authorization_lock: delegation,
         authorization_signer: delegate_public,
@@ -91,6 +99,7 @@ fn a_delegation_binding_authorizes_its_published_key() {
         governing: site_governing,
         op_signers: Vec::new(),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let mut delegate_signer = Signer::with_keys(Vec::from([delegate.clone()]));
@@ -127,8 +136,14 @@ fn the_delegation_chain_rotates_to_a_second_delegate() {
     let second_public = public_bytes(&second);
     let mut first_ring = Signer::with_keys(Vec::from([first.clone()]));
     first_ring.add_key(second.clone());
-    let site_governing = vec![delegation_binding("/keys/delegate")];
-    let bindings = vec![delegation_binding("/keys/relay")];
+    // the governing list carries the root verifier of the first
+    // delegate and the standing seat at /keys, which covers the relay
+    // publication
+    let site_governing = Vec::from([
+        delegation_binding("/keys/delegate"),
+        site.keys_binding.clone(),
+    ]);
+    let bindings = Vec::from([delegation_binding("/keys/relay"), site.keys_binding.clone()]);
     let inputs = BuildInputs {
         authorization_lock: verifier("/keys/delegate"),
         authorization_signer: first_public,
@@ -136,6 +151,7 @@ fn the_delegation_chain_rotates_to_a_second_delegate() {
         governing: site_governing,
         op_signers: Vec::from([Some(second_public.clone())]),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let _rotated = append_entry_over(
@@ -155,7 +171,7 @@ fn the_delegation_chain_rotates_to_a_second_delegate() {
         "the relay key published",
     );
     let mut second_signer = Signer::with_keys(Vec::from([second]));
-    let site_governing = vec![delegation_binding("/keys/relay")];
+    let site_governing = Vec::from([delegation_binding("/keys/relay"), site.keys_binding.clone()]);
     let inputs = BuildInputs {
         authorization_lock: verifier("/keys/relay"),
         authorization_signer: second_public,
@@ -163,6 +179,7 @@ fn the_delegation_chain_rotates_to_a_second_delegate() {
         governing: site_governing,
         op_signers: Vec::new(),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let relayed = append_entry_over(
@@ -215,6 +232,7 @@ fn a_binding_without_its_published_key_rejects_the_next_stage() {
         governing: site_governing,
         op_signers: Vec::new(),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let staged = common::stage_appended_entry(
@@ -256,7 +274,10 @@ fn a_foreign_proof_codec_rejects_under_the_binding() {
     let foreign = common::stateful_key();
     let foreign_public = public_bytes(&foreign);
     let mut foreign_signer = Signer::with_keys(Vec::from([foreign]));
-    let site_governing = vec![delegation_binding("/keys/delegate")];
+    let site_governing = Vec::from([
+        delegation_binding("/keys/delegate"),
+        site.keys_binding.clone(),
+    ]);
     let inputs = BuildInputs {
         authorization_lock: verifier("/keys/delegate"),
         authorization_signer: foreign_public,
@@ -264,6 +285,7 @@ fn a_foreign_proof_codec_rejects_under_the_binding() {
         governing: site_governing,
         op_signers: Vec::new(),
         change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let seqno = next_seqno(&site.log);
@@ -296,7 +318,7 @@ fn the_delegation_stage_carries_its_new_root_binding() {
     // lock is the verifier over the published path
     let committed_before = site.committed.clone();
     let changed = delegate_entry(&mut site, "/keys/delegate", &delegate);
-    assert_eq!(changed.locks().len(), 1);
+    assert_eq!(changed.locks().len(), 2);
     assert_eq!(
         changed.locks()[0].path(),
         &Key::default(),
@@ -306,6 +328,11 @@ fn the_delegation_stage_carries_its_new_root_binding() {
         changed.locks()[0].lock().encode(),
         verifier("/keys/delegate").encode(),
         "the delegation stage carries the delegation verifier",
+    );
+    assert_eq!(
+        changed.locks()[1].path().as_str(),
+        "/keys/",
+        "the delegation stage keeps the standing key-publication seat",
     );
     // the standing state only gains the published key: the committed
     // state rides the caller's apply of the entry ops
@@ -319,17 +346,150 @@ fn the_delegation_stage_carries_its_new_root_binding() {
         "the delegate key rides the replayed state",
     );
     // the standing inputs over the delegation governing list name the
-    // delegation verifier of the next stage
+    // delegation verifier of the next stage: the list carries the
+    // delegation root binding and the standing seat at /keys
     let delegation = delegation_binding("/keys/delegate");
     let stage_inputs = standing_inputs(
         &site.signer,
-        Vec::from([delegation.clone()]),
-        Vec::from([delegation]),
+        Vec::from([delegation.clone(), site.keys_binding.clone()]),
+        Vec::from([delegation, site.keys_binding.clone()]),
     );
     assert_eq!(
         stage_inputs.authorization_lock.encode(),
         verifier("/keys/delegate").encode(),
         "the next stage rides the delegation verifier",
     );
-    assert_eq!(stage_inputs.bindings.len(), 1);
+    assert_eq!(stage_inputs.bindings.len(), 2);
+}
+
+#[test]
+fn a_key_publication_without_the_keys_binding_rejects_the_build() {
+    let mut site = Site::new();
+    // the delegate key joins the site ring, so the publication carries
+    // its honest possession ride, and the governing list of the build
+    // carries the root binding alone
+    let delegate = ml_dsa_key();
+    let delegate_public = public_bytes(&delegate);
+    site.signer.add_key(delegate);
+    let bindings = Vec::from([site.root_binding.clone()]);
+    let op = data_op("/keys/relay", &delegate_public);
+    let inputs = BuildInputs {
+        authorization_lock: site.root_lock.clone(),
+        authorization_signer: site.signer.public(),
+        bindings: bindings.clone(),
+        governing: bindings,
+        op_signers: Vec::from([Some(delegate_public)]),
+        change_signers: std::collections::BTreeMap::new(),
+        entry_proof: None,
+        genesis: false,
+    };
+    let mut proposed = site.committed.clone();
+    proposed.apply_op(&op).expect("the publication applies");
+    // the build checks the keys rule over the governing list before any
+    // run, and the list carries no /keys/ seat
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    let built = provenance_log::entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_op(&op)
+        .try_build(&site.committed, &proposed, &provider, &inputs);
+    drop(provider);
+    site.signer.absorb();
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::MissingKeysBinding))
+        ),
+        "the publication without the /keys/ seat rejects at the build: {built:?}",
+    );
+}
+
+#[test]
+fn a_possession_proof_of_a_foreign_key_rejects_the_publication() {
+    let mut site = Site::new();
+    // the delegate key owns the publication, and another key of the
+    // ring rides the possession proof: the replay checks the ride
+    // against the key the op publishes alone, whose /keys/ seat run the
+    // governing position one carries
+    let delegate = ml_dsa_key_of(55);
+    let delegate_public = public_bytes(&delegate);
+    let foreign = ml_dsa_key_of(56);
+    let foreign_public = public_bytes(&foreign);
+    site.signer.add_key(delegate);
+    site.signer.add_key(foreign);
+    let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
+    let staged = common::stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[data_op("/keys/relay", &delegate_public)],
+        &BuildInputs {
+            authorization_lock: site.root_lock.clone(),
+            authorization_signer: site.signer.public(),
+            bindings: bindings.clone(),
+            governing: bindings,
+            op_signers: Vec::from([Some(foreign_public)]),
+            change_signers: std::collections::BTreeMap::new(),
+            entry_proof: None,
+            genesis: false,
+        },
+        &mut site.signer,
+    );
+    let before = site.log.entries.len();
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Log(LogError::VerifyFailed { msg, .. }))
+                if msg.starts_with("the binding run op/0/lock/1"),
+        ),
+        "the forged possession rejects at the /keys/ ride: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}
+
+#[test]
+fn a_possession_proof_of_another_op_index_rejects_the_publication() {
+    let mut site = Site::new();
+    // the first publication rides its own key, and the second
+    // publication rides the first key again: the ride of the second op
+    // checks under the key the second op publishes, whose signature the
+    // first key never made, so the replay stops at the second ride
+    let first = ml_dsa_key_of(65);
+    let first_public = public_bytes(&first);
+    let second = ml_dsa_key_of(66);
+    let second_public = public_bytes(&second);
+    site.signer.add_key(first);
+    site.signer.add_key(second);
+    let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
+    let staged = common::stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[
+            data_op("/keys/alpha", &first_public),
+            data_op("/keys/beta", &second_public),
+        ],
+        &BuildInputs {
+            authorization_lock: site.root_lock.clone(),
+            authorization_signer: site.signer.public(),
+            bindings: bindings.clone(),
+            governing: bindings,
+            op_signers: Vec::from([Some(first_public.clone()), Some(first_public)]),
+            change_signers: std::collections::BTreeMap::new(),
+            entry_proof: None,
+            genesis: false,
+        },
+        &mut site.signer,
+    );
+    let before = site.log.entries.len();
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Log(LogError::VerifyFailed { msg, .. }))
+                if msg.starts_with("the binding run op/1/lock/1"),
+        ),
+        "the second ride rejects under its own published key: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
 }

@@ -190,14 +190,14 @@ const fn kem_row(suite: &'static str, codec: Codec, cap: usize) -> SuiteRow {
 
 /// the complete scheme-suite registry, one row per registered suite
 ///
-/// Row order: the 33 post-quantum signature suites, the six compat
+/// Row order: the 34 post-quantum signature suites, the six compat
 /// signature suites, the XEdDSA suite, and the 17 gate-pending KEM suites
 /// (ML-KEM, FrodoKEM, sntrup, and the X25519 hybrids). Suite strings and
 /// key codecs are globally unique. Gate-pending KEM rows fail closed:
 /// they have no implemented proof system. The compat signature rows are
 /// build-authorized through the `compat` feature alone and serve no
 /// runtime revocation gate of their own.
-pub const SCHEME_SUITES: [SuiteRow; 57] = [
+pub const SCHEME_SUITES: [SuiteRow; 58] = [
     // post-quantum signature suites, cap 256 KiB
     sig_row("xmss-2-10-256-v1", Codec::XmssSha210256Msig, CAP_PQ_SIG),
     sig_row("xmss-2-16-256-v1", Codec::XmssSha216256Msig, CAP_PQ_SIG),
@@ -312,6 +312,11 @@ pub const SCHEME_SUITES: [SuiteRow; 57] = [
     sig_row(
         "lamport-merkle-blake3-256-v1",
         Codec::LamportMerkleBlake3256Sig,
+        CAP_PQ_SIG,
+    ),
+    sig_row(
+        "lamport-merkle-blake3-512-v1",
+        Codec::LamportMerkleBlake3512Sig,
         CAP_PQ_SIG,
     ),
     sig_row(
@@ -531,34 +536,34 @@ mod tests {
         );
     }
 
-    /// the registry carries the spec row counts: 33 post-quantum signature
+    /// the registry carries the spec row counts: 34 post-quantum signature
     /// suites, 6 compat suites, the XEdDSA suite, and 17 gate-pending KEM
     /// suites
     #[test]
     fn test_registry_row_counts() {
         let pq = SCHEME_SUITES
             .iter()
-            .take(33)
+            .take(34)
             .filter(|row| row.cap == CAP_PQ_SIG && row.status == SuiteStatus::Active)
             .count();
-        assert_eq!(pq, 33);
+        assert_eq!(pq, 34);
         let compat = SCHEME_SUITES
             .iter()
-            .skip(33)
+            .skip(34)
             .take(6)
             .filter(|row| row.cap == CAP_COMPAT_SIG && row.status == SuiteStatus::Active)
             .count();
         assert_eq!(compat, 6);
         let xeddsa = SCHEME_SUITES
             .iter()
-            .skip(39)
+            .skip(40)
             .take(1)
             .filter(|row| row.key_codec == Codec::X25519Pub && row.cap == CAP_XEDDSA)
             .count();
         assert_eq!(xeddsa, 1);
         let kem = SCHEME_SUITES
             .iter()
-            .skip(40)
+            .skip(41)
             .filter(|row| row.status == SuiteStatus::GatePending)
             .count();
         assert_eq!(kem, 17);

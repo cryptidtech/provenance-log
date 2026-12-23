@@ -350,6 +350,42 @@ pub enum LogError {
         entry_link: Option<multi_cid::Cid>,
     },
 
+    /// A recovery-authorized entry published no rotation of the standing
+    /// keys
+    ///
+    /// The entry's proof passed on the recovery check of the
+    /// entry-authorization lock, which speaks for the tier that holds the
+    /// shares. The recovery rule binds that pass to fresh key management:
+    /// the entry must publish a new recovery key and a new primary key,
+    /// whose possession proofs ride the entry's key-publication runs, so
+    /// the shares the tier spends on the entry re-open the log for a
+    /// fresh standing set. An entry whose recovery pass publishes
+    /// neither standing key republishes nothing and rejects. The rule
+    /// holds the published recovery key to the tier the shares serve: a
+    /// value that fails the multikey decode is no fresh recovery key in
+    /// either flow, and over a standing recovery key of the ceremony
+    /// suite the published recovery key must name the suite's public
+    /// codec, the codec whose leaf-one state the threshold split rides,
+    /// while a standing recovery key outside the ceremony suite carries
+    /// no threshold tier and needs the decode alone. A committed
+    /// recovery key that decodes as no multikey, and a pass that
+    /// carries no check detail, reject too. Every one of those shapes
+    /// rejects on this variant.
+    ///
+    /// **Recovery**: publish the rotation ops with the entry, a fresh
+    /// recovery key whose leaf 1 splits to a fresh share set, and a
+    /// fresh primary key, both with their possession proofs. For a
+    /// standing recovery key outside the ceremony suite, publish a
+    /// fresh multikey of the codec the next round's checks ride, with
+    /// its possession proof and the fresh primary key.
+    #[error("the recovery-authorized entry published no rotation of the standing keys")]
+    RecoveryWithoutRotation {
+        /// The sequence number of the entry that failed verification, if known
+        seqno: Option<u64>,
+        /// The content address of the entry that failed verification, if known
+        entry_link: Option<multi_cid::Cid>,
+    },
+
     /// The candidates of a fork resolution disagree on the fields the
     /// fork rule holds them to
     ///
@@ -567,6 +603,28 @@ pub enum ProposalError {
         /// the path of the private key
         path: String,
     },
+
+    /// The governing list carries no binding at `/keys` for one key
+    /// publication
+    ///
+    /// An entry whose ops publish a key runs the possession proof of the
+    /// published key through the binding at `/keys`, and a governing
+    /// list that carries no binding there rejects on the keys rule.
+    ///
+    /// **Recovery**: publish the key over an entry whose governing list
+    /// carries the binding at `/keys`.
+    #[error("the governing list carries no binding at /keys for a key publication")]
+    MissingKeysBinding,
+
+    /// The binding at `/keys` is not the standing key-publication lock
+    ///
+    /// A key publication proves the possession of the published key
+    /// through the standing key-publication lock, and a governing list
+    /// that carries another lock at `/keys` rejects on the keys rule.
+    ///
+    /// **Recovery**: carry the standing key-publication lock at `/keys`.
+    #[error("the binding at /keys is not the standing key-publication lock")]
+    KeysBindingNotStanding,
 }
 
 /// Errors of the genesis ceremony

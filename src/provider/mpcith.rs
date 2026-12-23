@@ -78,14 +78,23 @@ const FRAMING_VERSION: u64 = 1;
 /// count can force at decode.
 const CAP_GATES: u64 = 2u64 << 20;
 
-/// the octet length of the circuit-steps digest
+/// the octet length of the circuit-steps digest: 64 octets in the `pqc`
+/// build, whose digest forms carry 64 octets, and 32 octets otherwise
+#[cfg(feature = "pqc")]
+const DIGEST_LEN: usize = 64;
+#[cfg(not(feature = "pqc"))]
 const DIGEST_LEN: usize = 32;
 
-/// the digest codec of the material: SHA2-256 under the `fips` feature
-/// and blake3 otherwise, both fixed at [`DIGEST_LEN`] octets
-#[cfg(feature = "fips")]
+/// the digest codec of the material: SHA2-512 under the `pqc` and `fips`
+/// feature set, SHA2-256 under the `fips` feature alone, and blake3
+/// otherwise, at [`DIGEST_LEN`] octets
+#[cfg(all(feature = "pqc", feature = "fips"))]
+const DIGEST_CODEC: multi_codec::Codec = multi_codec::Codec::Sha2512;
+#[cfg(all(feature = "pqc", not(feature = "fips")))]
+const DIGEST_CODEC: multi_codec::Codec = multi_codec::Codec::Blake3;
+#[cfg(all(not(feature = "pqc"), feature = "fips"))]
 const DIGEST_CODEC: multi_codec::Codec = multi_codec::Codec::Sha2256;
-#[cfg(not(feature = "fips"))]
+#[cfg(not(any(feature = "pqc", feature = "fips")))]
 const DIGEST_CODEC: multi_codec::Codec = multi_codec::Codec::Blake3;
 
 /// the typed circuit-steps descriptor of the provider check
@@ -465,14 +474,16 @@ fn decode_varu64(bytes: &[u8]) -> Result<(u64, &[u8]), ProviderError> {
 
 /// digest octets under the descriptor's digest codec
 ///
-/// The digest follows the frame rule the module carries: SHA2-256 under
-/// the `fips` feature and blake3 otherwise, both exactly 32 octets,
-/// computed through the multi-hash builder.
+/// The digest follows the frame rule the module carries: [`DIGEST_CODEC`]
+/// over [`DIGEST_LEN`] octets — 64 octets in the `pqc` build, 32
+/// otherwise — computed through the multi-hash builder. The digest never
+/// rides the wire: the prover and the verifier re-derive it from the
+/// same material.
 ///
 /// # Errors
 ///
 /// Reports [`ProviderError::Mpcith`] when the digest build fails or when
-/// the digest does not come out exactly 32 octets.
+/// the digest does not come out exactly [`DIGEST_LEN`] octets.
 fn material_digest(bytes: &[u8]) -> Result<[u8; DIGEST_LEN], ProviderError> {
     let mut builder =
         multi_hash::Builder::new(DIGEST_CODEC).map_err(|e| ProviderError::Mpcith(e.to_string()))?;
@@ -484,8 +495,31 @@ fn material_digest(bytes: &[u8]) -> Result<[u8; DIGEST_LEN], ProviderError> {
         .as_ref()
         .to_vec();
     <[u8; DIGEST_LEN]>::try_from(digest.as_slice()).map_err(|_| {
-        ProviderError::Mpcith("the circuit steps digest is not exactly 32 octets".to_string())
+        ProviderError::Mpcith("the material digest does not fit its octet frame".to_string())
     })
+}
+
+/// the 32-octet coupling digest the engine receives
+///
+/// The engine's coupling digest is a fixed 32-octet input in every
+/// profile, and the engine treats the digest as opaque: the prover and
+/// the verifier re-derive it from the same material, and the engine
+/// uses the bytes to couple its transcript alone. The coupling squeezes
+/// the [`DIGEST_LEN`]-octet digest of the material down to its first 32
+/// octets, so every build's coupling rides one digest rule and the
+/// non-`pqc` coupling is the digest itself.
+///
+/// # Errors
+///
+/// Reports [`ProviderError::Mpcith`] when the material digest fails.
+fn coupling_digest(bytes: &[u8]) -> Result<[u8; 32], ProviderError> {
+    let digest = material_digest(bytes)?;
+    digest
+        .get(..32)
+        .and_then(|coupling| <[u8; 32]>::try_from(coupling).ok())
+        .ok_or_else(|| {
+            ProviderError::Mpcith("the material digest is shorter than 32 octets".to_string())
+        })
 }
 
 /// unpack the committed bits of the container's public-key octets
@@ -524,14 +558,9 @@ pub(super) fn check_mpcith(inputs: &MpcithInputs<'_>) -> Result<Check, ProviderE
     let steps = CircuitSteps::decode(inputs.circuit_steps)?;
     let seed = <[u8; 32]>::try_from(inputs.seed)
         .map_err(|_| ProviderError::Mpcith("the Fiat-Shamir seed is not 32 octets".to_string()))?;
-    let committed_digest = material_digest(inputs.public_key)?;
-    let engine = Kkw18::new(
-        steps.params(),
-        steps.circuit().as_ref(),
-        seed,
-        committed_digest,
-    )
-    .map_err(|e| ProviderError::Mpcith(e.to_string()))?;
+    let coupling = coupling_digest(inputs.public_key)?;
+    let engine = Kkw18::new(steps.params(), steps.circuit().as_ref(), seed, coupling)
+        .map_err(|e| ProviderError::Mpcith(e.to_string()))?;
     let bits = committed_bits(inputs.public_key);
     Ok(if engine.verify(inputs.proof, &bits).is_ok() {
         Check::pass(None)
@@ -625,8 +654,8 @@ pub(super) fn prove_kem_possession(
     let seed_fs = <[u8; 32]>::try_from(challenge).map_err(|_| {
         ProviderError::Mpcith("the possession challenge is not 32 octets".to_string())
     })?;
-    let committed_digest = material_digest(ek.as_slice())?;
-    let engine = Kkw18::new(KkwParams::picnic3_l1(), &circuit, seed_fs, committed_digest)
+    let coupling = coupling_digest(ek.as_slice())?;
+    let engine = Kkw18::new(KkwParams::picnic3_l1(), &circuit, seed_fs, coupling)
         .map_err(|error| ProviderError::Mpcith(error.to_string()))?;
     let witness = Zeroizing::new(committed_bits(seed.as_slice()));
     let statement = committed_bits(ek.as_slice());
@@ -671,8 +700,8 @@ pub(super) fn check_kem_possession(
         ProviderError::Mpcith("the possession challenge is not 32 octets".to_string())
     })?;
     let circuit = MlKemCircuit::new(suite);
-    let committed_digest = material_digest(ek.as_slice())?;
-    let engine = Kkw18::new(KkwParams::picnic3_l1(), &circuit, seed_fs, committed_digest)
+    let coupling = coupling_digest(ek.as_slice())?;
+    let engine = Kkw18::new(KkwParams::picnic3_l1(), &circuit, seed_fs, coupling)
         .map_err(|error| ProviderError::Mpcith(error.to_string()))?;
     let statement = committed_bits(ek.as_slice());
     Ok(if engine.verify(proof, &statement).is_ok() {
@@ -981,9 +1010,9 @@ mod tests {
                     if bit { acc | (1 << index) } else { acc }
                 },
             )];
-        let committed_digest = material_digest(&public_key).expect("the digest builds");
-        let prover = Kkw18::new(PINS, &circuit, BINDING_SEED, committed_digest)
-            .expect("the circuit installs");
+        let coupling = coupling_digest(&public_key).expect("the coupling digest builds");
+        let prover =
+            Kkw18::new(PINS, &circuit, BINDING_SEED, coupling).expect("the circuit installs");
         let proof = prover
             .prove(&witness, &committed)
             .expect("the engine proves");

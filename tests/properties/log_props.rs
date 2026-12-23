@@ -10,7 +10,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-use common::{Site, append_site_entry, value_op};
+use common::{Site, append_site_entry, standing_bindings, value_op};
 use multi_cid::Cid;
 use multi_trait::EncodeInto as _;
 use provenance_log::pairs::Kvp;
@@ -39,18 +39,18 @@ fn noted_insert(seen: &mut std::collections::BTreeSet<String>, value: &Value) ->
 /// appends one chain of `length` entries over one site
 ///
 /// Every entry writes one distinct note at its name and re-declares the
-/// standing root binding, so the chain rides the append flow the crate
+/// standing bindings, so the chain rides the append flow the crate
 /// serves, and the store ends with every note at its name.
 fn chain(length: usize) -> Chain {
     let mut site = Site::new();
     let mut links = Vec::from([site.log.head.clone()]);
-    let binding = site.root_binding.clone();
     for index in 0..length {
         let note = value_op(
             &format!("/notes/entry-{index}"),
             Value::Str(format!("value-{index}")),
         );
-        let entry = append_site_entry(&mut site, &[note], Vec::from([binding.clone()]), Vec::new());
+        let bindings = standing_bindings(&site);
+        let entry = append_site_entry(&mut site, &[note], bindings, Vec::new());
         links.push(entry.address().clone());
     }
     Chain {

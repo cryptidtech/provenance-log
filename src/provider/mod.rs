@@ -75,8 +75,8 @@ pub use guard::SignStateGuard;
 use multi_hash::Multihash;
 use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
 use multi_proof::provider::{CryptoProvider, MpcithInputs, Verdict};
-use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
-use multi_util::{CodecInfo, Varbytes, Varuint};
+use multi_trait::{EncodeInto, TryDecodeFrom};
+use multi_util::{CodecInfo, Varbytes};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -89,41 +89,9 @@ const SEAL_AEAD_CODEC: multi_codec::Codec = multi_codec::Codec::Xchacha20Poly130
 /// The domain context of every possession proof of the log
 ///
 /// The context rides the provider call of the possession proof, beside
-/// the challenge the body and the op index derive through
-/// [`possession_challenge`].
+/// the challenge the key-publication lock squeezes: 64 octets over the
+/// entry body, the op index, and the published key.
 pub const POSSESSION_CONTEXT: &[u8] = b"provenance-log/possession-v1";
-
-/// the challenge of the possession proof of one op of an entry
-///
-/// The challenge is the SHA2-256 digest of the domain context, the
-/// varuint op index, and the body of the entry, in that order, as
-/// exactly 32 octets. The build and the verification pass derive the
-/// same challenge from the same staged body, so the proof and its
-/// check bind to the entry they name.
-///
-/// # Errors
-///
-/// Reports the digest-build failures of the SHA2-256 builder through
-/// [`crate::Error`].
-///
-/// # Panics
-///
-/// A SHA2-256 digest is 32 octets, so the 32-octet conversion never
-/// rejects.
-pub fn possession_challenge(body: &[u8], index: usize) -> Result<Vec<u8>, crate::Error> {
-    let mut data = Vec::from(POSSESSION_CONTEXT);
-    Varuint(index).encode_into_buffer(&mut data);
-    data.extend_from_slice(body);
-    let mut builder = multi_hash::Builder::new(multi_codec::Codec::Sha2256)?;
-    builder.update(&data);
-    builder.output_len(32);
-    let digest: [u8; 32] = builder
-        .try_build()?
-        .as_ref()
-        .try_into()
-        .expect("the sha2-256 digest holds 32 octets");
-    Ok(digest.to_vec())
-}
 
 /// The pass or fail outcome of one check
 ///
@@ -676,6 +644,83 @@ impl CryptoProvider for PlogProvider {
     }
 }
 
+/// The factory of the run providers of a log
+///
+/// A log replay builds one provider per lock run, seeded on the
+/// one-time ledger the pass threads, and snapshots the record the run
+/// collected back into the ledger. The factory is the seam the caller
+/// plugs its own crypto provider into: [`PlogProviders`] reproduces the
+/// default provider construction exactly, and a custom factory serves
+/// its own [`CryptoProvider`] for the same calls.
+///
+/// The factory carries no behavior of its own: the shape of the run —
+/// the order of the runs, the purposes, and the providers' calls — the
+/// replay fixes, and the factory names only what the run builds.
+pub trait ProviderFactory {
+    /// The provider the factory builds for one run
+    ///
+    /// The check type of the provider carries the pass detail the
+    /// passes of the replay record, exactly as the check of
+    /// [`PlogProvider`] carries.
+    type Provider: CryptoProvider<Check: PassDetailled>;
+
+    /// one provider for one run of the purpose, seeded on the ledger
+    ///
+    /// The seeded leaf positions join the provider's consumed state, so
+    /// a run rejects a leaf position the record already holds, the same
+    /// rule the default provider runs with
+    /// [`PlogProvider::with_seed`].
+    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider;
+
+    /// the record the run's provider collected
+    ///
+    /// The record carries the seeded consumption and every position the
+    /// run's checks and signs consumed, so the ledger the replay
+    /// threads across the runs and the entries never loses a consumed
+    /// position.
+    fn consumed(provider: &Self::Provider) -> OneTimePairs;
+}
+
+impl<F> ProviderFactory for &F
+where
+    F: ProviderFactory + ?Sized,
+{
+    type Provider = F::Provider;
+
+    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider {
+        (*self).for_run(purpose, seed)
+    }
+
+    fn consumed(provider: &Self::Provider) -> OneTimePairs {
+        F::consumed(provider)
+    }
+}
+
+/// The default provider factory of the log
+///
+/// A unit struct whose every run builds [`PlogProvider::new`] over the
+/// run purpose with an empty keyring seeded on the ledger, and whose
+/// record snapshot is [`PlogProvider::consumed_snapshot`]. The wrapper
+/// entry points [`crate::log::Log::verify`] and
+/// [`crate::log::Log::try_append`] pin it, and the default
+/// [`crate::genesis::run`] threads it through the validation replay,
+/// so the default behavior of the log stays byte-compatible with the
+/// construction the factory carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlogProviders;
+
+impl ProviderFactory for PlogProviders {
+    type Provider = PlogProvider;
+
+    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider {
+        PlogProvider::new(purpose, Vec::new()).with_seed(seed)
+    }
+
+    fn consumed(provider: &Self::Provider) -> OneTimePairs {
+        provider.consumed_snapshot()
+    }
+}
+
 /// the `Multikey` wire bytes of the public key one held key derives
 ///
 /// # Errors
@@ -716,14 +761,19 @@ fn persist_key(persist: &Mutex<Option<PersistClosure>>, key: &Multikey) {
 ///
 /// The extendable-output `shake` codecs reject: every hash the provider
 /// serves produces one fixed output. The `blake3` codec carries one
-/// fixed default output of 32 bytes, so the one stack input of the
-/// `hash` instruction stays the codec alone.
+/// fixed default output, 32 bytes in the standard build and 64 bytes in
+/// the `pqc` build, so the one stack input of the `hash` instruction
+/// stays the codec alone. The `pqc` build serves the 64-octet digests
+/// alone, so a codec whose fixed output is not 64 octets rejects before
+/// the hashing runs.
 ///
 /// # Errors
 ///
 /// Reports [`ProviderError::CodecDecode`] for a malformed codec framing,
 /// [`ProviderError::UnknownCodec`] for a codec the hash engine does not
-/// serve, and [`ProviderError::Hash`] when the hashing itself fails.
+/// serve, [`ProviderError::DigestLength`] for a codec whose output the
+/// `pqc` build does not serve, and [`ProviderError::Hash`] when the
+/// hashing itself fails.
 fn hash_data(data: &[u8], codec: &[u8]) -> Result<Vec<u8>, ProviderError> {
     let (hash_codec, rest) = multi_codec::Codec::try_decode_from(codec)
         .map_err(|_| ProviderError::CodecDecode("hash codec"))?;
@@ -736,11 +786,12 @@ fn hash_data(data: &[u8], codec: &[u8]) -> Result<Vec<u8>, ProviderError> {
     ) {
         return Err(ProviderError::UnknownCodec(hash_codec));
     }
+    let output = natural_output(hash_codec).ok_or(ProviderError::UnknownCodec(hash_codec))?;
     let mut builder = multi_hash::Builder::new(hash_codec)
         .map_err(|_| ProviderError::UnknownCodec(hash_codec))?;
     builder.update(data);
     if hash_codec == multi_codec::Codec::Blake3 {
-        builder.output_len(32);
+        builder.output_len(output);
     }
     let digest = builder
         .try_build()
@@ -813,17 +864,29 @@ fn check_preimage(preimage: &[u8], digest: &[u8]) -> Result<Check, ProviderError
 
 /// the fixed output length of one served hash codec
 ///
-/// The `blake3` output is the 32 bytes the provider fixes for it. The
-/// other served codecs are fixed-output functions, and their output
-/// length is the length of the digest the builder makes over the empty
-/// data.
+/// The `blake3` output is the fixed length the build serves: 32 bytes in
+/// the standard build, and 64 bytes in the `pqc` build, whose every
+/// served digest is 64 octets. The other served codecs are fixed-output
+/// functions, and their output length is the length of the digest the
+/// builder makes over the empty data; under the `pqc` build a codec
+/// whose function digest is not 64 octets serves none.
 fn natural_output(codec: multi_codec::Codec) -> Option<usize> {
-    if codec == multi_codec::Codec::Blake3 {
-        return Some(32);
+    let natural = if codec == multi_codec::Codec::Blake3 {
+        // the served blake3 output is one fixed length the build serves:
+        // 32 bytes in the standard build, and 64 bytes in the `pqc`
+        // build, whose every served digest is 64 octets
+        let len = if cfg!(feature = "pqc") { 64 } else { 32 };
+        Some(len)
+    } else {
+        let mut builder = multi_hash::Builder::new(codec).ok()?;
+        builder.update(b"");
+        builder.try_build().ok().map(|digest| digest.as_ref().len())
+    };
+    if cfg!(feature = "pqc") {
+        natural.filter(|len| *len == 64)
+    } else {
+        natural
     }
-    let mut builder = multi_hash::Builder::new(codec).ok()?;
-    builder.update(b"");
-    builder.try_build().ok().map(|digest| digest.as_ref().len())
 }
 
 /// the sealed output of one encapsulation
@@ -946,9 +1009,12 @@ mod tests {
         let provider = PlogProvider::new(Purpose::EventAuthorization, vec![]);
         let codec = codec_operand(multi_codec::Codec::Blake3);
         let framed = provider.hash(b"preimage", &codec).expect("the hash runs");
+        // the served blake3 output is the fixed length the build serves:
+        // 32 octets in the standard build and 64 in the `pqc` build
+        let digest_len = if cfg!(feature = "pqc") { 64 } else { 32 };
         assert_eq!(
             framed,
-            framed_digest(multi_codec::Codec::Blake3, b"preimage", 32)
+            framed_digest(multi_codec::Codec::Blake3, b"preimage", digest_len)
         );
         let check = provider
             .check_preimage(b"preimage", &framed)
@@ -1010,9 +1076,9 @@ mod tests {
                 "expected the shake rejection for {codec:?}"
             );
         }
-        // one sha2-256 framing of 16 digest bytes is shorter than the
-        // 32 bytes the codec produces
-        let digest = framed_digest_bytes(multi_codec::Codec::Sha2256, &[0x00u8; 16]);
+        // one sha2-512 framing of 16 digest bytes is shorter than the
+        // 64 bytes the codec produces, in either build the test runs
+        let digest = framed_digest_bytes(multi_codec::Codec::Sha2512, &[0x00u8; 16]);
         let error = PlogProvider::new(Purpose::EventAuthorization, vec![])
             .check_preimage(b"data", &digest)
             .unwrap_err();
@@ -1020,7 +1086,7 @@ mod tests {
             matches!(
                 error,
                 ProviderError::DigestLength {
-                    expected: 32,
+                    expected: 64,
                     got: 16,
                     ..
                 }
@@ -1104,7 +1170,11 @@ mod tests {
 
     /// an Ed25519 sign is build-gated: outside the compat build the
     /// signing codec is not authorized for the run purpose
-    #[cfg(all(test, not(feature = "compat")))]
+    ///
+    /// The `pqc` profile carries no compat key material at all, whose
+    /// key builder refuses every compat codec, so the build gate runs
+    /// only in the standard build.
+    #[cfg(all(test, not(feature = "compat"), not(feature = "pqc")))]
     #[test]
     fn test_sign_unauthorized_without_compat() {
         let secret = KeyBuilder::new(multi_codec::Codec::Ed25519Priv)

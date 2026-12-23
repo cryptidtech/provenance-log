@@ -47,18 +47,21 @@
 
 use crate::entry::{Entry, SIGIL};
 use crate::error::{EntryError, LogError, ProposalError};
+use crate::key::Key;
 use crate::ladder::{Candidate, LadderError, select_winner};
+use crate::limits::MAX_PROOFS_PER_ENTRY;
 use crate::lock::LockBinding;
 use crate::lock::ProofName;
+use crate::op::Op;
 use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::Purpose;
-use crate::provider::PlogProvider;
+use crate::provider::{PlogProviders, ProviderFactory};
 use crate::types::{CheckCount, Pass, Version};
+use crate::value::Value;
 use multi_base::Base;
 use multi_cid::Cid;
 use multi_codec::Codec;
 use multi_proof::Context;
-use multi_proof::provider::CryptoProvider;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, Null, TryDecodeFrom};
 use multi_util::{BaseEncoded, CodecInfo as CodecInfoTrait, EncodingInfo};
 use multi_vlad::Vlad;
@@ -270,8 +273,10 @@ impl<'a> Iterator for EntryIter<'a> {
 /// The pass walks the entries in sequence-number order. Every entry
 /// pairs with its alleged link, the map key it is stored under, and the
 /// pass confirms the entry against its link before the chain checks
-/// run, because the decode paths insert the keys unchecked.
-struct VerifyIter<'a> {
+/// run, because the decode paths insert the keys unchecked. The pass
+/// owns the factory every run's provider comes from, and the type is
+/// shared by the wrapper and the `_with` entry points of the log.
+struct VerifyIter<'a, F> {
     /// the entries of the pass with their alleged links, in entry order
     entries: Vec<(Cid, &'a Entry)>,
     /// the number of entries the pass validated
@@ -293,9 +298,11 @@ struct VerifyIter<'a> {
     appended: Option<usize>,
     /// the record the pass threads across the entries
     record: OneTimePairs,
+    /// the factory the pass builds each run's provider from
+    factory: F,
 }
 
-impl<'a> Iterator for VerifyIter<'a> {
+impl<'a, F: ProviderFactory> Iterator for VerifyIter<'a, F> {
     type Item = Result<ReportedEntry, crate::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -316,7 +323,7 @@ impl<'a> Iterator for VerifyIter<'a> {
     }
 }
 
-impl<'a> VerifyIter<'a> {
+impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
     /// the fail-closed validation of one entry, in specification order
     fn validate(
         &mut self,
@@ -414,6 +421,7 @@ impl<'a> VerifyIter<'a> {
             &self.governing,
             &seed,
             &record_seed,
+            &self.factory,
         )?;
 
         // the replay state applies the ops of the validated entry, and
@@ -442,15 +450,15 @@ impl<'a> VerifyIter<'a> {
 
     /// resolve the schedule of the decision rule and run it
     ///
-    /// The resolution fixes the entry-authorization run and the
-    /// possession targets, whose positions the rule places in entry
-    /// order, and emits the op and binding run schedule that
-    /// [`Self::run_scheduled`] runs in the order the schedule carries.
-    /// The schedule is canonical by construction: `required_runs` sorts
-    /// it by proof name, and the governing list ascends by path, the
-    /// order `LockBinding::canonical` and the entry decoder enforce, so
-    /// the schedule order, the report order, and the decision stand on
-    /// the canonical forms alone.
+    /// The resolution fixes the entry-authorization run, and the op and
+    /// binding run schedule that [`Self::run_scheduled`] runs in the
+    /// order the schedule carries. The schedule is canonical by
+    /// construction: `required_runs` orders it over the op targets in
+    /// entry order, the binding changes in list order, and per target
+    /// the covering bindings root first, and the governing list ascends
+    /// by path, the order `LockBinding::canonical` and the entry decoder
+    /// enforce, so the schedule order, the report order, and the
+    /// decision stand on the canonical forms alone.
     fn run_entry(
         entry: &'a Entry,
         committed: &Kvp,
@@ -458,42 +466,48 @@ impl<'a> VerifyIter<'a> {
         governing: &[LockBinding],
         seed: &OneTimePairs,
         record_seed: &OneTimePairs,
+        factory: &F,
     ) -> Result<EntryRun, crate::Error> {
+        // the governing list the runs index into: a genesis entry
+        // governs itself, so its runs index the binding list it stages
+        // beside the schedule
+        let resolved = crate::proposal::schedule_governing(entry, governing);
         // the resolved runs of the entry over the governing list
         let runs = crate::proposal::resolve_runs(entry, governing)?;
         Self::run_scheduled(
             entry,
             committed,
             proposed,
-            governing,
+            resolved,
             seed,
             record_seed,
             &runs.authorization,
-            &runs.possessions,
             &runs.bindings,
+            factory,
         )
     }
 
     /// run the locks of one entry over one resolved schedule
     ///
-    /// The entry-authorization run goes first, then the possession check
-    /// of every key-publishing op, then the op and binding runs in the
-    /// schedule order the caller passes, and the exact-proofs rule
-    /// closes. One provider run serves one run, and the ledger threads
+    /// The entry-authorization run goes first, then the op and binding
+    /// runs in the schedule order the caller passes: the op targets in
+    /// op order, then the binding changes in their list order, and per
+    /// target the covering bindings root first, then by binding
+    /// position. The first failed run rejects the entry with the run
+    /// name. One provider run serves one run, and the ledger threads
     /// across them, so a leaf position one run consumed rejects every
     /// later run of the same entry. The entry-authorization pass carries
     /// the detail of the check that passed; the other runs are count-only
     /// and carry their passes in the report.
     ///
-    /// The order-independence of the decision holds by construction, and
-    /// the schedule is the only part of the evaluation whose order
-    /// varies. Every run reads the state and the bindings the entry
-    /// replaces, whose bytes are fixed before any run opens, and no run
-    /// writes them. The schedule itself is a pure function of the
-    /// entry and the governing list, and the governing list carries the
-    /// canonical ascending binding order the lock binding constructor and
-    /// the decoder enforce, so the only order the caller may permute is
-    /// the run order. The one-time ledger, whose record threads across
+    /// The schedule is the only part of the evaluation whose order a
+    /// caller may choose, and the choice is canonical: every run reads
+    /// the state and the bindings the entry replaces, whose bytes are
+    /// fixed before any run opens, and no run writes them. The schedule
+    /// itself is a pure function of the entry and the governing list,
+    /// and the governing list carries the canonical ascending binding
+    /// order the lock binding constructor and the decoder enforce. The
+    /// one-time ledger, whose record threads across
     /// the runs per entry, cannot flip a decision: it grows its consumed
     /// sets and no run reads it except to consult the leaf positions the
     /// seed and the earlier runs consumed, so a decision flip would need
@@ -505,7 +519,11 @@ impl<'a> VerifyIter<'a> {
     /// failing run differs and the decision does not.
     ///
     /// The governing list is the locks list of the previous entry, and a
-    /// genesis entry runs over the genesis lock of its VLAD alone.
+    /// genesis entry governs itself: its schedule runs over the binding
+    /// list the entry stages, whose binding at `/` is the genesis lock
+    /// of its VLAD. The caller resolves the list through
+    /// [`crate::proposal::schedule_governing`], so the schedule and the
+    /// runs index the same bindings.
     fn run_scheduled(
         entry: &'a Entry,
         committed: &Kvp,
@@ -514,20 +532,32 @@ impl<'a> VerifyIter<'a> {
         seed: &OneTimePairs,
         record_seed: &OneTimePairs,
         authorization: &crate::proposal::RunAuthority,
-        possessions: &[usize],
         schedule: &[crate::proposal::RequiredRun],
+        factory: &F,
     ) -> Result<EntryRun, crate::Error> {
+        // the proof cap rejects a schedule above the cap of the named
+        // proof counts before the first run: one proof per scheduled
+        // run, plus the entry authorization
+        let required = schedule.len().checked_add(1);
+        match required {
+            Some(count) if count > MAX_PROOFS_PER_ENTRY => {
+                return Err(EntryError::TooManyProofs(count, MAX_PROOFS_PER_ENTRY).into());
+            }
+            None => {
+                return Err(EntryError::TooManyProofs(usize::MAX, MAX_PROOFS_PER_ENTRY).into());
+            }
+            Some(_) => {}
+        }
         // the schedule is the sole authority for the order of the op and
-        // binding runs of the target: the run order varies with the
-        // schedule alone, and the entry-authorization run and the
-        // possession checks run in the entry order the rule fixes
+        // binding runs of the target, and the entry-authorization run
+        // goes first
         let mut ledger = seed.clone();
 
         // the entry-authorization run, whose pass must carry the detail
         // of the check that passed
         let pass = match authorization {
             crate::proposal::RunAuthority::Authorization(lock) => {
-                let provider = run_provider(*lock.purpose(), &ledger);
+                let provider = factory.for_run(*lock.purpose(), &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::EntryContext::new(
                     &mut stack,
@@ -539,14 +569,16 @@ impl<'a> VerifyIter<'a> {
                     multi_transcript::TranscriptRole::Verifier,
                     None,
                 )
-                .map_err(run_failed(entry))?
+                .map_err(|error| run_failed(entry, "the entry-authorization run", &error))?
                 .evaluate();
-                ledger = provider.consumed_snapshot();
+                ledger = F::consumed(&provider);
                 let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
-                authorization_pass(pass, entry)?
+                let pass = authorization_pass(pass, entry)?;
+                recovery_rotation_rule(committed, &pass, entry)?;
+                pass
             }
             crate::proposal::RunAuthority::Genesis(lock, vlad_multisig) => {
-                let provider = run_provider(Purpose::EventAuthorization, &ledger);
+                let provider = factory.for_run(Purpose::EventAuthorization, &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::GenesisContext::new(
                     &mut stack,
@@ -559,104 +591,29 @@ impl<'a> VerifyIter<'a> {
                     multi_transcript::TranscriptRole::Verifier,
                     None,
                 )
-                .map_err(run_failed(entry))?
+                .map_err(|error| run_failed(entry, "the entry-authorization run", &error))?
                 .evaluate();
-                ledger = provider.consumed_snapshot();
+                ledger = F::consumed(&provider);
                 let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
-                authorization_pass(pass, entry)?
+                let pass = authorization_pass(pass, entry)?;
+                recovery_rotation_rule(committed, &pass, entry)?;
+                pass
             }
         };
 
-        // the possession check of every key-publishing op, over the
-        // challenge the body and the op index derive. The check runs a
-        // provider of the key-publication purpose, like the publication
-        // proofs of the old wire ran
-        let body = entry.encode_body();
-        for index in possessions {
-            let name = ProofName::op_possession(*index);
-            let Some(proof) = entry.proof(&name) else {
-                return Err(LogError::VerifyFailed {
-                    msg: format!("the entry carries no possession proof {name}"),
-                    seqno: Some(entry.seqno().as_u64()),
-                    entry_link: Some(entry.address().clone()),
-                }
-                .into());
-            };
-            let Some(op) = entry.ops().get(*index) else {
-                return Err(LogError::VerifyFailed {
-                    msg: format!("the possession proof {name} names an op the entry carries not"),
-                    seqno: Some(entry.seqno().as_u64()),
-                    entry_link: Some(entry.address().clone()),
-                }
-                .into());
-            };
-            let public = match op {
-                crate::op::Op::Update(_, value) => {
-                    match value {
-                        crate::value::Value::Data(bytes) => bytes,
-                        other => {
-                            return Err(LogError::VerifyFailed {
-                            msg: format!("the possession proof {name} names an op whose value is {other:?}"),
-                            seqno: Some(entry.seqno().as_u64()),
-                            entry_link: Some(entry.address().clone()),
-                        }
-                        .into());
-                        }
-                    }
-                }
-                crate::op::Op::Delete(_) => {
-                    return Err(LogError::VerifyFailed {
-                        msg: format!("the possession proof {name} names one delete op"),
-                        seqno: Some(entry.seqno().as_u64()),
-                        entry_link: Some(entry.address().clone()),
-                    }
-                    .into());
-                }
-            };
-            let key = crate::serde::decode_multikey(public.as_slice()).map_err(|_| {
-                LogError::VerifyFailed {
-                    msg: format!(
-                        "the possession proof {name} names an op whose key does not parse"
-                    ),
-                    seqno: Some(entry.seqno().as_u64()),
-                    entry_link: Some(entry.address().clone()),
-                }
-            })?;
-            let challenge = crate::provider::possession_challenge(&body, *index)?;
-            let provider = run_provider(Purpose::KeyPublication, &ledger);
-            let check = provider
-                .check_possession(
-                    crate::provider::POSSESSION_CONTEXT,
-                    proof,
-                    &challenge,
-                    &Vec::from(&key),
-                )
-                .map_err(|error| LogError::VerifyFailed {
-                    msg: format!("the possession check of op {index} could not run: {error}"),
-                    seqno: Some(entry.seqno().as_u64()),
-                    entry_link: Some(entry.address().clone()),
-                })?;
-            ledger = provider.consumed_snapshot();
-            if !check.passed() {
-                return Err(LogError::VerifyFailed {
-                    msg: format!("the possession proof of op {index} rejected"),
-                    seqno: Some(entry.seqno().as_u64()),
-                    entry_link: Some(entry.address().clone()),
-                }
-                .into());
-            }
-        }
-
         // the op and binding runs of the governing bindings, one run per
-        // target, in the schedule order the caller passes. A run that
-        // ends without a success rejects the entry, and every passing
-        // run carries its record in the report
+        // target, in the schedule order the caller passes: the
+        // publication runs of the binding at /keys prove the possession
+        // of the keys the entry publishes, through the lock's own
+        // program. A run that ends without a success rejects the entry,
+        // and every passing run carries its record in the report
         let mut reported: Vec<(&str, usize, ReportedRun)> = Vec::with_capacity(schedule.len());
         for run in schedule {
             let lock = governing[run.binding].lock();
-            let provider = run_provider(*lock.purpose(), &ledger);
+            let provider = factory.for_run(*lock.purpose(), &ledger);
             let mut stack = multi_proof::Stack::new();
             let op = run.op.and_then(|index| entry.ops().get(index));
+            let seat = run.seat(governing, entry.locks());
             let outcome = crate::context::BindingContext::new(
                 &mut stack,
                 committed,
@@ -665,13 +622,14 @@ impl<'a> VerifyIter<'a> {
                 lock,
                 run.name.clone(),
                 op,
+                seat,
                 &provider,
                 multi_transcript::TranscriptRole::Verifier,
                 None,
             )
-            .map_err(run_failed(entry))?
+            .map_err(|error| run_failed(entry, format!("the binding run {}", run.name), &error))?
             .evaluate();
-            ledger = provider.consumed_snapshot();
+            ledger = F::consumed(&provider);
             let pass = run_pass_of(outcome, format!("the binding run {}", run.name), entry)?;
             let Some(pass) = pass else {
                 return Err(LogError::VerifyFailed {
@@ -781,26 +739,222 @@ fn authorization_pass(pass: Option<Pass>, entry: &Entry) -> Result<Pass, crate::
     Ok(pass)
 }
 
-/// one provider for one lock run, seeded on the threaded ledger
-fn run_provider(purpose: Purpose, seed: &OneTimePairs) -> PlogProvider {
-    PlogProvider::new(purpose, Vec::new()).with_seed(seed)
+/// the reserved path of the standing recovery key the rotation rule reads
+const RECOVERY_KEY_PATH: &str = "/keys/recovery";
+
+/// the reserved path of the standing primary key the rotation rule reads
+const PRIMARY_KEY_PATH: &str = "/keys/primary";
+
+/// the public key codec of the ceremony suite the rotation rule holds
+/// every fresh recovery key to
+///
+/// The suite mapping follows the ceremony: in the standard build the
+/// ceremony mints its standing keys over the BLAKE3-512 pair codec,
+/// whose public form is the codec the derived public key carries, and
+/// the `fips` build mints the SHA-2-512 row, so the rule's mapping runs
+/// the same feature switch the ceremony keys and the suite constant
+/// run.
+#[cfg(not(feature = "fips"))]
+const SUITE_PUBLIC_KEY_CODEC: Codec = Codec::LamportMerkleBlake3512Pub;
+
+/// the public key codec of the ceremony suite in the `fips` build: the
+/// public form of the SHA-2-512 pair codec the ceremony mints over
+#[cfg(feature = "fips")]
+const SUITE_PUBLIC_KEY_CODEC: Codec = Codec::LamportMerkleSha2512Pub;
+
+/// the rotation rule of a recovery-authorized entry
+///
+/// The entry whose entry-authorization pass speaks for the committed
+/// recovery key re-opens the log through the tier the shares back: the
+/// recovery rule binds that pass to fresh key management, so an entry
+/// the tier authorizes must publish a new recovery key and a new
+/// primary key, whose possession proofs ride the entry's
+/// key-publication runs. The fresh keys republish the reserved paths,
+/// and a published value that carries no change to the path rejects
+/// like an entry that republishes nothing: the shares the tier spends
+/// buy the fresh standing set, never a second pass over the standing
+/// one.
+///
+/// The fresh recovery key of the rotation must decode as one multikey.
+/// The committed recovery key names the tier the shares serve: a key of
+/// the ceremony suite carries the threshold split the holders hold, so
+/// its fresh replacement must name the same public codec, the codec
+/// whose leaf-one state the threshold split rides, and a standing key
+/// outside the ceremony suite carries no threshold tier, so its fresh
+/// replacement needs the multikey decode alone. A published value that
+/// is no multikey, or a ceremony replacement in another codec, is no
+/// fresh recovery key and rejects: the append never commits a recovery
+/// key the next round, whatever it rides, cannot serve. A committed
+/// recovery key that decodes as no multikey rejects closed, for the
+/// rule reads no tier shape it cannot name.
+///
+/// The rule fails closed on its own preconditions. A pass with no check
+/// detail is the pass that names no passing check: no check spoke for
+/// the committed recovery key, and the entry rejects instead of
+/// skipping the rule, because the replay may not admit a recovery pass
+/// whose key the rule cannot read.
+///
+/// The schedule the append runs and the schedule the fork resolution
+/// runs share one rule: both run the entry-authorization pass through
+/// this rule, so a candidate the tier authorizes plays by it in either
+/// walk.
+///
+/// An entry whose passing check speaks for any other key — the primary
+/// key, or the ephemeral key of a genesis entry — carries no rule, and
+/// no committed recovery key carries one.
+///
+/// # Errors
+///
+/// Reports [`LogError::RecoveryWithoutRotation`] when the passing check
+/// spoke for the committed recovery key and the entry publishes no
+/// fresh value for each of the two standing paths, a fresh recovery key
+/// that fails the multikey decode, a fresh recovery key whose codec is
+/// outside the ceremony suite over a ceremony-tier standing key, or a
+/// pass with no check detail. The decode failure and the codec
+/// mismatch share the rejection: the rule reports every no-rotation
+/// shape as one rejection. It reports [`LogError::VerifyFailed`]
+/// when a standing path constant no longer parses, which is the
+/// internal failure the rule cannot recover from and rejects closed on.
+fn recovery_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<(), crate::Error> {
+    let without_rotation = || LogError::RecoveryWithoutRotation {
+        seqno: Some(entry.seqno().as_u64()),
+        entry_link: Some(entry.address().clone()),
+    };
+    // the reserved paths of the standing keys parse under the log's own
+    // key rules. The paths are crate constants whose parse cannot fail,
+    // and the branch is the rule's last line of defense: a parse that
+    // stopped would leave the rule unable to read the standing keys, so
+    // the entry rejects on the internal rejection instead of skipping
+    // the rule
+    let (Ok(recovery), Ok(primary)) = (
+        Key::try_from(RECOVERY_KEY_PATH),
+        Key::try_from(PRIMARY_KEY_PATH),
+    ) else {
+        return Err(LogError::VerifyFailed {
+            msg: "the standing recovery and primary key paths no longer parse as key paths"
+                .to_string(),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into());
+    };
+    // a pass with no detail names no check that passed, so it speaks for
+    // no recovery key: the entry rejects closed instead of skipping the
+    // rule, and the semantic choice is that a detail-less pass is no
+    // recovery authorization, never a pass the rule walks past. The
+    // authorization gate rejects a detail-less pass before this rule
+    // runs, so the branch carries the fail-closed defense the rule owns
+    // alone
+    let Some(detail) = pass.detail.as_ref() else {
+        return Err(without_rotation().into());
+    };
+    // the committed recovery key the passing check spoke for
+    let Some(old_recovery) = committed_value(committed, &recovery) else {
+        return Ok(());
+    };
+    if detail.key != old_recovery {
+        return Ok(());
+    }
+    // the published recovery key of the entry: the last update op at the
+    // path, whose data value must be a fresh key of the suite's public
+    // codec
+    let (new_recovery, new_primary) = published_keys(entry, &recovery, &primary);
+    let Some(new_recovery) = new_recovery else {
+        return Err(without_rotation().into());
+    };
+    if new_recovery == old_recovery {
+        return Err(without_rotation().into());
+    }
+    // the committed recovery key names the tier the shares serve: a
+    // key of the ceremony suite carries the threshold split the holders
+    // hold, so its fresh replacement must carry the same public codec
+    // and admit a fresh split of the same shape, and a standing key
+    // outside the ceremony suite carries no threshold tier, so its
+    // fresh replacement needs the multikey decode alone. Both branches
+    // reject: a published value that decodes as no multikey is no
+    // recovery key in either flow, and a ceremony replacement in
+    // another codec leaves the shares a tier their next split cannot
+    // ride
+    match crate::serde::decode_multikey(&old_recovery) {
+        Ok(committed) if committed.codec() == SUITE_PUBLIC_KEY_CODEC => {
+            match crate::serde::decode_multikey(new_recovery.as_slice()) {
+                Ok(published) if published.codec() == SUITE_PUBLIC_KEY_CODEC => {}
+                _ => return Err(without_rotation().into()),
+            }
+        }
+        Ok(_) => {
+            if crate::serde::decode_multikey(new_recovery.as_slice()).is_err() {
+                return Err(without_rotation().into());
+            }
+        }
+        Err(_) => return Err(without_rotation().into()),
+    }
+    let Some(new_primary) = new_primary else {
+        return Err(without_rotation().into());
+    };
+    // the published primary key of the entry: fresh against the
+    // committed value, whose absence leaves the publication free
+    if committed_value(committed, &primary).is_some_and(|old| new_primary == old) {
+        return Err(without_rotation().into());
+    }
+    Ok(())
+}
+
+/// the data bytes of one key value of the committed state, if it reads
+fn committed_value(committed: &Kvp, path: &Key) -> Option<Vec<u8>> {
+    match committed.get_value(path) {
+        Some(Value::Data(bytes)) => Some(bytes.clone()),
+        _ => None,
+    }
+}
+
+/// the last published data values of the two standing paths of one entry
+///
+/// The ops of the entry carry the publications in order, and the last
+/// update op at a path is the published value the entry leaves.
+fn published_keys(
+    entry: &Entry,
+    recovery: &Key,
+    primary: &Key,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let mut rotated_recovery = None;
+    let mut rotated_primary = None;
+    for op in entry.ops() {
+        if let Op::Update(path, Value::Data(bytes)) = op {
+            if path == recovery {
+                rotated_recovery = Some(bytes.clone());
+            } else if path == primary {
+                rotated_primary = Some(bytes.clone());
+            }
+        }
+    }
+    (rotated_recovery, rotated_primary)
 }
 
 /// the run-failure wrap of one context construction
 ///
+/// The message carries the run name, so a run that cannot start stops
+/// the entry with the run name in the error, the way a failed run does.
 /// A construction rejection maps into
 /// [`LogError::VerifyFailed`], because the construction carries only
 /// the run-independent rejections the caller stack and the hash codec
 /// name, and one pass run owns an empty stack.
-fn run_failed(entry: &Entry) -> impl Fn(crate::context::EvalError) -> crate::Error + '_ {
-    move |error| {
-        LogError::VerifyFailed {
-            msg: format!("the lock run could not start: {error}"),
-            seqno: Some(entry.seqno().as_u64()),
-            entry_link: Some(entry.address().clone()),
-        }
-        .into()
+///
+/// # Errors
+///
+/// Always reports [`LogError::VerifyFailed`] over the construction
+/// error the run start reported.
+fn run_failed(
+    entry: &Entry,
+    run: impl AsRef<str>,
+    error: &crate::context::EvalError,
+) -> crate::Error {
+    LogError::VerifyFailed {
+        msg: format!("{} could not start: {error}", run.as_ref()),
+        seqno: Some(entry.seqno().as_u64()),
+        entry_link: Some(entry.address().clone()),
     }
+    .into()
 }
 
 /// the pass of one verifier run
@@ -942,7 +1096,7 @@ struct ForkState {
 ///
 /// Reports the first replay failure of the prefix.
 fn fork_state(log: &Log, seqno: u64) -> Result<ForkState, crate::Error> {
-    let mut pass = build_pass(log, None, None);
+    let mut pass = build_pass(log, None, None, PlogProviders);
     let position = pass
         .entries
         .partition_point(|(_, entry)| entry.seqno().as_u64() < seqno);
@@ -1056,6 +1210,7 @@ fn validate_fork_candidate(
         &governing,
         &fork.seed,
         &fork.seed,
+        &PlogProviders,
     )?;
     let EntryRun {
         pass,
@@ -1113,11 +1268,12 @@ fn pass_entries(log: &Log) -> Vec<(Cid, &Entry)> {
 /// sequence numbers keep the ascending link order of the map and every
 /// sequence-number competition rejects in the continuity checks before
 /// any run reads it.
-fn build_pass<'a>(
+fn build_pass<'a, F: ProviderFactory>(
     log: &'a Log,
     committed_seed: Option<&OneTimePairs>,
     appended: Option<&Entry>,
-) -> VerifyIter<'a> {
+    factory: F,
+) -> VerifyIter<'a, F> {
     let entries = pass_entries(log);
     let appended = appended.and_then(|appended| {
         entries
@@ -1135,6 +1291,7 @@ fn build_pass<'a>(
         committed_seed: committed_seed.cloned(),
         appended,
         record: OneTimePairs::new(),
+        factory,
     }
 }
 
@@ -1158,7 +1315,29 @@ impl Log {
     /// ops leave, and the one-time positions the entry's runs consumed.
     /// The first failure ends the pass.
     pub fn verify(&self) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + '_ {
-        build_pass(self, None, None)
+        self.verify_with(PlogProviders)
+    }
+
+    /// verify every entry of the log over a caller's provider factory
+    ///
+    /// The pass replays exactly as [`Log::verify`] does, except that
+    /// every run's provider comes from `factory`: one provider per run
+    /// built by [`ProviderFactory::for_run`] over the run's purpose and
+    /// the threaded ledger, and one
+    /// [`ProviderFactory::consumed`] snapshot per run back into the
+    /// ledger. A provider whose check verdicts carry pass detail serves
+    /// the pass fully; a provider the caller owns serves its own schemes
+    /// under the wire the log fixes.
+    ///
+    /// The factory moves into the pass, so the caller passes an owned
+    /// factory or a reference to one it holds: a reference type
+    /// implements [`ProviderFactory`] through the blanket reference
+    /// implementation.
+    pub fn verify_with<F: ProviderFactory>(
+        &self,
+        factory: F,
+    ) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + use<'_, F> {
+        build_pass(self, None, None, factory)
     }
 
     /// try to add one entry to the log
@@ -1180,6 +1359,31 @@ impl Log {
     /// record, the replay failure of the log, and the gate rejections of
     /// [`crate::proposal::gate`].
     pub fn try_append(&mut self, entry: &Entry) -> Result<(), crate::Error> {
+        self.try_append_with(entry, PlogProviders)
+    }
+
+    /// try to add one entry to the log over a caller's provider factory
+    ///
+    /// The append re-verifies the whole log exactly as
+    /// [`Log::try_append`] does, except that every run's provider comes
+    /// from `factory`: the replay seeds the appended entry's runs from
+    /// the threaded ledger and the site's committed record, the runs
+    /// build their providers through [`ProviderFactory::for_run`], and
+    /// the structural acceptance gate runs once more over the committed
+    /// state the entry lands on. The entry, the head link, and the grown
+    /// one-time record commit only after every step passes, so a
+    /// rejected append leaves the log unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Reports the same rejections [`Log::try_append`] reports, with the
+    /// provider calls the replay makes answered by the factory's
+    /// provider.
+    pub fn try_append_with<F: ProviderFactory>(
+        &mut self,
+        entry: &Entry,
+        factory: F,
+    ) -> Result<(), crate::Error> {
         // the log plays only its own current entry version
         if entry.version() != Version::CURRENT {
             return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
@@ -1194,7 +1398,8 @@ impl Log {
         let link = entry.address().clone();
         let mut pending = self.clone();
         pending.entries.insert(link.clone(), entry.clone());
-        let (mut record, committed_state) = replay(&pending, Some(&committed_seed), entry)?;
+        let (mut record, committed_state) =
+            replay(&pending, Some(&committed_seed), entry, factory)?;
 
         // the gate re-checks the structural duties over the state the
         // entry lands on: the well-formed log plays by them
@@ -1418,12 +1623,13 @@ impl Log {
 /// # Errors
 ///
 /// Reports the first replay failure of the log.
-fn replay(
+fn replay<F: ProviderFactory>(
     log: &Log,
     committed_seed: Option<&OneTimePairs>,
     appended: &Entry,
+    factory: F,
 ) -> Result<(OneTimePairs, Kvp), crate::Error> {
-    let mut pass = build_pass(log, committed_seed, Some(appended));
+    let mut pass = build_pass(log, committed_seed, Some(appended), factory);
     let appended_index = pass.appended;
     let mut state_before: Option<Kvp> = None;
     let mut previous_state: Option<Kvp> = None;
@@ -1575,22 +1781,26 @@ mod tests {
         assert_eq!(Builder::new().version, Version::CURRENT);
     }
 
-    /// the target runs of one pass decide and report identically in
-    /// every schedule order
+    /// the schedule the resolver fixes over one real entry
     ///
-    /// The schedule of the op and binding runs is the part of the
-    /// evaluation whose order varies, so the test builds one real entry
-    /// over a governing list that carries the root binding and one
-    /// delegate binding above two op targets. The decision rule runs the
-    /// two op targets' runs and one binding-change run of the delegate
-    /// binding, whose proofs the build carries like any other entry, and
-    /// the drive runs the schedule in the canonical order and in the
-    /// reverse order. The decision and the report ride both orders
-    /// identically, in the canonical report order. The delegate lock's
-    /// check binds the run's own proof over the challenge the entry body
-    /// squeezes, whose bytes the build and the verify squeeze alike.
+    /// The schedule of the op and binding runs is the order the rule
+    /// fixes: the op targets in op order, then the binding changes in
+    /// their list order, and the unchanged bindings the new list
+    /// re-carries run not. The test builds one real entry over a
+    /// governing list that carries the root binding and one delegate
+    /// binding above two op targets, re-carries the list unchanged, and
+    /// the drive runs the schedule the resolver fixes. The delegate
+    /// lock's check binds the run's own proof over the challenge the
+    /// entry body squeezes, whose bytes the build and the verify squeeze
+    /// alike.
+    ///
+    /// The `pqc` profile runs this schedule nowhere: the profile's VLAD
+    /// gate admits only the one-time depth-one merkle-Lamport key rows,
+    /// whose leaves the two-lock schedule cannot carry, so the stateless
+    /// ML-DSA fixture drives the pass outside that profile.
+    #[cfg(not(feature = "pqc"))]
     #[test]
-    fn test_the_pass_rides_any_schedule_order() {
+    fn test_the_pass_rides_the_schedule_the_rule_fixes() {
         use std::collections::BTreeMap;
 
         use crate::engine::LockInstruction;
@@ -1600,7 +1810,7 @@ mod tests {
         use crate::pairs::Kvp;
         use crate::proof::{Family, Purpose};
         use crate::proposal;
-        use crate::provider::PlogProvider;
+        use crate::provider::{PlogProvider, PlogProviders};
         use crate::types::SeqNo;
         use crate::value::Value;
         use multi_codec::Codec;
@@ -1745,6 +1955,7 @@ mod tests {
             change_signers: BTreeMap::from([(1, public.clone())]),
             authorization_lock: governing[0].lock().clone(),
             authorization_signer: public.clone(),
+            entry_proof: None,
             genesis: false,
         };
         let provider = PlogProvider::new(Purpose::EventAuthorization, vec![primary]);
@@ -1756,8 +1967,9 @@ mod tests {
             .expect("the entry builds");
         drop(provider);
 
-        // the schedule the resolver fixes, and the two orders the drive
-        // runs
+        // the schedule the resolver fixes: the two op targets' runs, in
+        // op order, and no run for the unchanged re-carry of the
+        // delegate binding
         let runs = proposal::resolve_runs(&entry, &governing).expect("the schedule resolves");
         assert!(
             matches!(
@@ -1771,13 +1983,11 @@ mod tests {
                 .iter()
                 .map(|run| run.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["bind/1/lock/1", "op/0/lock/1", "op/1/lock/1"],
-            "one run per op target and per binding-change target",
+            vec!["op/0/lock/1", "op/1/lock/1"],
+            "one run per op target, in op order, and no run for the unchanged re-carry",
         );
-        let mut reversed = runs.bindings.clone();
-        reversed.reverse();
         let seeds = crate::pairs::OneTimePairs::new();
-        let canonical = super::VerifyIter::run_scheduled(
+        let driven = super::VerifyIter::run_scheduled(
             &entry,
             &committed,
             &proposed,
@@ -1785,41 +1995,21 @@ mod tests {
             &seeds,
             &seeds,
             &runs.authorization,
-            &runs.possessions,
             &runs.bindings,
+            &PlogProviders,
         )
-        .expect("the canonical order passes");
-        let reverse = super::VerifyIter::run_scheduled(
-            &entry,
-            &committed,
-            &proposed,
-            &governing,
-            &seeds,
-            &seeds,
-            &runs.authorization,
-            &runs.possessions,
-            &reversed,
-        )
-        .expect("the reverse order passes");
+        .expect("the schedule passes");
 
-        // the decision and the report ride both orders identically, and
-        // the report carries the canonical order: the targets in
-        // proof-name order, each target's runs from its deeper binding
+        // the report carries the runs the schedule fixes: each target's
+        // runs from its deeper binding up, and the targets in proof-name
+        // order
         assert_eq!(
-            canonical.pass, reverse.pass,
-            "the pass is free of the schedule order",
-        );
-        assert_eq!(
-            canonical.runs, reverse.runs,
-            "the report is free of the schedule order",
-        );
-        assert_eq!(
-            canonical
+            driven
                 .runs
                 .iter()
                 .map(|run| run.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["bind/1/lock/1", "op/0/lock/1", "op/1/lock/1"],
+            vec!["op/0/lock/1", "op/1/lock/1"],
             "the targets carry the proof-name order",
         );
     }

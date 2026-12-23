@@ -13,8 +13,9 @@
 mod common;
 
 use common::{
-    NullProvider, Site, append_site_entry, build_entry, data_op, delete_op, digest_of, links_of,
-    ml_dsa_key_of, next_seqno, public_bytes, site_lock, standing_inputs, value_op,
+    NullProvider, Site, append_entry_over, append_site_entry, build_entry, data_op, delete_op,
+    digest_of, links_of, ml_dsa_key_of, next_seqno, public_bytes, site_lock, standing_bindings,
+    standing_inputs, value_op,
 };
 use multi_cid::Cid;
 use multi_trait::EncodeInto as _;
@@ -86,7 +87,7 @@ fn the_pass_rejects_a_log_whose_genesis_is_stripped() {
     // one appended entry over the site's own state, and the genesis
     // link stripped: the first processed entry is no genesis, so the
     // pass refuses the replay
-    let bindings = vec![site.root_binding.clone()];
+    let bindings = standing_bindings(&site);
     let entry = append_site_entry(
         &mut site,
         &[value_op("/notes/hello", Value::Str(String::from("hello")))],
@@ -184,8 +185,8 @@ fn the_pass_rejects_an_entry_of_another_vlad() {
 fn a_multi_entry_log_appends_in_order_and_advances() {
     let mut site = Site::new();
     // the first entry replaces the primary key with a fresh key: the
-    // build carries the possession proof of the published key, and the
-    // entry proof rides the standing root lock over the site signer
+    // /keys binding run proves the possession of the published key, and
+    // the entry proof rides the standing root lock over the site signer
     let fresh = ml_dsa_key_of(33);
     let fresh_public = public_bytes(&fresh);
     // the signer admits the fresh key, so the build proves the
@@ -195,21 +196,21 @@ fn a_multi_entry_log_appends_in_order_and_advances() {
         data_op("/keys/primary", &fresh_public),
         value_op("/notes/hello", Value::Str(String::from("hello"))),
     ];
-    let bindings = vec![site.root_binding.clone()];
+    let bindings = vec![site.root_binding.clone(), site.keys_binding.clone()];
     let replaced = append_site_entry(
         &mut site,
         &ops,
         bindings,
         Vec::from([Some(fresh_public.clone())]),
     );
-    // the possession proof rides the op-indexed name, and the entry
+    // the possession proof rides the /keys run name, and the entry
     // proof rides the standing name
     assert!(replaced.proof(&ProofName::entry()).is_some());
-    assert!(replaced.proof(&ProofName::op_possession(0)).is_some());
+    assert!(replaced.proof(&ProofName::op_lock(0, 1)).is_some());
     assert_eq!(replaced.seqno(), SeqNo::new(1));
     // the site signer keeps the authorization over the constant root
     // lock, so the next entry signs through the same ring head
-    let second_bindings = vec![site.root_binding.clone()];
+    let second_bindings = vec![site.root_binding.clone(), site.keys_binding.clone()];
     let second = append_site_entry(
         &mut site,
         &[value_op("/notes/again", Value::Str(String::from("again")))],
@@ -250,6 +251,7 @@ fn the_entry_builder_rejects_an_unsupported_version() {
         governing,
         op_signers: Vec::new(),
         change_signers: BTreeMap::new(),
+        entry_proof: None,
         genesis: false,
     };
     let rejected = provenance_log::entry::Builder::new()
@@ -280,7 +282,7 @@ fn the_fork_model_rides_two_sites_and_plain_paths() {
             Value::Data(Vec::from(&digest_of(&child_public))),
         ),
     ];
-    let parent_bindings = vec![parent.root_binding.clone()];
+    let parent_bindings = standing_bindings(&parent);
     let _forked = append_site_entry(&mut parent, &ops, parent_bindings, Vec::new());
     let counts: Vec<CheckCount> = parent
         .log
@@ -319,10 +321,10 @@ fn the_child_records_its_parent_at_its_plain_path() {
     let parent = Site::new();
     let mut child = Site::new();
     let ops = vec![value_op("/parent", Value::Data(parent.vlad.encode_into()))];
-    let child_bindings = vec![child.root_binding.clone()];
+    let child_bindings = standing_bindings(&child);
     let entry = append_site_entry(&mut child, &ops, child_bindings, Vec::new());
     assert!(!entry.is_genesis());
-    assert_eq!(entry.locks().len(), 1);
+    assert_eq!(entry.locks().len(), 2);
     assert_eq!(
         entry.locks()[0].lock(),
         &child.root_lock,
@@ -351,20 +353,43 @@ fn an_entry_adding_a_secondary_binding_appends() {
     let delegate = site_lock(&public_bytes(site.signer.key()));
     let bindings = vec![
         site.root_binding.clone(),
+        site.keys_binding.clone(),
         LockBinding::new(
             "/notes/".try_into().expect("the branch path parses"),
             delegate,
         )
         .expect("the branch binds"),
     ];
-    let entry = append_site_entry(
-        &mut site,
-        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+    // the delegate binding installs with no run of its own: its seat
+    // covers the targets of the following entries, and this entry's own
+    // op rides the authorization of the standing root binding alone
+    let governing = standing_bindings(&site);
+    let inputs = BuildInputs {
+        authorization_lock: site.root_lock.clone(),
+        authorization_signer: site.signer.public(),
         bindings,
-        Vec::new(),
+        governing,
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
+        entry_proof: None,
+        genesis: false,
+    };
+    let entry = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[value_op("/notes/hello", Value::Str(String::from("hello")))],
+        &inputs,
+        &mut site.signer,
     );
-    assert_eq!(entry.locks().len(), 2);
+    assert_eq!(entry.locks().len(), 3);
     assert!(entry.proof(&ProofName::entry()).is_some());
+    let names: Vec<&str> = entry.proof_names().map(ProofName::as_str).collect();
+    assert_eq!(
+        names,
+        Vec::<&str>::from(["entry"]),
+        "the install rides the entry proof alone"
+    );
     let counts: Vec<CheckCount> = site
         .log
         .verify()
@@ -376,7 +401,7 @@ fn an_entry_adding_a_secondary_binding_appends() {
 #[test]
 fn the_links_follow_the_lipmaa_rule() {
     let mut site = Site::new();
-    let one_bindings = vec![site.root_binding.clone()];
+    let one_bindings = standing_bindings(&site);
     let _one = append_site_entry(
         &mut site,
         &[value_op("/notes/one", Value::Str(String::from("one")))],
@@ -394,7 +419,7 @@ fn the_links_follow_the_lipmaa_rule() {
     } else {
         Cid::null()
     };
-    let second_bindings = vec![site.root_binding.clone()];
+    let second_bindings = standing_bindings(&site);
     let second = append_site_entry(
         &mut site,
         &[value_op("/notes/two", Value::Str(String::from("two")))],
@@ -415,14 +440,14 @@ fn the_links_follow_the_lipmaa_rule() {
 #[test]
 fn a_delete_op_removes_one_value() {
     let mut site = Site::new();
-    let one_bindings = vec![site.root_binding.clone()];
+    let one_bindings = standing_bindings(&site);
     let _one = append_site_entry(
         &mut site,
         &[data_op("/notes/one", b"one")],
         one_bindings,
         Vec::new(),
     );
-    let del_bindings = vec![site.root_binding.clone()];
+    let del_bindings = standing_bindings(&site);
     let _removed = append_site_entry(
         &mut site,
         &[delete_op("/notes/one")],

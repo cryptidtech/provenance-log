@@ -15,23 +15,23 @@ use multi_codec::Codec;
 use provenance_log::proof::Purpose;
 use provenance_log::provider::allowlist;
 
+#[cfg(not(feature = "pqc"))]
 // >>> begin auto constant pq_codes
-
-const PQ_CODES: &str = "13636396,13636397,13636398,13636368,13636369,13636364,13636370,13636371,13636372,13636373,13636374,13636375,13636376,13636377,13636378,13636379,13636380,13636381,13636386,13636387,13636366,13636367,6804,6805,6806,6807,6808,6809,6810,6811,6812,6813,6814";
+const PQ_CODES: &str = "13636396,13636397,13636398,13636368,13636369,13636364,13636370,13636371,13636372,13636373,13636374,13636375,13636376,13636377,13636378,13636379,13636380,13636381,13636386,13636387,13636366,13636367,6804,6805,6806,6807,6808,6809,6810,6811,6812,6815,6813,6814";
 // <<< end auto constant pq_codes
 
+#[cfg(not(feature = "pqc"))]
 // >>> begin auto constant compat_codes
-
 const COMPAT_CODES: &str = "13636355,13636352,13636360,13636361,13636362,13636363";
 // <<< end auto constant compat_codes
 
+#[cfg(not(feature = "pqc"))]
 // >>> begin auto constant xeddsa_code
-
 const XEDDSA_CODE: &str = "13636402";
 // <<< end auto constant xeddsa_code
 
+#[cfg(not(feature = "pqc"))]
 // >>> begin auto constant kem_codes
-
 const KEM_CODES: &str =
     "4620,4621,4660,4663,4661,4664,4662,4668,4639,4647,4648,4649,4650,4656,4657,4675,4676";
 // <<< end auto constant kem_codes
@@ -71,6 +71,7 @@ pub fn auto_constants() -> Vec<(&'static str, String)> {
 }
 
 #[test]
+#[cfg(not(feature = "pqc"))]
 fn the_lists_bind_their_pinned_codec_numbers() {
     for (name, recomputed, pinned) in [
         ("pq_codes", codes(&list("pq")), PQ_CODES),
@@ -84,9 +85,14 @@ fn the_lists_bind_their_pinned_codec_numbers() {
 
 #[test]
 fn the_pq_list_authorizes_for_both_purposes() {
+    // the registration count of the build's post-quantum list
+    #[cfg(not(feature = "pqc"))]
+    const PQ_COUNT: usize = 34;
+    #[cfg(feature = "pqc")]
+    const PQ_COUNT: usize = 26;
     assert_eq!(
         list("pq").len(),
-        33,
+        PQ_COUNT,
         "the post-quantum list carries its registration count",
     );
     for codec in list("pq") {
@@ -104,6 +110,7 @@ fn the_pq_list_authorizes_for_both_purposes() {
 }
 
 #[test]
+#[cfg(not(feature = "pqc"))]
 fn the_compat_list_authorizes_only_under_the_feature() {
     assert_eq!(
         list("compat").len(),
@@ -128,6 +135,7 @@ fn the_compat_list_authorizes_only_under_the_feature() {
 }
 
 #[test]
+#[cfg(not(feature = "pqc"))]
 fn the_xeddsa_codec_is_key_publication_only() {
     let xeddsa = &list("xeddsa")[0];
     assert_eq!(
@@ -147,9 +155,15 @@ fn the_xeddsa_codec_is_key_publication_only() {
 
 #[test]
 fn the_kem_list_gates_the_encapsulation_alone() {
+    // the registration count of the build's KEM list, which the profile
+    // rebuilds without the four X25519 hybrid rows
+    #[cfg(not(feature = "pqc"))]
+    const KEM_COUNT: usize = 17;
+    #[cfg(feature = "pqc")]
+    const KEM_COUNT: usize = 13;
     assert_eq!(
         list("kem").len(),
-        17,
+        KEM_COUNT,
         "the KEM list carries its registration count",
     );
     for codec in list("kem") {

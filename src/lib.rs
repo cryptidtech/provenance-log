@@ -122,7 +122,7 @@ pub mod limits {
     pub const MAX_PROOF_SIZE: usize = 10 * 1024 * 1024;
 
     /// Maximum number of named proofs per entry
-    pub const MAX_PROOFS_PER_ENTRY: usize = 16;
+    pub const MAX_PROOFS_PER_ENTRY: usize = 256;
 
     /// Maximum key path length in characters
     pub const MAX_KEY_PATH_LENGTH: usize = 1024;
@@ -167,7 +167,10 @@ pub use error::{Error, GenesisError};
 /// The module's entry point mints the whole genesis set as one
 /// construction and validates it before anything returns.
 pub mod genesis;
-pub use genesis::{Genesis, SUITE as GENESIS_SUITE, record_recovery_share};
+pub use genesis::{
+    Genesis, SUITE as GENESIS_SUITE, combine_recovery_shares, record_recovery_share,
+    recovery_share_sign,
+};
 
 /// Key-path used in the Kvp
 pub mod key;
@@ -202,7 +205,7 @@ pub mod proof;
 
 /// The runtime crypto provider of the log and the container user
 pub mod provider;
-pub use provider::{PassDetail, PassDetailled};
+pub use provider::{PassDetail, PassDetailled, PlogProviders, ProviderFactory};
 
 /// Type-safe wrappers
 pub mod types;

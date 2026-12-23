@@ -27,12 +27,12 @@ fn build_stage(version: u64) -> Builder {
 
 #[test]
 fn the_version_constants_hold_one_supported_version() {
-    assert_eq!(Version::CURRENT.as_u64(), 6, "the current version is six");
+    assert_eq!(Version::CURRENT.as_u64(), 7, "the current version is seven");
     assert!(
         Version::CURRENT.is_supported(),
         "the current version supports",
     );
-    for rejected in [0_u64, 1, 2, 3, 4, 5, u64::from(u32::MAX)] {
+    for rejected in [0_u64, 1, 2, 3, 4, 5, 6, u64::from(u32::MAX)] {
         assert!(
             !Version::new(rejected).is_supported(),
             "the version {rejected} does not support",
@@ -119,7 +119,7 @@ fn the_entry_builder_gates_the_stage_version() {
     let committed = site.committed.clone();
     // every unsupported version rejects at the build, before any
     // prover run
-    for version in [0_u64, 1, 2, 3, 4, 5, u64::from(u32::MAX)] {
+    for version in [0_u64, 1, 2, 3, 4, 5, 6, u64::from(u32::MAX)] {
         let rejected = build_stage(version)
             .with_vlad(&site.vlad)
             .with_seqno(&SeqNo::FIRST)

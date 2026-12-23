@@ -26,14 +26,19 @@
 //!    grant. The check stays explicit in `check_binding_list`.
 //! 6. A grant is a lock whose verifier transcript carries at least one
 //!    signature, threshold, or possession check ([grant check](crate::lock::is_grant)).
-//! 7. An op that writes a public `Multikey` under `/keys/` needs the
-//!    possession proof `op/<i>/possession`, whose challenge the entry
-//!    body and the op index derive.
+//! 7. An op that writes a public `Multikey` under `/keys/` runs the
+//!    binding at `/keys` over the op, whose challenge the entry body,
+//!    the op index, and the published key derive, and the governing
+//!    list carries a standing `KeyPublication` binding at `/keys` when
+//!    one op publishes a key.
 //! 8. The removal of the binding at `/` rejects, and a replacement
 //!    follows rule 3.
 //! 9. The exact-proofs rule: `Entry.proofs` holds exactly the proof
 //!    names the runs of the entry require.
-//! 10. The order of the runs does not change the decision, and the
+//! 10. The runs follow one schedule: the op targets in entry order,
+//!     then the binding changes in their order, and per target the
+//!     covering bindings root first, then by binding position. The
+//!     first failed run rejects the entry with the run name, and the
 //!     verification report lists the results from the target to `/`.
 //!
 //! The [`gate`] is the structural pre-check of one proposed entry
@@ -74,20 +79,42 @@ pub(crate) struct RequiredRun {
     pub op: Option<usize>,
 }
 
+impl RequiredRun {
+    /// the path of the binding whose seat the run reads, and nothing on
+    /// an op target
+    ///
+    /// A binding-change run reads the committed key under the path of
+    /// the binding it changes, whose primary key the relative `key`
+    /// name binds, so the run proves the possession of the key the
+    /// binding holds before the entry applies.
+    #[must_use]
+    pub(crate) fn seat<'b>(
+        &self,
+        governing: &'b [LockBinding],
+        new: &'b [LockBinding],
+    ) -> Option<&'b Key> {
+        if let Some(added) = self.name.bind_index() {
+            return new.get(added).map(LockBinding::path);
+        }
+        if let Some(removed) = self.name.unbind_index() {
+            return governing.get(removed).map(LockBinding::path);
+        }
+        None
+    }
+}
+
 /// the lock runs of one entry
 ///
 /// The verification pass of the log runs one context of the interpreter
-/// over every run: the authorization run of the binding at `/`, every op
-/// and binding run of the governing bindings, and the direct possession
-/// check of every key-writing op.
+/// over every run: the authorization run of the binding at `/`, and the
+/// op and binding runs of the governing bindings, in the schedule order
+/// `required_runs` computes.
 pub(crate) struct Runs {
     /// the entry-authorization run of the entry
     pub authorization: RunAuthority,
-    /// the op and binding runs of the governing bindings, in ascending
-    /// proof-name order
+    /// the op and binding runs of the governing bindings, in schedule
+    /// order
     pub bindings: Vec<RequiredRun>,
-    /// the op positions of the possession proofs, in op order
-    pub possessions: Vec<usize>,
 }
 
 /// the entry-authorization lock an entry runs
@@ -146,8 +173,9 @@ pub(crate) fn in_collection(target: &Key, holder: &Key) -> bool {
 /// `/keys/`, and its path
 ///
 /// A key publication is an update op whose written value decodes as one
-/// public `Multikey` on a path under `/keys/`: the possession rule binds
-/// every such op, and the keys rule binds every other op under `/keys/`.
+/// public `Multikey` on a path under `/keys/`: the keys rule binds every
+/// such op to the standing branch binding at `/keys/`, and every other
+/// op under `/keys/` too.
 ///
 #[must_use]
 pub(crate) fn key_publication(op: &Op) -> Option<&Key> {
@@ -169,23 +197,17 @@ pub(crate) fn key_publication(op: &Op) -> Option<&Key> {
     Some(path)
 }
 
-/// the op positions of the possession proofs, in op order
-#[must_use]
-pub(crate) fn possession_targets(ops: &[Op]) -> Vec<usize> {
-    ops.iter()
-        .enumerate()
-        .filter_map(|(index, op)| key_publication(op).map(|_| index))
-        .collect()
-}
-
 /// whether one name path sits under the `/keys/` prefix
 ///
-/// The path `/keys` itself counts as under the prefix, and every path
-/// with the prefix counts, so the keys rule governs the whole tree.
+/// Every path with the prefix counts, so the keys rule and the binding
+/// at the branch `/keys/` govern the same tree, and a write at the
+/// branch name itself stays outside the governed tree. The prefix keeps
+/// every `Multikey` value inside the tree whose publication runs the
+/// possession of the published keys, so a `Multikey` at the branch name
+/// alone can never bypass the possession proof.
 #[must_use]
 fn under_keys_path(path: &Key) -> bool {
-    let name = path.as_str();
-    name == "/keys" || name.starts_with("/keys/")
+    path.as_str().starts_with("/keys/")
 }
 
 /// whether one key codec carries private key material
@@ -203,15 +225,20 @@ fn is_private_codec(codec: Codec) -> bool {
 /// An update whose value decodes as a `Multikey` must have its path
 /// under `/keys/`, and an update under `/keys/` must carry a public
 /// `Multikey` value. A delete under `/keys/` takes no value, and the
-/// rule binds no delete.
+/// rule binds no delete. When one op publishes a key, the governing
+/// list must carry one binding at the branch `/keys/` whose lock is the
+/// standing key-publication lock, so the entry's publication runs prove the
+/// possession of every key the entry publishes.
 ///
 /// # Errors
 ///
 /// Reports [`ProposalError::MultikeyOutsideKeysPath`],
-/// [`ProposalError::KeysPathNotMultikey`], and
-/// [`ProposalError::KeysPathPrivateKey`].
+/// [`ProposalError::KeysPathNotMultikey`],
+/// [`ProposalError::KeysPathPrivateKey`],
+/// [`ProposalError::MissingKeysBinding`], and
+/// [`ProposalError::KeysBindingNotStanding`].
 ///
-pub(crate) fn check_keys_rule(ops: &[Op]) -> Result<(), crate::Error> {
+pub(crate) fn check_keys_rule(ops: &[Op], governing: &[LockBinding]) -> Result<(), crate::Error> {
     for op in ops {
         let Op::Update(path, value) = op else {
             continue;
@@ -243,23 +270,38 @@ pub(crate) fn check_keys_rule(ops: &[Op]) -> Result<(), crate::Error> {
             }
         } else {
             // any multikey value, private or public, sits under /keys/,
-            // where the keys rule and the possession rule govern it
+            // where the keys rule and the binding at /keys govern it
             return Err(ProposalError::MultikeyOutsideKeysPath {
                 path: path.to_string(),
             }
             .into());
         }
     }
+    // one key publication needs the standing key-publication binding at
+    // the branch /keys/, whose run proves the possession of the
+    // published keys
+    let publishes = ops.iter().any(|op| key_publication(op).is_some());
+    if publishes {
+        let binding = governing
+            .iter()
+            .find(|binding| binding.path().as_str() == "/keys/")
+            .ok_or(ProposalError::MissingKeysBinding)?;
+        if binding.lock() != &*crate::transcripts::KEY_PUBLICATION_LOCK {
+            return Err(ProposalError::KeysBindingNotStanding.into());
+        }
+    }
     Ok(())
 }
 
-/// the required runs of one decision rule application
+/// the required runs of one decision rule application, in schedule order
 ///
-/// The runs, in ascending proof-name order: the run of governing binding
-/// `j` for every op target whose path the binding's path governs, the
-/// same for the added or replaced bindings of the new list, and the same
-/// for the removed bindings the new list carries not. The binding at `/`
-/// runs one time per entry, so every per-target run skips it.
+/// The schedule runs the op targets in op order, then the binding
+/// changes in list order: the added or replaced bindings of the new
+/// list, then the removed bindings of the governing list. Per target,
+/// the covering bindings order root first, then by binding position,
+/// and the binding at `/` runs one time per entry, so every per-target
+/// run skips it. A binding whose path and lock the governing list
+/// carries already is no binding change, and its run is not required.
 ///
 #[must_use]
 pub(crate) fn required_runs(
@@ -268,13 +310,10 @@ pub(crate) fn required_runs(
     new: &[LockBinding],
 ) -> Vec<RequiredRun> {
     let mut runs: Vec<RequiredRun> = Vec::new();
-    // one run per op target and per governing binding of its collection
+    // one run per op target and per covering governing binding, root
+    // first
     for (index, op) in ops.iter().enumerate() {
-        let path = op.path();
-        for (at, binding) in governing.iter().enumerate() {
-            if is_root_path(binding.path()) || !in_collection(path, binding.path()) {
-                continue;
-            }
+        for at in covering_bindings(op.path(), governing) {
             runs.push(RequiredRun {
                 name: ProofName::op_lock(index, at),
                 binding: at,
@@ -282,19 +321,15 @@ pub(crate) fn required_runs(
             });
         }
     }
-    // one run per added or replaced binding and per governing binding of
-    // its collection
+    // one run per added or replaced binding and per covering governing
+    // binding, root first. A binding the governing list carries with the
+    // same path and lock is no binding change
     for (added, binding) in new.iter().enumerate() {
         let path = binding.path();
-        if is_root_path(path) {
+        if is_root_path(path) || unchanged_in(governing, binding) {
             continue;
         }
-        for (at, governing_binding) in governing.iter().enumerate() {
-            if is_root_path(governing_binding.path())
-                || !in_collection(path, governing_binding.path())
-            {
-                continue;
-            }
+        for at in covering_bindings(path, governing) {
             runs.push(RequiredRun {
                 name: ProofName::bind_lock(added, at),
                 binding: at,
@@ -302,8 +337,8 @@ pub(crate) fn required_runs(
             });
         }
     }
-    // one run per removed binding and per governing binding of its
-    // collection
+    // one run per removed binding and per covering governing binding,
+    // root first
     for (removed, binding) in governing.iter().enumerate() {
         let path = binding.path();
         if is_root_path(path) {
@@ -312,12 +347,7 @@ pub(crate) fn required_runs(
         if new.iter().any(|standing| standing.path() == path) {
             continue;
         }
-        for (at, governing_binding) in governing.iter().enumerate() {
-            if is_root_path(governing_binding.path())
-                || !in_collection(path, governing_binding.path())
-            {
-                continue;
-            }
+        for at in covering_bindings(path, governing) {
             runs.push(RequiredRun {
                 name: ProofName::unbind_lock(removed, at),
                 binding: at,
@@ -325,8 +355,43 @@ pub(crate) fn required_runs(
             });
         }
     }
-    runs.sort_by(|one, other| one.name.cmp(&other.name));
     runs
+}
+
+/// the governing positions of the bindings that cover one target path
+///
+/// The covering set holds every non-root governing binding whose path
+/// governs the target, ordered root first, then by binding position.
+#[must_use]
+fn covering_bindings(target: &Key, governing: &[LockBinding]) -> Vec<usize> {
+    let mut covering: Vec<usize> = governing
+        .iter()
+        .enumerate()
+        .filter(|(_, binding)| {
+            !is_root_path(binding.path()) && in_collection(target, binding.path())
+        })
+        .map(|(at, _)| at)
+        .collect();
+    covering.sort_by_key(|&at| (path_depth(governing[at].path()), at));
+    covering
+}
+
+/// the segment count of one name path, for the root-first cover order
+#[must_use]
+fn path_depth(path: &Key) -> usize {
+    path.as_str()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .count()
+}
+
+/// whether the governing list carries one binding with the same path
+/// and lock
+#[must_use]
+fn unchanged_in(governing: &[LockBinding], binding: &LockBinding) -> bool {
+    governing
+        .iter()
+        .any(|standing| standing.path() == binding.path() && standing.lock() == binding.lock())
 }
 
 /// whether one path names the root of the namespace
@@ -412,11 +477,30 @@ pub(crate) fn check_collection_grants(
     Ok(())
 }
 
+/// the binding list the per-target runs of one entry run over
+///
+/// A genesis entry governs itself, so its schedule runs over the
+/// binding list the entry stages, and its publication runs prove the
+/// possession of the keys the entry publishes. Every other entry runs
+/// over the governing list the caller passes.
+#[must_use]
+pub(crate) fn schedule_governing<'b>(
+    entry: &'b Entry,
+    governing: &'b [LockBinding],
+) -> &'b [LockBinding] {
+    if entry.is_genesis() {
+        entry.locks()
+    } else {
+        governing
+    }
+}
+
 /// the exact-proofs rule of rule 9
 ///
 /// `Entry.proofs` holds exactly the proof names the decision rule
-/// requires: the `entry` run, the op and binding runs of the governing
-/// bindings, and the possession proof of every key-writing op.
+/// requires: the `entry` run, and the op and binding runs of the
+/// governing bindings, whose publication runs prove the possession of
+/// every key the entry writes through the binding at `/keys`.
 ///
 /// # Errors
 ///
@@ -428,12 +512,10 @@ pub(crate) fn check_exact_proofs(
     entry: &Entry,
     governing: &[LockBinding],
 ) -> Result<(), crate::Error> {
+    let governing = schedule_governing(entry, governing);
     let mut required = BTreeSet::new();
     for run in required_runs(entry.ops(), governing, entry.locks()) {
         required.insert(run.name);
-    }
-    for index in possession_targets(entry.ops()) {
-        required.insert(ProofName::op_possession(index));
     }
     required.insert(ProofName::entry());
     for name in entry.proof_names() {
@@ -459,7 +541,8 @@ pub(crate) fn check_exact_proofs(
 ///
 /// The authorization run is the lock of the governing binding at `/`, or
 /// the genesis lock of the VLAD on a genesis entry, and the binding runs
-/// and possession targets follow the rules above.
+/// follow the schedule of the rules above, over the governing list, or
+/// over the binding list the genesis entry stages.
 ///
 /// # Errors
 ///
@@ -506,8 +589,11 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
     };
     Ok(Runs {
         authorization,
-        bindings: required_runs(entry.ops(), governing, entry.locks()),
-        possessions: possession_targets(entry.ops()),
+        bindings: required_runs(
+            entry.ops(),
+            schedule_governing(entry, governing),
+            entry.locks(),
+        ),
     })
 }
 
@@ -539,7 +625,7 @@ pub fn gate(entry: &Entry, committed: &Kvp, governing: &[LockBinding]) -> Result
             seqno: Some(entry.seqno().as_u64()),
             entry_link: Some(entry.address().clone()),
         })?;
-    check_keys_rule(entry.ops())?;
+    check_keys_rule(entry.ops(), schedule_governing(entry, governing))?;
     let runs = resolve_runs(entry, governing)?;
     let genesis_lock = if entry.is_genesis() {
         match &runs.authorization {
@@ -665,9 +751,26 @@ mod tests {
         let ops = vec![update("/keys/delegated/one"), update("/data")];
         let new = vec![root, folder, binding("/keys/delegated", grant_lock())];
         let runs = required_runs(&ops, &governing, &new);
-        // the re-declared folder binding runs, and the names ascend
-        let expect = vec!["bind/1/lock/1", "bind/2/lock/1", "op/0/lock/1"];
+        // the re-declared folder binding is no binding change, so only
+        // the changed binding and the op run: the names follow the
+        // schedule order, op targets first
+        let expect = vec!["op/0/lock/1", "bind/2/lock/1"];
         assert_eq!(names(&runs), expect);
+        // the seat of the bind run is the changed binding path, and the
+        // op run reads no seat
+        let added = runs
+            .iter()
+            .find(|run| run.name.bind_index().is_some())
+            .expect("the added binding runs");
+        assert_eq!(
+            added.seat(&governing, &new).map(Key::as_str),
+            Some("/keys/delegated")
+        );
+        let op_run = runs
+            .iter()
+            .find(|run| run.op.is_some())
+            .expect("the op run");
+        assert!(op_run.seat(&governing, &new).is_none());
     }
 
     /// one run of the removed binding for the removal of a path, and no
@@ -726,24 +829,28 @@ mod tests {
     }
 
     /// the keys rule of the gate holds every multikey under /keys/ and
-    /// every update under /keys/ to one public multikey
+    /// every update under /keys/ to one public multikey, and a key
+    /// publication to one standing key-publication branch binding at
+    /// /keys/
     #[test]
     fn test_the_keys_rule_rejects() {
         use super::check_keys_rule;
+        use crate::transcripts::KEY_PUBLICATION_LOCK;
         let public = multikey_bytes(multi_codec::Codec::Ed25519Pub);
         let private = multikey_bytes(multi_codec::Codec::Ed25519Priv);
-        // one public multikey under /keys/ passes
+        let standing = vec![binding("/keys/", (*KEY_PUBLICATION_LOCK).clone())];
+        // one public multikey under /keys/ passes over the standing list
         let ok = vec![Op::Update(
             Key::try_from("/keys/primary").expect("the path builds"),
             Value::Data(public.clone()),
         )];
-        check_keys_rule(&ok).expect("the public key under /keys/ passes");
+        check_keys_rule(&ok, &standing).expect("the public key under /keys/ passes");
         // one public multikey outside /keys/ rejects
         let outside = vec![Op::Update(
             Key::try_from("/delegated/one").expect("the path builds"),
             Value::Data(public.clone()),
         )];
-        let error = check_keys_rule(&outside).expect_err("the outside key rejects");
+        let error = check_keys_rule(&outside, &standing).expect_err("the outside key rejects");
         assert!(
             matches!(
                 &error,
@@ -757,7 +864,7 @@ mod tests {
             Key::try_from("/keys/private").expect("the path builds"),
             Value::Data(private.clone()),
         )];
-        let error = check_keys_rule(&private_ok).expect_err("the private key rejects");
+        let error = check_keys_rule(&private_ok, &standing).expect_err("the private key rejects");
         assert!(
             matches!(
                 &error,
@@ -771,7 +878,7 @@ mod tests {
             Key::try_from("/keys/note").expect("the path builds"),
             Value::Str(String::from("note")),
         )];
-        let error = check_keys_rule(&not_a_key).expect_err("the non-key value rejects");
+        let error = check_keys_rule(&not_a_key, &standing).expect_err("the non-key value rejects");
         assert!(
             matches!(
                 &error,
@@ -785,7 +892,8 @@ mod tests {
             Key::try_from("/notes/one").expect("the path builds"),
             Value::Data(private.clone()),
         )];
-        let error = check_keys_rule(&key_outside).expect_err("the outside private key rejects");
+        let error =
+            check_keys_rule(&key_outside, &standing).expect_err("the outside private key rejects");
         assert!(
             matches!(
                 &error,
@@ -798,7 +906,47 @@ mod tests {
         let delete = vec![Op::Delete(
             Key::try_from("/keys/old").expect("the path builds"),
         )];
-        check_keys_rule(&delete).expect("the delete carries no value");
+        check_keys_rule(&delete, &standing).expect("the delete carries no value");
+    }
+
+    /// a key publication needs the standing key-publication binding at
+    /// /keys, and every other op needs it not
+    #[test]
+    fn test_the_keys_rule_requires_the_standing_keys_binding() {
+        use super::check_keys_rule;
+        use crate::transcripts::KEY_PUBLICATION_LOCK;
+
+        // one public multikey update under /keys/ publishes a key
+        let public = multikey_bytes(multi_codec::Codec::Ed25519Pub);
+        let ok = vec![Op::Update(
+            Key::try_from("/keys/primary").expect("the path builds"),
+            Value::Data(public),
+        )];
+        // one governing list with no binding at /keys rejects
+        let error = check_keys_rule(&ok, &[]).expect_err("the missing binding rejects");
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Proposal(ProposalError::MissingKeysBinding)
+            ),
+            "the missing binding rejects: {error:?}"
+        );
+        // one foreign lock at /keys/ rejects
+        let foreign = vec![binding("/keys/", grant_lock())];
+        let error = check_keys_rule(&ok, &foreign).expect_err("the foreign lock rejects");
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Proposal(ProposalError::KeysBindingNotStanding)
+            ),
+            "the foreign lock rejects: {error:?}"
+        );
+        // the standing key-publication lock at /keys passes
+        let standing = vec![binding("/keys/", (*KEY_PUBLICATION_LOCK).clone())];
+        check_keys_rule(&ok, &standing).expect("the standing lock passes");
+        // one op that writes no key needs no binding at /keys
+        let plain = vec![update("/data")];
+        check_keys_rule(&plain, &[]).expect("the plain op needs no /keys binding");
     }
 
     /// the key publication of the gate names one public multikey update

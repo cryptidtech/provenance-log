@@ -25,6 +25,11 @@ mod transcript;
 mod xeddsa_kat;
 
 /// the known-answer files of the suite, with their recomputed constants
+///
+/// The regeneration never runs over the `pqc` profile: the pins hold
+/// the plain and `fips` build's values, and the `pqc` build recomputes
+/// its own lists, whose names the pins do not bound.
+#[cfg(not(feature = "pqc"))]
 fn files() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
     #[allow(unused_mut)]
     let mut files: Vec<(&'static str, Vec<(&'static str, String)>)> = Vec::from([
@@ -38,6 +43,7 @@ fn files() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
 }
 
 /// the body bytes of one marker span, and the bytes after the span end
+#[cfg(not(feature = "pqc"))]
 fn span<'a>(source: &'a str, name: &str) -> (&'a str, &'a str) {
     let begin = format!("// >>> begin auto constant {name}");
     let end = format!("// <<< end auto constant {name}");
@@ -56,6 +62,7 @@ fn span<'a>(source: &'a str, name: &str) -> (&'a str, &'a str) {
 /// The span body holds one `const` binding whose string literal is the
 /// pinned hex form, and the reader accepts the one-line and the wrapped
 /// layout of the formatter alike, so the comparison carries the value.
+#[cfg(not(feature = "pqc"))]
 fn pinned_value(span_body: &str, name: &str) -> String {
     let open = span_body
         .find('"')
@@ -71,11 +78,12 @@ fn pinned_value(span_body: &str, name: &str) -> String {
 /// The span body is the one constant the markers bracket, so the
 /// rewrite touches only its own span and every other byte of the file
 /// stays in place.
+#[cfg(not(feature = "pqc"))]
 fn rewrite(source: &str, name: &str, value: &str) -> String {
     let (span_body, rest) = span(source, name);
     let prefix_len = source.len() - span_body.len() - rest.len();
     let upper = name.to_uppercase();
-    let updated_span = format!("\nconst {upper}: &str = \"{value}\";\n");
+    let updated_span = format!("const {upper}: &str = \"{value}\";\n");
     let mut updated = String::with_capacity(source.len() + updated_span.len());
     updated.push_str(&source[..prefix_len]);
     updated.push_str(&updated_span);
@@ -84,6 +92,7 @@ fn rewrite(source: &str, name: &str, value: &str) -> String {
 }
 
 #[test]
+#[cfg(not(feature = "pqc"))]
 fn regenerate() {
     let regen = std::env::var("PLOG_KAT_REGEN").is_ok_and(|value| value == "1");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
