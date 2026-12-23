@@ -638,7 +638,7 @@ impl Builder {
     /// program, and the other runs sign with the handle the caller
     /// stages for the binding or for the op. The build rejects a
     /// schedule whose required proof count exceeds
-    /// [`MAX_PROOFS_PER_ENTRY`](crate::limits::MAX_PROOFS_PER_ENTRY)
+    /// [`MAX_PROOFS_PER_ENTRY`]
     /// before the first run, and runs the authorization prover last over
     /// the entry that carries every other proof, so the entry proof
     /// commits to every other proof. The build then seals the complete
