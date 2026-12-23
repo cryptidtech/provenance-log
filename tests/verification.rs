@@ -18,9 +18,9 @@ mod common;
 
 use common::{
     NullProvider, Signer, Site, append_entry_over, append_site_entry, build_entry, bytes_value,
-    custom_lock, custom_verifier, data_op, folder_lock, links_of, ml_dsa_key_of, next_seqno,
-    public_bytes, push, reference, stage_appended_entry, standing_bindings, standing_inputs,
-    stateful_key, value_op,
+    custom_lock, custom_verifier, data_op, delete_op, folder_lock, links_of, ml_dsa_key_of,
+    next_seqno, public_bytes, push, reference, stage_appended_entry, standing_bindings,
+    standing_inputs, stateful_key, value_op,
 };
 use multi_cid::Cid;
 use multi_codec::Codec;
@@ -44,7 +44,6 @@ use provenance_log::op::Op;
 use provenance_log::pairs::Kvp;
 use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::proposal::gate;
-use provenance_log::provider::ProviderError;
 use provenance_log::transcripts::KEY_PUBLICATION_LOCK;
 use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;
@@ -1068,6 +1067,43 @@ fn a_full_set_container_with_an_out_of_set_instruction_fails_the_rebind() {
     );
 }
 
+/// the verifier container whose table carries one `MPCitH` check builds
+/// in a build without the `mpcith` feature, and the wire of the
+/// container rejects at the decode with the set tag of the check: the
+/// lock set carries the `MPCitH` pair of the table over the `mpcith`
+/// feature alone
+#[cfg(not(feature = "mpcith"))]
+#[test]
+fn an_mpcith_check_rejects_the_wire_decode_outside_the_feature() {
+    let lock = custom_verifier(
+        Purpose::EventAuthorization,
+        vec![
+            bytes_value(b"one"),
+            bytes_value(b"two"),
+            bytes_value(b"three"),
+            bytes_value(b"four"),
+        ],
+        vec![
+            push(1),
+            push(2),
+            push(3),
+            push(4),
+            LockInstruction::CheckMpcith,
+        ],
+    );
+    let wire = lock.encode();
+    let rejected = Multiproof::try_from(wire.as_slice());
+    assert!(
+        matches!(
+            &rejected,
+            Err(multi_proof::Error::Transcript(
+                multi_transcript::Error::InstructionNotInSet { tag: 18 },
+            ))
+        ),
+        "the MPCitH check rejects the wire decode outside the feature: {rejected:?}",
+    );
+}
+
 // the evaluation clusters
 //
 // The clusters below take the test list of the evaluation stage: the
@@ -1693,8 +1729,10 @@ fn a_kem_publication_rejects_a_signature_possession_proof() {
     let foreign = ml_dsa_key_of(17);
     let foreign_public = public_bytes(&foreign);
     // the publication of the KEM key rides one signature possession
-    // proof of the foreign key, which is no possession proof of a KEM
-    // key: the replay rejects in every build
+    // proof of the foreign key, whose signature form no build
+    // substitutes for the possession of the KEM key: the keys rule
+    // rejects the publication at the entry build, before the
+    // possession machinery of the run reads the key
     site.signer.add_key(kem);
     site.signer.add_key(foreign);
     let bindings = vec![site.root_binding.clone(), site.keys_binding.clone()];
@@ -1705,19 +1743,33 @@ fn a_kem_publication_rejects_a_signature_possession_proof() {
         Vec::from([Some(foreign_public)]),
         BTreeMap::new(),
     );
-    let staged = stage_appended_entry(
-        &site.log,
-        &site.vlad,
-        &site.committed,
-        &[data_op("/keys/kem", &kem_public)],
-        &inputs,
-        &mut site.signer,
-    );
-    let rejected = site.log.try_append(&staged);
+    let ops = [data_op("/keys/kem", &kem_public)];
+    let before = site.log.entries.len();
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    let mut proposed = site.committed.clone();
+    for op in &ops {
+        proposed.apply_op(op).expect("the op applies");
+    }
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    let built = entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&ops)
+        .try_build(&site.committed, &proposed, &provider, &inputs);
+    drop(provider);
+    site.signer.absorb();
     assert!(
-        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
-        "the signature possession of a KEM key rejects at replay: {rejected:?}",
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::KeysPathNotSigningKey { path, codec }))
+                if path == "/keys/kem" && *codec == Codec::Mlkem768Pub
+        ),
+        "the KEM publication rejects at the keys rule: {built:?}",
     );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
 }
 
 #[test]
@@ -1756,32 +1808,211 @@ fn a_kem_key_publication_fails_closed_in_every_build() {
     drop(provider);
     site.signer.absorb();
     // the publication of one KEM key fails closed in every build: the
-    // build without the mpcith feature carries no KEM possession method,
-    // and the build with it rides an engine whose gate cap the
-    // key-generation circuit of the suite exceeds, whose proof the
-    // provider therefore rejects at the build alone
-    let source = match &built {
-        Err(Error::Eval(EvalError::Provider { source })) => source.as_ref(),
-        _ => panic!("the KEM publication must fail closed: {built:?}"),
-    };
-    let rejected = source
-        .downcast_ref::<ProviderError>()
-        .expect("the provider error rides the run");
-    #[cfg(not(feature = "mpcith"))]
-    {
-        assert!(
-            matches!(rejected, ProviderError::PossessionUnsupported { .. }),
-            "the build without the feature rejects closed: {rejected:?}",
-        );
-    }
-    #[cfg(feature = "mpcith")]
-    {
-        assert!(
-            matches!(rejected, ProviderError::Mpcith(_)),
-            "the build with the feature rejects closed: {rejected:?}",
-        );
-    }
+    // keys rule rejects the publication at the entry build in every
+    // profile, so neither the build without the mpcith feature nor the
+    // build with it reads the possession of the key
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::KeysPathNotSigningKey { path, codec }))
+                if path == "/keys/kem" && *codec == Codec::Mlkem768Pub
+        ),
+        "the KEM publication rejects at the keys rule: {built:?}",
+    );
     assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}
+
+/// the keys rule holds every published key to one signing key, and the
+/// publication of an X25519 key rejects at the entry build in every
+/// profile: the X25519 codec pairs with no signing suite, whose
+/// possession the publication run proves
+#[test]
+fn an_x25519_publication_rejects_the_keys_rule() {
+    let site = Site::new();
+    let x25519 = multi_key::Builder::new(Codec::X25519Pub)
+        .with_key_bytes(&[0x21u8; 32])
+        .try_build()
+        .expect("the X25519 multikey builds");
+    let x25519_public = Vec::<u8>::from(&x25519);
+    let bindings = vec![site.root_binding.clone(), site.keys_binding.clone()];
+    let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+    let ops = [data_op("/keys/x25519", &x25519_public)];
+    let before = site.log.entries.len();
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    let mut proposed = site.committed.clone();
+    for op in &ops {
+        proposed.apply_op(op).expect("the op applies");
+    }
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    let built = entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&ops)
+        .try_build(&site.committed, &proposed, &provider, &inputs);
+    drop(provider);
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::KeysPathNotSigningKey { path, codec }))
+                if path == "/keys/x25519" && *codec == Codec::X25519Pub
+        ),
+        "the X25519 publication rejects at the keys rule: {built:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}
+
+/// the keys rule holds every published key to one signing key, and the
+/// publications of the KEM keys and of the X25519 hybrid keys reject at
+/// the entry build in every build, the `pqc` profile included: no KEM
+/// or hybrid codec pairs with a signing suite
+#[test]
+fn a_kem_publication_rejects_the_keys_rule_in_every_build() {
+    let site = Site::new();
+    for (path, secret, published) in [
+        ("/keys/mlkem768", Codec::Mlkem768Priv, Codec::Mlkem768Pub),
+        (
+            "/keys/frodo",
+            Codec::FrodoKem640AesPriv,
+            Codec::FrodoKem640AesPub,
+        ),
+        ("/keys/sntrup", Codec::Sntrup761Priv, Codec::Sntrup761Pub),
+    ] {
+        let kem = multi_key::Builder::new_from_random_bytes(secret, &mut rand_010::rng())
+            .expect("the key builder stages")
+            .try_build()
+            .expect("the KEM key mints");
+        let kem_public = public_bytes(&kem);
+        let bindings = vec![site.root_binding.clone(), site.keys_binding.clone()];
+        let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+        let ops = [data_op(path, &kem_public)];
+        let seqno = next_seqno(&site.log);
+        let (prev, lipmaa) = links_of(&site.log, seqno);
+        let mut proposed = site.committed.clone();
+        for op in &ops {
+            proposed.apply_op(op).expect("the op applies");
+        }
+        let provider = site.signer.provider(Purpose::EventAuthorization);
+        let built = entry::Builder::new()
+            .with_vlad(&site.vlad)
+            .with_prev(&prev)
+            .with_lipmaa(&lipmaa)
+            .with_seqno(&seqno)
+            .with_ops(&ops)
+            .try_build(&site.committed, &proposed, &provider, &inputs);
+        drop(provider);
+        assert!(
+            matches!(
+                &built,
+                Err(Error::Proposal(ProposalError::KeysPathNotSigningKey {
+                    path: rejected,
+                    codec
+                })) if rejected == path && *codec == published
+            ),
+            "the publication of {path} rejects at the keys rule: {built:?}",
+        );
+    }
+    // the X25519 hybrid keys carry one classical key share, whose key
+    // material the `pqc` profile leaves out of every build, so the
+    // hybrid publication rides the builds without the `pqc` profile
+    #[cfg(not(feature = "pqc"))]
+    {
+        let hybrid = multi_key::Builder::new_from_random_bytes(
+            Codec::X25519Mlkem768Priv,
+            &mut rand_010::rng(),
+        )
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the hybrid key mints");
+        let hybrid_public = public_bytes(&hybrid);
+        let bindings = vec![site.root_binding.clone(), site.keys_binding.clone()];
+        let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+        let ops = [data_op("/keys/hybrid", &hybrid_public)];
+        let seqno = next_seqno(&site.log);
+        let (prev, lipmaa) = links_of(&site.log, seqno);
+        let mut proposed = site.committed.clone();
+        for op in &ops {
+            proposed.apply_op(op).expect("the op applies");
+        }
+        let provider = site.signer.provider(Purpose::EventAuthorization);
+        let built = entry::Builder::new()
+            .with_vlad(&site.vlad)
+            .with_prev(&prev)
+            .with_lipmaa(&lipmaa)
+            .with_seqno(&seqno)
+            .with_ops(&ops)
+            .try_build(&site.committed, &proposed, &provider, &inputs);
+        drop(provider);
+        assert!(
+            matches!(
+                &built,
+                Err(Error::Proposal(ProposalError::KeysPathNotSigningKey { path, codec }))
+                    if path == "/keys/hybrid" && *codec == Codec::X25519Mlkem768Pub
+            ),
+            "the hybrid publication rejects at the keys rule: {built:?}",
+        );
+    }
+}
+
+/// the keys rule binds publications alone: a delete under /keys/
+/// rejects at the entry build in every build, and a delete outside the
+/// prefix builds as before
+#[test]
+fn a_delete_under_the_keys_prefix_rejects_the_keys_rule() {
+    let site = Site::new();
+    let bindings = vec![site.root_binding.clone(), site.keys_binding.clone()];
+    let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+    let before = site.log.entries.len();
+    // the delete under /keys/ carries no publication whose possession
+    // the run proves, so the keys rule rejects it at the entry build
+    // before any read of the state
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    let ops = [delete_op("/keys/old")];
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    let built = entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&ops)
+        .try_build(&site.committed, &site.committed, &provider, &inputs);
+    drop(provider);
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::KeysPathDelete { path }))
+                if path == "/keys/old"
+        ),
+        "the delete under /keys/ rejects at the keys rule: {built:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    // the delete of one leaf outside the prefix carries no rule of the
+    // key store, so the entry builds over the put and the delete
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    let ops = [
+        value_op("/notes/gone", Value::Str(String::from("gone"))),
+        delete_op("/notes/gone"),
+    ];
+    let mut proposed = site.committed.clone();
+    for op in &ops {
+        proposed
+            .apply_op(op)
+            .unwrap_or_else(|why| panic!("the op of {} applies: {why}", op.path().as_str()));
+    }
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    let built = entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&ops)
+        .try_build(&site.committed, &proposed, &provider, &inputs);
+    drop(provider);
+    built.expect("the delete outside /keys/ builds");
 }
 
 #[test]

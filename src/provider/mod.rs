@@ -77,6 +77,7 @@ use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
 use multi_proof::provider::{CryptoProvider, MpcithInputs, Verdict};
 use multi_trait::{EncodeInto, TryDecodeFrom};
 use multi_util::{CodecInfo, Varbytes};
+pub(crate) use signature::signing_codec_for_public_key;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

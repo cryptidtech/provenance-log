@@ -3,11 +3,14 @@
 
 //! Known-answer tests for the `XEdDSA` wire forms
 //!
-//! The suite mints the fixed-seed `X25519` key of the known-answer suite
-//! and binds its secret wire and its public wire, and it consults the
-//! provider gates of the `XEdDSA` codec: key publication alone in every
-//! build. The `XEdDSA` sign path mixes its nonce from random bytes, so the
-//! suite checks the signature round instead of pinning one.
+//! The suite mints the fixed-seed `X25519` key of the known-answer
+//! suite and binds its secret wire and its public wire, and it consults
+//! the provider gates of the `XEdDSA` codec: the sign consult of the
+//! provider rejects closed in every build, the check consult verifies
+//! the wire the suite's own sign view mints, and the gate of the check
+//! consult admits the codec for the key-publication purpose alone. The
+//! `XEdDSA` sign path mixes its nonce from random bytes, so the suite
+//! checks the signature round instead of pinning one.
 //!
 //! The suite rides the `compat` builds without `pqc`: the `pqc` profile
 //! leaves the `X25519` key material out of every key view, so the suite's
@@ -82,6 +85,19 @@ fn wires() -> (String, String) {
     (hex(&Vec::from(&key)), hex(&public_bytes(&key)))
 }
 
+/// the XEdDSA signature wire of one challenge over one key
+///
+/// The sign view of the suite's engine signs the detached challenge,
+/// whose wire the check consult of the provider reads.
+fn signed_wire(key: &Multikey) -> Vec<u8> {
+    let view = ViewBuilder::new(key)
+        .sign()
+        .build()
+        .expect("the XEdDSA sign view dispatches");
+    let signed = view.sign(&CHALLENGE, false, None).expect("the suite signs");
+    Vec::from(&signed)
+}
+
 /// the recomputed known-answer constants, in span order
 ///
 /// The regeneration harness includes this file as a module, and the
@@ -101,13 +117,22 @@ fn the_seed_binds_the_pinned_wires() {
 }
 
 #[test]
-fn the_provider_signs_and_checks_the_xeddsa_wire() {
+fn the_provider_checks_the_xeddsa_wire_and_closes_the_sign_route() {
     let key = key();
     let public = public_bytes(&key);
-    let provider = PlogProvider::new(Purpose::KeyPublication, Vec::from([key]));
-    let signature = provider
-        .sign(&[], &CHALLENGE, &public)
-        .expect("the provider signs the challenge");
+    let signature = signed_wire(&key);
+    let provider = PlogProvider::new(Purpose::KeyPublication, Vec::from([key.clone()]));
+    // the sign consult of an X25519 key rejects closed: the secret-sign
+    // row of the suite is out of the consult map, and the XEdDSA
+    // consult of the provider rides the verify side alone
+    let rejected = provider.sign(&[], &CHALLENGE, &public);
+    assert!(
+        matches!(
+            rejected,
+            Err(ProviderError::CodecNotRegistered(Codec::X25519Priv))
+        ),
+        "the sign consult of the X25519 key rejects closed: {rejected:?}",
+    );
     let passed = provider
         .check_detached_signature(&[], &signature, &CHALLENGE, &public)
         .expect("the check runs");
@@ -139,11 +164,12 @@ fn the_xeddsa_codec_is_key_publication_only() {
 }
 
 #[test]
-fn the_xeddsa_signing_gates_on_the_purpose_of_the_run() {
+fn the_xeddsa_checking_gates_on_the_purpose_of_the_run() {
     let key = key();
     let public = public_bytes(&key);
+    let signature = signed_wire(&key);
     let provider = PlogProvider::new(Purpose::EventAuthorization, Vec::from([key]));
-    let rejected = provider.sign(&[], &CHALLENGE, &public);
+    let rejected = provider.check_detached_signature(&[], &signature, &CHALLENGE, &public);
     match rejected {
         Err(ProviderError::CodecNotAuthorized { codec, .. }) => {
             assert_eq!(codec, Codec::XeddsaMsig, "the gate names the XEdDSA codec");

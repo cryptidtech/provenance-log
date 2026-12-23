@@ -121,16 +121,18 @@ pub const COMPAT_SIGNATURE_CODECS: [Codec; 6] = [
 #[cfg(feature = "pqc")]
 pub const COMPAT_SIGNATURE_CODECS: [Codec; 0] = [];
 
-/// the XEdDSA codec the key-publication list carries in every build
+/// the XEdDSA consult codec of the suite
 ///
-/// The XEdDSA suite is key-publication only, so its signature codec sits
-/// in the key-publication list alone and never joins the
-/// event-authorization list. The `pqc` profile leaves the list empty,
-/// which drops the XEdDSA consult for the purpose.
+/// The signature lists of the purposes name the codec nowhere: the
+/// provider carries no XEdDSA sign consult, and a consult of the codec
+/// rides the verify side alone. The constant keeps the codec of the
+/// suite for the known-answer harness, whose list consult pins it, and
+/// the purpose gate admits the codec for the key-publication purpose
+/// alone in a build without the `pqc` profile.
 #[cfg(not(feature = "pqc"))]
 pub const XEDDSA_SIGNATURE_CODECS: [Codec; 1] = [Codec::XeddsaMsig];
 
-/// the XEdDSA key-publication codecs of the `pqc` build: the empty list
+/// the XEdDSA consult codec of the `pqc` build: the empty list
 #[cfg(feature = "pqc")]
 pub const XEDDSA_SIGNATURE_CODECS: [Codec; 0] = [];
 
@@ -199,14 +201,12 @@ pub fn event_authorization_codecs() -> impl ExactSizeIterator<Item = Codec> {
 
 /// the codec allowlist of the key-publication purpose in this build
 ///
-/// The list carries the XEdDSA codec in every build, the post-quantum
-/// list in every build, and the compat list under the `compat` feature.
-/// The list materializes into an exact-size iterator.
+/// The list carries the post-quantum list in every build and the compat
+/// list under the `compat` feature. The list materializes into an
+/// exact-size iterator.
 #[cfg(not(feature = "compat"))]
 pub fn key_publication_codecs() -> impl ExactSizeIterator<Item = Codec> {
-    let mut codecs = PQ_SIGNATURE_CODECS.to_vec();
-    codecs.extend_from_slice(&XEDDSA_SIGNATURE_CODECS);
-    codecs.into_iter()
+    PQ_SIGNATURE_CODECS.iter().copied()
 }
 
 /// the codec allowlist of the key-publication purpose in this build
@@ -215,7 +215,6 @@ pub fn key_publication_codecs() -> impl ExactSizeIterator<Item = Codec> {
 #[cfg(feature = "compat")]
 pub fn key_publication_codecs() -> impl ExactSizeIterator<Item = Codec> {
     let mut codecs = PQ_SIGNATURE_CODECS.to_vec();
-    codecs.extend_from_slice(&XEDDSA_SIGNATURE_CODECS);
     codecs.extend_from_slice(&COMPAT_SIGNATURE_CODECS);
     codecs.into_iter()
 }
@@ -284,10 +283,7 @@ mod tests {
             event_authorization_codecs().len(),
             PQ_SIGNATURE_CODECS.len()
         );
-        assert_eq!(
-            key_publication_codecs().len(),
-            PQ_SIGNATURE_CODECS.len() + XEDDSA_SIGNATURE_CODECS.len()
-        );
+        assert_eq!(key_publication_codecs().len(), PQ_SIGNATURE_CODECS.len());
     }
 
     /// the list lengths track the compat feature of the build
@@ -300,9 +296,7 @@ mod tests {
         );
         assert_eq!(
             key_publication_codecs().len(),
-            PQ_SIGNATURE_CODECS.len()
-                + XEDDSA_SIGNATURE_CODECS.len()
-                + COMPAT_SIGNATURE_CODECS.len()
+            PQ_SIGNATURE_CODECS.len() + COMPAT_SIGNATURE_CODECS.len()
         );
     }
 
@@ -401,9 +395,7 @@ mod compat_tests {
         );
         assert_eq!(
             key_publication_codecs().len(),
-            PQ_SIGNATURE_CODECS.len()
-                + XEDDSA_SIGNATURE_CODECS.len()
-                + COMPAT_SIGNATURE_CODECS.len()
+            PQ_SIGNATURE_CODECS.len() + COMPAT_SIGNATURE_CODECS.len()
         );
     }
 }

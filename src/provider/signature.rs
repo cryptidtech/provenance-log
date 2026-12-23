@@ -454,7 +454,9 @@ pub fn sign(key: &Multikey, msg: &[u8]) -> Result<Multisig, ProviderError> {
 /// Every registered signing codec pairs with exactly one private key
 /// codec through this map, and a key codec outside the registered
 /// signature suites derives to `None`, which fails closed at the sign
-/// consult.
+/// consult. The X25519 codec derives to `None` too: the XEdDSA consult
+/// of the suite rides the verify side alone, and the possession of an
+/// X25519 key falls to the possession machinery of the build.
 #[must_use]
 pub const fn signing_codec_for_secret_key(codec: Codec) -> Option<Codec> {
     Some(match codec {
@@ -500,7 +502,109 @@ pub const fn signing_codec_for_secret_key(codec: Codec) -> Option<Codec> {
         Codec::Rsa2048Priv | Codec::Rsa3072Priv | Codec::Rsa4096Priv | Codec::RsaPriv => {
             Codec::Rs256Msig
         }
-        Codec::X25519Priv => Codec::XeddsaMsig,
+        _ => return None,
+    })
+}
+
+/// the signing codec a published key's codec derives
+///
+/// Every signing key codec pairs with its public key codec through this
+/// map, and the possession run of a key publication proves the
+/// published key through the signing codec the map names. A public
+/// codec outside the signing suites derives to `None`, which the keys
+/// rule of a key publication fails closed on: no public codec of the
+/// KEM suites, the X25519 hybrid encryption suites, or the plain
+/// X25519 suite joins the map, so a published KEM key and a published
+/// X25519 key derive to `None` alike.
+///
+/// The `pqc` profile carries the post-quantum rows of the build alone:
+/// the profile leaves the classical schemes out of every key view, so
+/// the map drops the XMSS rows, the 256-bit Merkle-Lamport rows, and
+/// the classical suite rows with them.
+#[cfg(not(feature = "pqc"))]
+#[must_use]
+pub const fn signing_codec_for_public_key(codec: Codec) -> Option<Codec> {
+    Some(match codec {
+        Codec::XmssSha210256Pub => Codec::XmssSha210256Msig,
+        Codec::XmssSha216256Pub => Codec::XmssSha216256Msig,
+        Codec::XmssSha220256Pub => Codec::XmssSha220256Msig,
+        Codec::LamportMerkleSha3512Pub => Codec::LamportMerkleSha3512Sig,
+        Codec::LamportMerkleSha3384Pub => Codec::LamportMerkleSha3384Sig,
+        Codec::LamportMerkleSha3256Pub => Codec::LamportMerkleSha3256Sig,
+        Codec::LamportMerkleSha2512Pub => Codec::LamportMerkleSha2512Sig,
+        Codec::LamportMerkleSha2384Pub => Codec::LamportMerkleSha2384Sig,
+        Codec::LamportMerkleSha2256Pub => Codec::LamportMerkleSha2256Sig,
+        Codec::LamportMerkleBlake2B512Pub => Codec::LamportMerkleBlake2B512Sig,
+        Codec::LamportMerkleBlake2S256Pub => Codec::LamportMerkleBlake2S256Sig,
+        Codec::LamportMerkleBlake3256Pub => Codec::LamportMerkleBlake3256Sig,
+        Codec::LamportMerkleBlake3512Pub => Codec::LamportMerkleBlake3512Sig,
+        Codec::LamportMerkleShake128Pub => Codec::LamportMerkleShake128Sig,
+        Codec::LamportMerkleShake256Pub => Codec::LamportMerkleShake256Sig,
+        Codec::SlhDsaSha2128FPub => Codec::SlhDsaSha2128FMsig,
+        Codec::SlhDsaSha2128SPub => Codec::SlhDsaSha2128SMsig,
+        Codec::SlhDsaSha2192FPub => Codec::SlhDsaSha2192FMsig,
+        Codec::SlhDsaSha2192SPub => Codec::SlhDsaSha2192SMsig,
+        Codec::SlhDsaSha2256FPub => Codec::SlhDsaSha2256FMsig,
+        Codec::SlhDsaSha2256SPub => Codec::SlhDsaSha2256SMsig,
+        Codec::SlhDsaShake128FPub => Codec::SlhDsaShake128FMsig,
+        Codec::SlhDsaShake128SPub => Codec::SlhDsaShake128SMsig,
+        Codec::SlhDsaShake192FPub => Codec::SlhDsaShake192FMsig,
+        Codec::SlhDsaShake192SPub => Codec::SlhDsaShake192SMsig,
+        Codec::SlhDsaShake256FPub => Codec::SlhDsaShake256FMsig,
+        Codec::SlhDsaShake256SPub => Codec::SlhDsaShake256SMsig,
+        Codec::MlDsa65Pub => Codec::MlDsa65Msig,
+        Codec::MlDsa87Pub => Codec::MlDsa87Msig,
+        Codec::Mayo1Pub => Codec::Mayo1Msig,
+        Codec::Mayo3Pub => Codec::Mayo3Msig,
+        Codec::Mayo5Pub => Codec::Mayo5Msig,
+        Codec::FnDsa512Pub => Codec::FnDsa512Msig,
+        Codec::FnDsa1024Pub => Codec::FnDsa1024Msig,
+        Codec::Ed25519Pub => Codec::EddsaMsig,
+        Codec::P256Pub => Codec::Es256Msig,
+        Codec::P384Pub => Codec::Es384Msig,
+        Codec::P521Pub => Codec::Es521Msig,
+        Codec::Secp256K1Pub => Codec::Es256KMsig,
+        Codec::Rsa2048Pub | Codec::Rsa3072Pub | Codec::Rsa4096Pub | Codec::RsaPub => {
+            Codec::Rs256Msig
+        }
+        _ => return None,
+    })
+}
+
+/// the signing codec a published key's codec derives in the `pqc` build:
+/// the public counterpart of every post-quantum signature codec the
+/// build's key-publication allowlist carries, in the row order of the
+/// secret-key map
+#[cfg(feature = "pqc")]
+#[must_use]
+pub const fn signing_codec_for_public_key(codec: Codec) -> Option<Codec> {
+    Some(match codec {
+        Codec::LamportMerkleSha3512Pub => Codec::LamportMerkleSha3512Sig,
+        Codec::LamportMerkleSha3384Pub => Codec::LamportMerkleSha3384Sig,
+        Codec::LamportMerkleSha2512Pub => Codec::LamportMerkleSha2512Sig,
+        Codec::LamportMerkleSha2384Pub => Codec::LamportMerkleSha2384Sig,
+        Codec::LamportMerkleBlake2B512Pub => Codec::LamportMerkleBlake2B512Sig,
+        Codec::LamportMerkleBlake3512Pub => Codec::LamportMerkleBlake3512Sig,
+        Codec::LamportMerkleShake256Pub => Codec::LamportMerkleShake256Sig,
+        Codec::SlhDsaSha2128FPub => Codec::SlhDsaSha2128FMsig,
+        Codec::SlhDsaSha2128SPub => Codec::SlhDsaSha2128SMsig,
+        Codec::SlhDsaSha2192FPub => Codec::SlhDsaSha2192FMsig,
+        Codec::SlhDsaSha2192SPub => Codec::SlhDsaSha2192SMsig,
+        Codec::SlhDsaSha2256FPub => Codec::SlhDsaSha2256FMsig,
+        Codec::SlhDsaSha2256SPub => Codec::SlhDsaSha2256SMsig,
+        Codec::SlhDsaShake128FPub => Codec::SlhDsaShake128FMsig,
+        Codec::SlhDsaShake128SPub => Codec::SlhDsaShake128SMsig,
+        Codec::SlhDsaShake192FPub => Codec::SlhDsaShake192FMsig,
+        Codec::SlhDsaShake192SPub => Codec::SlhDsaShake192SMsig,
+        Codec::SlhDsaShake256FPub => Codec::SlhDsaShake256FMsig,
+        Codec::SlhDsaShake256SPub => Codec::SlhDsaShake256SMsig,
+        Codec::MlDsa65Pub => Codec::MlDsa65Msig,
+        Codec::MlDsa87Pub => Codec::MlDsa87Msig,
+        Codec::Mayo1Pub => Codec::Mayo1Msig,
+        Codec::Mayo3Pub => Codec::Mayo3Msig,
+        Codec::Mayo5Pub => Codec::Mayo5Msig,
+        Codec::FnDsa512Pub => Codec::FnDsa512Msig,
+        Codec::FnDsa1024Pub => Codec::FnDsa1024Msig,
         _ => return None,
     })
 }
@@ -850,13 +954,93 @@ mod tests {
             signing_codec_for_secret_key(Codec::Rsa3072Priv).unwrap(),
             Codec::Rs256Msig
         );
-        assert_eq!(
-            signing_codec_for_secret_key(Codec::X25519Priv).unwrap(),
-            Codec::XeddsaMsig
-        );
+        // the X25519 codec names no signing codec: the XEdDSA sign
+        // consult of the provider fails closed, and the possession of an
+        // X25519 key falls to the possession machinery of the build
+        assert!(signing_codec_for_secret_key(Codec::X25519Priv).is_none());
         assert!(signing_codec_for_secret_key(Codec::Mlkem768Priv).is_none());
         assert!(signing_codec_for_secret_key(Codec::LamportSha3256Priv).is_none());
         assert!(signing_codec_for_secret_key(Codec::Identity).is_none());
+    }
+
+    /// the signing codec a published key's codec derives
+    #[test]
+    fn test_signing_codec_for_public_key() {
+        assert_eq!(
+            signing_codec_for_public_key(Codec::LamportMerkleBlake3512Pub).unwrap(),
+            Codec::LamportMerkleBlake3512Sig
+        );
+        assert_eq!(
+            signing_codec_for_public_key(Codec::SlhDsaShake256SPub).unwrap(),
+            Codec::SlhDsaShake256SMsig
+        );
+        assert_eq!(
+            signing_codec_for_public_key(Codec::MlDsa87Pub).unwrap(),
+            Codec::MlDsa87Msig
+        );
+        assert_eq!(
+            signing_codec_for_public_key(Codec::Mayo3Pub).unwrap(),
+            Codec::Mayo3Msig
+        );
+        assert_eq!(
+            signing_codec_for_public_key(Codec::FnDsa1024Pub).unwrap(),
+            Codec::FnDsa1024Msig
+        );
+        // every public codec of the KEM suites, the X25519 hybrid
+        // encryption suites, and the plain X25519 suite derives to None
+        assert!(signing_codec_for_public_key(Codec::Mlkem768Pub).is_none());
+        assert!(signing_codec_for_public_key(Codec::FrodoKem640AesPub).is_none());
+        assert!(signing_codec_for_public_key(Codec::Sntrup761Pub).is_none());
+        assert!(signing_codec_for_public_key(Codec::X25519Mlkem768Pub).is_none());
+        assert!(signing_codec_for_public_key(Codec::X25519Pub).is_none());
+        assert!(signing_codec_for_public_key(Codec::X25519Mlkem768Priv).is_none());
+        assert!(signing_codec_for_public_key(Codec::Identity).is_none());
+        // the plain signature codecs no suite serves derive to None
+        assert!(signing_codec_for_public_key(Codec::EddsaMsig).is_none());
+    }
+
+    /// the classical rows of the published-key map carry the feature
+    /// gates of the build
+    #[cfg(not(feature = "pqc"))]
+    #[test]
+    fn test_signing_codec_for_public_key_without_pqc() {
+        assert_eq!(
+            signing_codec_for_public_key(Codec::XmssSha210256Pub).unwrap(),
+            Codec::XmssSha210256Msig
+        );
+        assert_eq!(
+            signing_codec_for_public_key(Codec::LamportMerkleBlake2S256Pub).unwrap(),
+            Codec::LamportMerkleBlake2S256Sig
+        );
+        assert_eq!(
+            signing_codec_for_public_key(Codec::Ed25519Pub).unwrap(),
+            Codec::EddsaMsig
+        );
+        assert_eq!(
+            signing_codec_for_public_key(Codec::P521Pub).unwrap(),
+            Codec::Es521Msig
+        );
+        assert_eq!(
+            signing_codec_for_public_key(Codec::Secp256K1Pub).unwrap(),
+            Codec::Es256KMsig
+        );
+        assert_eq!(
+            signing_codec_for_public_key(Codec::Rsa3072Pub).unwrap(),
+            Codec::Rs256Msig
+        );
+    }
+
+    /// the `pqc` profile leaves the classical rows out of the
+    /// published-key map: a classical publication derives to None
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn test_signing_codec_for_public_key_under_pqc() {
+        assert!(signing_codec_for_public_key(Codec::XmssSha210256Pub).is_none());
+        assert!(signing_codec_for_public_key(Codec::LamportMerkleBlake2S256Pub).is_none());
+        assert!(signing_codec_for_public_key(Codec::Ed25519Pub).is_none());
+        assert!(signing_codec_for_public_key(Codec::P521Pub).is_none());
+        assert!(signing_codec_for_public_key(Codec::Secp256K1Pub).is_none());
+        assert!(signing_codec_for_public_key(Codec::Rsa3072Pub).is_none());
     }
 
     /// the decode rejects non-canonical and trailing framings

@@ -474,6 +474,12 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         let resolved = crate::proposal::schedule_governing(entry, governing);
         // the resolved runs of the entry over the governing list
         let runs = crate::proposal::resolve_runs(entry, governing)?;
+        // the gate rules run after the resolve, one call over every
+        // verification path: the genesis branch of the resolve rejects
+        // its container forms ahead of the binding checks, which keeps
+        // the rejection order the tampered-genesis fixtures pin, and no
+        // scheduled run reads a rule verdict the resolve has not staged
+        crate::proposal::check_gate_rules(entry, governing)?;
         Self::run_scheduled(
             entry,
             committed,

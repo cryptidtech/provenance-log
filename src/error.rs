@@ -658,6 +658,37 @@ pub enum ProposalError {
         path: String,
     },
 
+    /// A key publication under `/keys/` names no signing key
+    ///
+    /// The keys rule holds every published key to one signing key: the
+    /// possession run proves the published key through its signing
+    /// suite, and a `Multikey` whose public codec pairs with no signing
+    /// suite, a KEM key and an X25519 key included, rejects on the rule.
+    ///
+    /// **Recovery**: publish a signing key whose suite the possession
+    /// run serves.
+    #[error("the multikey {codec} at {path:?} names no signing key")]
+    KeysPathNotSigningKey {
+        /// the path of the non-signing key
+        path: String,
+        /// the codec of the published key
+        codec: multi_codec::Codec,
+    },
+
+    /// A delete op targets the `/keys/` prefix
+    ///
+    /// The keys rule binds the key store to publications alone: a delete
+    /// under `/keys/` carries no publication whose possession the entry
+    /// proves, so the rule rejects the op in every build.
+    ///
+    /// **Recovery**: publish a fresh key under `/keys/` instead of one
+    /// delete of a standing key.
+    #[error("the delete op on {path:?} under /keys/ rejects on the keys rule")]
+    KeysPathDelete {
+        /// the path of the delete op
+        path: String,
+    },
+
     /// The governing list carries no binding at `/keys` for one key
     /// publication
     ///

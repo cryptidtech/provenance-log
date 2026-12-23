@@ -19,19 +19,22 @@
 mod common;
 
 use common::{
-    ChallengeRecorder, PRIMARY_PATH, RECOVERY_PATH, data_op, flip_sign_message_byte,
-    genesis_prover_twin, links_of, merkle_lamport_vlad_key, next_seqno, public_bytes,
+    ChallengeRecorder, PRIMARY_PATH, RECOVERY_PATH, bytes_value, custom_verifier, data_op,
+    flip_sign_message_byte, genesis_prover_twin, links_of, merkle_lamport_vlad_key, next_seqno,
+    public_bytes, push,
 };
 use multi_codec::Codec;
 use multi_key::{Builder as MultikeyBuilder, Multikey};
 use multi_proof::PublicValue;
 use multi_trait::EncodeInto as _;
 use multi_vlad::Builder as VladBuilder;
+use provenance_log::engine::LockInstruction;
 use provenance_log::entry::{BuildInputs, Builder as EntryBuilder};
 use provenance_log::error::{EntryError, Error as PlogError, ProposalError};
 use provenance_log::genesis::Genesis;
+use provenance_log::lock::LockBinding;
 use provenance_log::log::Builder as LogBuilder;
-use provenance_log::pairs::Kvp;
+use provenance_log::pairs::{Kvp, OneTimePairs};
 use provenance_log::proof::{Multiproof, Purpose};
 use provenance_log::provider::PlogProvider;
 use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, genesis_lock};
@@ -124,6 +127,35 @@ fn tampered_log(
     authorization_signer: &Multikey,
     ring: Vec<Multikey>,
 ) -> Log {
+    tampered_log_with_bindings(
+        container,
+        commit_key,
+        authorization_signer,
+        ring,
+        Vec::new(),
+    )
+}
+
+/// the tampered-genesis build over a caller's binding list
+///
+/// The binding list the genesis entry stages, whose break of the
+/// binding-list rules the binding rule suites pin: the container and
+/// the VLAD signature ride their canonical forms, so the resolve passes
+/// and the rejection the replay reports is the binding rule's alone.
+///
+/// # Panics
+///
+/// Panics when a well formed tamper build rejects: the suites treat
+/// the build side as permissive, so a rejection here is a fixture
+/// defect, not the tamper's rejection.
+#[must_use]
+fn tampered_log_with_bindings(
+    container: &Multiproof,
+    commit_key: &Multikey,
+    authorization_signer: &Multikey,
+    ring: Vec<Multikey>,
+    bindings: Vec<LockBinding>,
+) -> Log {
     let (vlad, _leaf) = VladBuilder::default()
         .with_signing_key(commit_key)
         .with_message(&vlad_message_bytes(container))
@@ -143,7 +175,7 @@ fn tampered_log(
     let builder = PlogProvider::new(Purpose::EventAuthorization, ring)
         .persist_with(|_successor: &Multikey| {});
     let inputs = BuildInputs {
-        bindings: Vec::new(),
+        bindings,
         governing: Vec::new(),
         op_signers: Vec::new(),
         change_signers: BTreeMap::new(),
@@ -468,5 +500,114 @@ fn a_foreign_slot_codec_rejects() {
             ))
         ),
         "the foreign slot codec rejects at its key gate: {rejection:?}",
+    );
+}
+
+#[test]
+fn a_genesis_root_binding_off_the_standing_lock_rejects() {
+    // the container and the VLAD signature ride their canonical forms,
+    // so the resolve passes, and the root binding the entry stages
+    // carries the event-authorization purpose and a grant while it is
+    // not the standing entry-authorization lock, whose content address
+    // a genesis root alone carries: the binding rule rejects the root
+    let identity = merkle_lamport_vlad_key();
+    let container = genesis_lock(&public_bytes(&identity)).expect("the canonical container builds");
+    let twin = genesis_prover_twin(&public_bytes(&identity));
+    let root = LockBinding::new(Key::default(), twin).expect("the twin root binds");
+    let log = tampered_log_with_bindings(
+        &container,
+        &identity,
+        &identity,
+        vec![identity.clone()],
+        vec![root],
+    );
+    let rejection = first_rejection(&log);
+    assert!(
+        matches!(
+            rejection,
+            Some(PlogError::Proposal(
+                ProposalError::RootNotEntryAuthorizationLock
+            ))
+        ),
+        "the root off the standing lock rejects at the binding rule: {rejection:?}",
+    );
+}
+
+#[test]
+fn a_genesis_without_a_root_binding_rejects() {
+    // the entry stages no binding at the root, while the container and
+    // the VLAD signature stay in their canonical forms, so the resolve
+    // passes and the binding list rule rejects the list whose root
+    // binding is missing
+    let identity = merkle_lamport_vlad_key();
+    let container = genesis_lock(&public_bytes(&identity)).expect("the canonical container builds");
+    let log = tampered_log_with_bindings(
+        &container,
+        &identity,
+        &identity,
+        vec![identity.clone()],
+        Vec::new(),
+    );
+    let rejection = first_rejection(&log);
+    assert!(
+        matches!(
+            rejection,
+            Some(PlogError::Proposal(ProposalError::MissingRootBinding))
+        ),
+        "the rootless binding list rejects at the binding rule: {rejection:?}",
+    );
+}
+
+#[test]
+fn a_genesis_root_binding_without_a_grant_rejects() {
+    // the root binding carries the event-authorization purpose, but the
+    // verifier transcript carries no signature, threshold, or possession
+    // check, so the grant rule of the binding list rejects the root
+    let identity = merkle_lamport_vlad_key();
+    let container = genesis_lock(&public_bytes(&identity)).expect("the canonical container builds");
+    let plain = custom_verifier(
+        Purpose::EventAuthorization,
+        vec![bytes_value(b"one"), bytes_value(b"two")],
+        vec![push(1), push(2), push(1), LockInstruction::CheckEqVerify],
+    );
+    let root = LockBinding::new(Key::default(), plain).expect("the plain root binds");
+    let log = tampered_log_with_bindings(
+        &container,
+        &identity,
+        &identity,
+        vec![identity.clone()],
+        vec![root],
+    );
+    let rejection = first_rejection(&log);
+    assert!(
+        matches!(
+            rejection,
+            Some(PlogError::Proposal(ProposalError::RootBindingNotGrant))
+        ),
+        "the root without a grant rejects at the grant rule: {rejection:?}",
+    );
+}
+
+#[test]
+fn the_genesis_entry_appends_to_an_empty_log() {
+    // the empty log carries no governing list, and the gate of the
+    // append reads the binding list the genesis entry stages as the
+    // governing list of its own checks, so the standing grant at the
+    // root serves the collections of the entry and the append commits
+    let genesis = ceremony();
+    let mut log = LogBuilder::new()
+        .with_vlad(&genesis.vlad)
+        .try_build()
+        .expect("the empty log builds");
+    // the empty record of the site: the canonical zero-count export,
+    // which the append imports as the seed of the entry's runs
+    log.consumed_one_time = OneTimePairs::new().export();
+    log.try_append(&genesis.genesis_entry)
+        .unwrap_or_else(|why| panic!("the genesis entry appends to the empty log: {why}"));
+    let counts = pass_counts(&log);
+    assert_eq!(
+        counts,
+        Vec::from([(0_u64, 0_u32)]),
+        "the genesis run reports count zero",
     );
 }

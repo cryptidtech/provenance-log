@@ -167,8 +167,9 @@ impl LockInstruction {
 
 impl InstructionSet for LockInstruction {
     /// Convert one instruction of the full table. The instructions of
-    /// the tags 21 to 25 and 28 to 30 return `None`: the lock set does
-    /// not carry them.
+    /// the tags 21 to 25 and 28 return `None`, as does each future tag
+    /// of the table, and the MPCitH pair of the tags 18 and 19 returns
+    /// `None` in a build without the `mpcith` feature.
     fn from_instruction(instruction: Instruction) -> Option<Self> {
         match instruction {
             Instruction::Push(index) => Some(Self::Push(index)),
@@ -189,7 +190,13 @@ impl InstructionSet for LockInstruction {
             Instruction::CheckDetachedSignatureVerify => Some(Self::CheckDetachedSignatureVerify),
             Instruction::CheckPreimage => Some(Self::CheckPreimage),
             Instruction::CheckPreimageVerify => Some(Self::CheckPreimageVerify),
+            // the MPCitH pair of the table rides the `mpcith` feature: a
+            // build without it rejects the two tags at the set
+            // conversion, and every wire of a lock over them fails
+            // closed at its decode
+            #[cfg(feature = "mpcith")]
             Instruction::CheckMpcith => Some(Self::CheckMpcith),
+            #[cfg(feature = "mpcith")]
             Instruction::CheckMpcithVerify => Some(Self::CheckMpcithVerify),
             Instruction::CheckEqVerify => Some(Self::CheckEqVerify),
             Instruction::CheckThreshold(minimum, signers) => {
@@ -330,11 +337,16 @@ mod tests {
         assert_eq!(MAX_THRESHOLD_SIGNERS, 32);
     }
 
-    /// the set holds 25 instructions, and each one keeps the tag of the
-    /// full table; every other tag of the table rejects
+    /// the set holds 25 tags, and each selected one keeps the tag of
+    /// the full table; every other tag of the table rejects, and the
+    /// MPCitH pair of the table rejects with it in a build without the
+    /// `mpcith` feature
     #[test]
     fn test_set_selection() {
         let table = full_table();
+        #[cfg(not(feature = "mpcith"))]
+        let outside = [18u64, 19, 21, 22, 23, 24, 25, 28];
+        #[cfg(feature = "mpcith")]
         let outside = [21u64, 22, 23, 24, 25, 28];
         let mut selected = Vec::new();
         for instruction in &table {
@@ -348,7 +360,12 @@ mod tests {
             }
         }
         selected.sort_unstable();
-        assert_eq!(selected, LockInstruction::TAGS);
+        let expected = LockInstruction::TAGS
+            .iter()
+            .copied()
+            .filter(|tag| !outside.contains(tag))
+            .collect::<Vec<u64>>();
+        assert_eq!(selected, expected);
     }
 
     /// the selection of the pushed index round trips, and every

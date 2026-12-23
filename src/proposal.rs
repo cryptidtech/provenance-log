@@ -197,8 +197,10 @@ fn is_private_codec(codec: Codec) -> bool {
 ///
 /// An update whose value decodes as a `Multikey` must have its path
 /// under `/keys/`, and an update under `/keys/` must carry a public
-/// `Multikey` value. A delete under `/keys/` takes no value, and the
-/// rule binds no delete. When one op publishes a key, the governing
+/// `Multikey` value whose codec names a signing key, which the
+/// possession run of the publication proves. A delete under `/keys/`
+/// rejects on the rule: the rule binds no delete of the key store.
+/// When one op publishes a key, the governing
 /// list must carry one binding at the branch `/keys/` whose lock is the
 /// standing key-publication lock, so the entry's publication runs prove the
 /// possession of every key the entry publishes.
@@ -208,13 +210,27 @@ fn is_private_codec(codec: Codec) -> bool {
 /// Reports [`ProposalError::MultikeyOutsideKeysPath`],
 /// [`ProposalError::KeysPathNotMultikey`],
 /// [`ProposalError::KeysPathPrivateKey`],
+/// [`ProposalError::KeysPathNotSigningKey`],
+/// [`ProposalError::KeysPathDelete`],
 /// [`ProposalError::MissingKeysBinding`], and
 /// [`ProposalError::KeysBindingNotStanding`].
 ///
 pub(crate) fn check_keys_rule(ops: &[Op], governing: &[LockBinding]) -> Result<(), crate::Error> {
     for op in ops {
-        let Op::Update(path, value) = op else {
-            continue;
+        let (path, value) = match op {
+            Op::Update(path, value) => (path, value),
+            // a delete under /keys/ rejects on the rule: the key store
+            // carries publications alone, and the possession of one
+            // deleted key has no publication the run proves
+            Op::Delete(path) => {
+                if under_keys_path(path) {
+                    return Err(ProposalError::KeysPathDelete {
+                        path: path.to_string(),
+                    }
+                    .into());
+                }
+                continue;
+            }
         };
         let Value::Data(blob) = value else {
             if under_keys_path(path) {
@@ -238,6 +254,16 @@ pub(crate) fn check_keys_rule(ops: &[Op], governing: &[LockBinding]) -> Result<(
             if is_private_codec(key.codec()) {
                 return Err(ProposalError::KeysPathPrivateKey {
                     path: path.to_string(),
+                }
+                .into());
+            }
+            // every published key is one signing key: the possession run
+            // proves the published key through its signing suite, and a
+            // public codec whose suite names no signing key rejects
+            if crate::provider::signing_codec_for_public_key(key.codec()).is_none() {
+                return Err(ProposalError::KeysPathNotSigningKey {
+                    path: path.to_string(),
+                    codec: key.codec(),
                 }
                 .into());
             }
@@ -466,6 +492,39 @@ pub(crate) fn schedule_governing<'b>(
     }
 }
 
+/// the gate rules of one entry over one governing list
+///
+/// The bundle runs the structural checks of the gate, in the order the
+/// gate applies them around its run resolve: the keys rule of rule 7,
+/// the binding-list checks of rule 3 and rule 8, and the
+/// collection-grant check of rules 5 and 7. Every check reads the list
+/// [`schedule_governing`] names, so a genesis entry holds its own
+/// binding list to the rules and every other entry reads the governing
+/// list the previous entry carries.
+///
+/// The verification pass of the log calls the bundle on the one path
+/// every entry verification shares, so the replay of a log and the fork
+/// candidates hold the same rules the gate of an append holds, and a
+/// log whose entries no gate saw plays by them in its verification.
+///
+/// # Errors
+///
+/// Reports the rejections of [`check_keys_rule`],
+/// [`check_binding_list`], and [`check_collection_grants`].
+///
+pub(crate) fn check_gate_rules(
+    entry: &Entry,
+    governing: &[LockBinding],
+) -> Result<(), crate::Error> {
+    check_keys_rule(entry.ops(), schedule_governing(entry, governing))?;
+    check_binding_list(entry)?;
+    check_collection_grants(
+        entry.ops(),
+        schedule_governing(entry, governing),
+        entry.locks(),
+    )
+}
+
 /// the exact-proofs rule of rule 9
 ///
 /// `Entry.proofs` holds exactly the proof names the decision rule
@@ -659,7 +718,11 @@ pub fn gate(entry: &Entry, committed: &Kvp, governing: &[LockBinding]) -> Result
     // the entry before any run evaluates
     resolve_runs(entry, governing)?;
     check_binding_list(entry)?;
-    check_collection_grants(entry.ops(), governing, entry.locks())?;
+    check_collection_grants(
+        entry.ops(),
+        schedule_governing(entry, governing),
+        entry.locks(),
+    )?;
     check_exact_proofs(entry, governing)?;
     Ok(())
 }
@@ -852,14 +915,17 @@ mod tests {
     }
 
     /// the keys rule of the gate holds every multikey under /keys/ and
-    /// every update under /keys/ to one public multikey, and a key
-    /// publication to one standing key-publication branch binding at
-    /// /keys/
+    /// every update under /keys/ to one public signing-key multikey,
+    /// with a key publication to one standing key-publication branch
+    /// binding at /keys and a delete under /keys/ to one rejection
     #[test]
     fn test_the_keys_rule_rejects() {
         use super::check_keys_rule;
         use crate::transcripts::KEY_PUBLICATION_LOCK;
-        let public = multikey_bytes(multi_codec::Codec::Ed25519Pub);
+        // the public fixture carries MlDsa65, whose codec names one
+        // signing suite over every profile of the build: the classical
+        // rows of the map ride the builds without the `pqc` profile
+        let public = multikey_bytes(multi_codec::Codec::MlDsa65Pub);
         let private = multikey_bytes(multi_codec::Codec::Ed25519Priv);
         let standing = vec![binding("/keys/", (*KEY_PUBLICATION_LOCK).clone())];
         // one public multikey under /keys/ passes over the standing list
@@ -896,6 +962,22 @@ mod tests {
             ),
             "the private key rejects: {error:?}"
         );
+        // one public multikey whose codec names no signing key
+        // rejects: a KEM key publication carries no signing suite the
+        // possession run proves
+        let kem = vec![Op::Update(
+            Key::try_from("/keys/kem").expect("the path builds"),
+            Value::Data(multikey_bytes(multi_codec::Codec::Mlkem768Pub)),
+        )];
+        let error = check_keys_rule(&kem, &standing).expect_err("the KEM key rejects");
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Proposal(ProposalError::KeysPathNotSigningKey { path, codec })
+                    if path == "/keys/kem" && *codec == multi_codec::Codec::Mlkem768Pub
+            ),
+            "the KEM key rejects: {error:?}"
+        );
         // one non-multikey update under /keys/ rejects
         let not_a_key = vec![Op::Update(
             Key::try_from("/keys/note").expect("the path builds"),
@@ -925,11 +1007,21 @@ mod tests {
             ),
             "the outside private key rejects: {error:?}"
         );
-        // one delete under /keys/ needs no value, and the rule binds it not
+        // one delete under /keys/ rejects on the rule: the rule binds
+        // no delete of the key store
         let delete = vec![Op::Delete(
             Key::try_from("/keys/old").expect("the path builds"),
         )];
-        check_keys_rule(&delete, &standing).expect("the delete carries no value");
+        let error =
+            check_keys_rule(&delete, &standing).expect_err("the delete under /keys/ rejects");
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Proposal(ProposalError::KeysPathDelete { path })
+                    if path == "/keys/old"
+            ),
+            "the delete under /keys/ rejects: {error:?}"
+        );
     }
 
     /// a key publication needs the standing key-publication binding at
@@ -939,8 +1031,10 @@ mod tests {
         use super::check_keys_rule;
         use crate::transcripts::KEY_PUBLICATION_LOCK;
 
-        // one public multikey update under /keys/ publishes a key
-        let public = multikey_bytes(multi_codec::Codec::Ed25519Pub);
+        // one public multikey update under /keys/ publishes a key:
+        // the fixture carries MlDsa65, whose codec names one signing
+        // suite over every profile of the build
+        let public = multikey_bytes(multi_codec::Codec::MlDsa65Pub);
         let ok = vec![Op::Update(
             Key::try_from("/keys/primary").expect("the path builds"),
             Value::Data(public),
