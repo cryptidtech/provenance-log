@@ -18,26 +18,26 @@
 //!    names.
 //! 2. Make the ephemeral depth-1 merkle-Lamport key. It has two leaves,
 //!    leaf 0 and leaf 1, and it signs exactly two signatures.
-//! 3. Make the genesis lock: the canonical genesis verifier over the
-//!    ephemeral public key. Its purpose is event authorization, and its
-//!    transcript checks the VLAD combined commit and the genesis entry
-//!    proof over one challenge.
+//! 3. Make the genesis lock: the verifier-only canonical genesis
+//!    verifier over the ephemeral public key. Its purpose is event
+//!    authorization, and its transcript checks the genesis entry proof
+//!    over one challenge.
 //! 4. Sign the canonical bytes of the genesis lock with leaf 0 of the
 //!    ephemeral key, as a combined commit. This is the VLAD, and the
 //!    message of the VLAD is the genesis lock.
 //! 5. Stage the genesis entry body: the VLAD, the sequence number zero
 //!    and the null links, the binding at the root that carries the
-//!    genesis lock, and the two ops that publish the public keys at
-//!    `/keys/primary` and `/keys/recovery`.
+//!    standing entry-authorization lock, and the two ops that publish
+//!    the public keys at `/keys/primary` and `/keys/recovery`.
 //! 6. Build the entry through the build order. The possession proof of
 //!    each published key runs first and consumes leaf 0 of its key, and
-//!    the genesis prover signs the genesis challenge with leaf 1 of the
-//!    ephemeral key, whose proof rides at `entry`.
+//!    the prover twin of the genesis lock signs the genesis challenge
+//!    with leaf 1 of the ephemeral key, whose proof rides at `entry`.
 //! 7. Drop the ephemeral secret after the second signature. The advanced
 //!    state drops with the ceremony scope, and nothing of the pair is
 //!    ever persisted.
-//! 8. Validate the entry through the log replay, which runs the genesis
-//!    lock as the entry authorization.
+//! 8. Validate the entry through the log replay, which runs the
+//!    verifier-only genesis lock as the entry authorization.
 //! 9. Publish the VLAD, the genesis entry with its proofs, the advanced
 //!    primary state, and the recovery share set as one unit.
 
@@ -51,7 +51,7 @@ use crate::pairs::{Kvp, OneTimePairs};
 use crate::proof::{Multiproof, Purpose};
 use crate::provider::guard::LeafViolation;
 use crate::provider::{PlogProvider, PlogProviders, ProviderFactory, SignStateGuard};
-use crate::transcripts::genesis_lock;
+use crate::transcripts::{genesis_lock, genesis_prover_lock};
 use crate::types::SeqNo;
 use crate::value::Value;
 use multi_cid::Cid;
@@ -96,6 +96,10 @@ const RECOVERY_PATH: &str = "/keys/recovery";
 /// proof carries.
 #[cfg(not(feature = "fips"))]
 const GENESIS_KEY_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleBlake3512Priv;
+/// the public form of [`GENESIS_KEY_CODEC`], the codec the ephemeral
+/// slot gate of the genesis model accepts
+#[cfg(not(feature = "fips"))]
+const GENESIS_PUBLIC_KEY_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleBlake3512Pub;
 #[cfg(not(feature = "fips"))]
 const GENESIS_SHARE_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleBlake3512PrivShare;
 #[cfg(not(feature = "fips"))]
@@ -113,6 +117,10 @@ const GENESIS_SHARE_SIGNATURE_CODEC: multi_codec::Codec =
 /// recovery signature the entry proof carries.
 #[cfg(feature = "fips")]
 const GENESIS_KEY_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleSha2512Priv;
+/// the public form of [`GENESIS_KEY_CODEC`], the codec the ephemeral
+/// slot gate of the genesis model accepts
+#[cfg(feature = "fips")]
+const GENESIS_PUBLIC_KEY_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleSha2512Pub;
 #[cfg(feature = "fips")]
 const GENESIS_SHARE_CODEC: multi_codec::Codec = multi_codec::Codec::LamportMerkleSha2512PrivShare;
 #[cfg(feature = "fips")]
@@ -150,13 +158,13 @@ const MAX_TREE_DEPTH: usize = 3;
 #[derive(Clone, Debug)]
 pub struct Genesis {
     /// the assembled log: the VLAD and the genesis entry, which verify
-    /// through the genesis lock the VLAD carries
+    /// through the verifier-only genesis lock the VLAD carries
     pub log: Log,
     /// the VLAD the genesis ceremony minted, the log's own identifier
     pub vlad: Vlad,
     /// the genesis entry: seqno zero, null links, the root binding whose
-    /// lock is the genesis lock, and the two standing keys with their
-    /// possession proofs
+    /// lock is the standing entry-authorization lock, and the two
+    /// standing keys with their possession proofs
     pub genesis_entry: crate::Entry,
     /// the advanced primary secret the ceremony left after its own
     /// possession proof, whose leaf 1 serves the log's next primary
@@ -170,13 +178,17 @@ pub struct Genesis {
 /// run the canonical genesis ceremony
 ///
 /// The construction mints the standing keys and the ephemeral pair over
-/// the caller's entropy source, signs the genesis lock with leaf 0 of the
+/// the caller's entropy source, holds the ephemeral to its two-leaf
+/// preflight, signs the verifier-only genesis lock with leaf 0 of the
 /// ephemeral key as the VLAD, builds the genesis entry through the build
-/// order, which proves possession of both standing keys with leaf 0 and
-/// signs the genesis challenge with leaf 1 of the ephemeral key, splits
-/// the recovery tier into its `t`-of-`n` shares, drops every ephemeral
-/// secret, and validates the assembled set through the log replay before
-/// anything returns. The returned set is the one unit a site adopts.
+/// order — which proves possession of both standing keys with leaf 0 and
+/// signs the genesis challenge with leaf 1 of the ephemeral key — over
+/// the standing entry-authorization lock at the binding root and the
+/// standing key-publication lock at `/keys`, splits the recovery tier
+/// into its `t`-of-`n` shares over the caller's entropy source, drops
+/// every ephemeral secret, and validates the assembled set through the
+/// log replay before anything returns. The returned set is the one unit
+/// a site adopts.
 ///
 /// # Arguments
 ///
@@ -257,15 +269,22 @@ where
     // proofs consume leaf 0 and whose leaf 1 serves the later signatures
     let primary = step("key minting", mint_stateful_key(rng))?;
     let recovery = step("key minting", mint_stateful_key(rng))?;
-    // the ephemeral pair of the genesis binding: it signs exactly twice
+    // the ephemeral pair of the genesis binding: it signs exactly twice,
+    // and its preflight holds the tree to the two-leaf shape before the
+    // commit spends its first leaf
     let ephemeral = step("key minting", mint_stateful_key(rng))?;
+    preflight_ephemeral_key(&ephemeral)?;
     let primary_public = step("key minting", public_key_bytes(&primary))?;
     let recovery_public = step("key minting", public_key_bytes(&recovery))?;
     let ephemeral_public = step("key minting", public_key(&ephemeral))?;
 
-    // the genesis lock: the canonical genesis lock over the ephemeral
-    // public key, whose message the VLAD commit binds
-    let genesis_lock = genesis_lock(&primary_handle_bytes(&ephemeral_public));
+    // the genesis lock: the canonical verifier-only genesis lock over
+    // the ephemeral public key, whose message the VLAD commit carries,
+    // and the build twin whose prover transcript the ceremony runs
+    let genesis_lock = step(
+        "genesis container",
+        genesis_lock(&primary_handle_bytes(&ephemeral_public)),
+    )?;
     step(
         "genesis container",
         check_authorization_container(&genesis_lock),
@@ -297,13 +316,16 @@ where
         ),
     ];
 
-    // the binding set after the entry: the genesis lock carries the
+    // the binding set after the entry: the standing lock carries the
     // entry authorization at the root, and the standing key-publication
     // lock at /keys runs the possession proof of every published key
     let bindings = step(
         "genesis staging",
         LockBinding::canonical(vec![
-            LockBinding::new(Key::default(), genesis_lock.clone())?,
+            LockBinding::new(
+                Key::default(),
+                (*crate::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
+            )?,
             LockBinding::new(
                 Key::try_from("/keys/")?,
                 crate::transcripts::KEY_PUBLICATION_LOCK.clone(),
@@ -355,7 +377,7 @@ where
         governing: Vec::new(),
         op_signers: vec![Some(primary_public.clone()), Some(recovery_public.clone())],
         change_signers: BTreeMap::new(),
-        authorization_lock: genesis_lock.clone(),
+        authorization_lock: genesis_prover_lock(&primary_handle_bytes(&ephemeral_public)),
         authorization_signer: primary_handle_bytes(&ephemeral_public),
         entry_proof: None,
         genesis: true,
@@ -410,7 +432,7 @@ where
     drop(states);
     let shares = step(
         "recovery split",
-        split_recovery_shares(&recovery_advanced, threshold, share_count),
+        split_recovery_shares(&recovery_advanced, threshold, share_count, rng),
     )?;
 
     // the assembled log, and the validation the construction publishes
@@ -632,6 +654,82 @@ fn public_key(secret: &Multikey) -> Result<Multikey, multi_key::Error> {
     KeyViewBuilder::new(secret).conv().build()?.to_public_key()
 }
 
+/// the preflight of the ephemeral identity key of the ceremony
+///
+/// The identity key signs exactly two signatures: the combined commit of
+/// the VLAD, and the genesis proof of the entry. The preflight holds the
+/// key to that shape before the commit spends a leaf: the key must be a
+/// depth-one merkle-Lamport tree over the suite whose two leaves no
+/// signature consumed yet.
+///
+/// # Errors
+///
+/// Reports [`GenesisError::CeremonyFailed`] with the `identity
+/// preflight` step for a key whose tree carries another depth, whose
+/// leaves a signature already consumed, or whose state the merkle view
+/// of the build does not read.
+pub(crate) fn preflight_ephemeral_key(key: &Multikey) -> Result<(), GenesisError> {
+    const NAME: &str = "identity preflight";
+    let view = KeyViewBuilder::new(key)
+        .merkle_state()
+        .build()
+        .map_err(|why| GenesisError::CeremonyFailed {
+            step: NAME,
+            msg: why.to_string(),
+        })?;
+    let depth = view.depth().map_err(|why| GenesisError::CeremonyFailed {
+        step: NAME,
+        msg: why.to_string(),
+    })?;
+    if depth != 1 {
+        return Err(GenesisError::CeremonyFailed {
+            step: NAME,
+            msg: format!("the ephemeral tree carries the depth {depth}, not one"),
+        });
+    }
+    let next = view.next_index().map_err(|why| GenesisError::CeremonyFailed {
+        step: NAME,
+        msg: why.to_string(),
+    })?;
+    if next != 0 {
+        return Err(GenesisError::CeremonyFailed {
+            step: NAME,
+            msg: format!("the ephemeral tree already spent its leaves to index {next}"),
+        });
+    }
+    Ok(())
+}
+
+/// the slot-key gate of the genesis model
+///
+/// A published genesis log carries its ephemeral identity key as public
+/// value 1 of the genesis lock, and the verification pass holds the
+/// decoded slot to the merkle-Lamport suite the ceremony mints: the
+/// BLAKE3-512 row of the registry in the standard build, and the
+/// SHA2-512 row in the `fips` build. The gate accepts a public key of
+/// the suite row at tree depth one alone, like the `pqc` VLAD gate of
+/// multi-vlad, and runs in every build.
+///
+/// # Errors
+///
+/// Reports [`crate::error::ProposalError::GenesisEphemeralKeyUnsupported`]
+/// for a key of another codec or another tree depth.
+pub(crate) fn genesis_ephemeral_key_gate(key: &Multikey) -> Result<(), Error> {
+    if key.codec() != GENESIS_PUBLIC_KEY_CODEC {
+        return Err(crate::error::ProposalError::GenesisEphemeralKeyUnsupported.into());
+    }
+    let depth = KeyViewBuilder::new(key)
+        .merkle_state()
+        .build()
+        .map_err(|_| crate::error::ProposalError::GenesisEphemeralKeyUnsupported)?
+        .depth()
+        .map_err(|_| crate::error::ProposalError::GenesisEphemeralKeyUnsupported)?;
+    if depth != 1 {
+        return Err(crate::error::ProposalError::GenesisEphemeralKeyUnsupported.into());
+    }
+    Ok(())
+}
+
 /// the canonical public-key bytes the ops pin and the provers sign under
 ///
 /// The ops publish these bytes as one data value: the `Multikey` bytes
@@ -658,6 +756,14 @@ fn ceremony_key(name: &'static str) -> Result<Key, Error> {
         .into()
     })
 }
+
+/// the public-value index of the ephemeral slot of the genesis lock
+///
+/// The verifier-only genesis lock carries the ephemeral identity key as
+/// the first value beside public value 0, the hash-codec sigil of the
+/// table: the slot the VLAD signature of a published genesis log
+/// verifies under, which the verification pass read and the gate holds.
+pub(crate) const EPHEMERAL_SLOT: usize = 1;
 
 /// the form rules the genesis container must carry
 ///
@@ -686,16 +792,19 @@ fn check_authorization_container(lock: &Multiproof) -> Result<(), Error> {
 /// The split runs over the leaf-1 state the possession proof left, so
 /// every share's next signature is the leaf the split carried. The
 /// shares are real material in the holders' possession, and the crate
-/// holds no split copy of the full state beyond the call.
-fn split_recovery_shares(
+/// holds no split copy of the full state beyond the call. The share mint
+/// draws from the caller's entropy source, so a share set the caller
+/// regenerates over the same seeded generator carries the same bytes.
+fn split_recovery_shares<R: CryptoRng>(
     advanced: &Multikey,
     threshold: usize,
     share_count: usize,
+    rng: &mut R,
 ) -> Result<Vec<Multikey>, multi_key::Error> {
     KeyViewBuilder::new(advanced)
         .threshold()
         .build()?
-        .split(threshold, share_count)
+        .split_with_rng(threshold, share_count, rng)
 }
 
 /// parse the share identifier and the leaf index of one signature share
@@ -756,9 +865,11 @@ fn step<T, E: std::fmt::Display>(name: &'static str, result: Result<T, E>) -> Re
 #[cfg(test)]
 mod tests {
     use super::{
-        GENESIS_SHARE_CODEC, GENESIS_SHARE_SIGNATURE_CODEC, GENESIS_SIGNATURE_CODEC, Genesis,
-        LAMPORT_DIGEST_BITS, LAMPORT_DIGEST_BYTES, PRIMARY_PATH, RECOVERY_PATH, SHARE_TAIL_BYTES,
-        combine_recovery_shares, public_key_bytes, record_recovery_share, recovery_share_sign, run,
+        GENESIS_KEY_CODEC, GENESIS_SHARE_CODEC, GENESIS_SHARE_SIGNATURE_CODEC,
+        GENESIS_SIGNATURE_CODEC, Genesis, LAMPORT_DIGEST_BITS, LAMPORT_DIGEST_BYTES,
+        PRIMARY_PATH, RECOVERY_PATH, SHARE_TAIL_BYTES, combine_recovery_shares,
+        mint_stateful_key, preflight_ephemeral_key, public_key_bytes, record_recovery_share,
+        recovery_share_sign, run,
     };
     use crate::entry::Entry;
     use crate::error::{Error, GenesisError};
@@ -770,6 +881,7 @@ mod tests {
     use crate::types::{CheckCount, SeqNo, Version};
     use crate::value::Value;
     use multi_cid::Cid;
+    use multi_key::ViewBuilder as KeyViewBuilder;
     use multi_proof::provider::CryptoProvider as _;
     use multi_sig::Multisig;
     use multi_trait::Null as _;
@@ -1286,6 +1398,61 @@ mod tests {
         let anonymous = share_material(1, 1, 0, 2);
         let rejected = record_recovery_share(&mut guard, &[3u8; 66], &anonymous);
         assert!(rejected.is_err(), "the identifier-less share rejects");
+    }
+
+    /// the preflight accepts the two-leaf fresh tree the ceremony mints,
+    /// and rejects a wider tree and a tree whose leaf a signature spent
+    #[test]
+    fn test_the_preflight_holds_the_ephemeral_to_two_unspent_leaves() {
+        // the ceremony shape: the fresh depth-one tree passes
+        let fresh = mint_stateful_key(&mut rand_010::rng())
+            .expect("the ceremony shape mints");
+        let accepted = preflight_ephemeral_key(&fresh);
+        assert!(accepted.is_ok(), "the fresh two-leaf tree passes: {accepted:?}");
+
+        // a wider tree rejects the preflight at its depth
+        let codec = GENESIS_KEY_CODEC;
+        let wide = multi_key::Builder::new_from_random_bytes_with_depth(
+            codec,
+            2,
+            &mut rand_010::rng(),
+        )
+        .expect("the wide tree stages")
+        .try_build()
+        .expect("the wide tree mints");
+        let Err(rejected) = preflight_ephemeral_key(&wide) else {
+            panic!("the four-leaf tree rejects the preflight");
+        };
+        assert!(
+            rejected
+                .to_string()
+                .contains("the ephemeral tree carries the depth 2"),
+            "the preflight names the wide tree: {rejected}",
+        );
+
+        // a tree whose first leaf a signature spent rejects the preflight
+        let spent_key = multi_key::Builder::new_from_random_bytes_with_depth(
+            codec,
+            1,
+            &mut rand_010::rng(),
+        )
+        .expect("the spent tree stages")
+        .try_build()
+        .expect("the spent tree mints");
+        let view = KeyViewBuilder::new(&spent_key)
+            .sign()
+            .build()
+            .expect("the sign view dispatches");
+        let (_consumed, advanced) = view
+            .sign_advance(&[7u8; 32], true, None)
+            .expect("the leaf signs");
+        let Err(rejected) = preflight_ephemeral_key(&advanced) else {
+            panic!("the tree with one spent leaf rejects the preflight");
+        };
+        assert!(
+            rejected.to_string().contains("already spent"),
+            "the preflight names the spent tree: {rejected}",
+        );
     }
 
     /// one merkle-Lamport share-signature blob over the given fields

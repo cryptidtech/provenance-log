@@ -18,9 +18,13 @@
 //! are containers whose every public value is a reference or a constant
 //! byte string, so the containers are constants of this crate. The
 //! genesis lock carries one dynamic byte string, the ephemeral public
-//! key, so a function builds it per run. The MPC-in-the-head key suites
-//! stay unimplemented in this release, so every lock here carries the
-//! signature family.
+//! key, so a function builds it per run. The genesis lock is the one
+//! verifier-only container of this module: the VLAD the genesis
+//! ceremony commits carries its bytes, and the published log runs its
+//! verifier transcript alone, while the build runs the prover twin
+//! [`genesis_prover_lock`] the ceremony keeps crate-private. The
+//! MPC-in-the-head key suites stay unimplemented in this release, so
+//! every lock here carries the signature family.
 //!
 //! Public value 0 of each lock is the sigil of SHA2-512, the default
 //! hash of the container builder. No squeeze of these locks carries a
@@ -229,11 +233,6 @@ fn check_detached() -> LockInstruction {
     LockInstruction::CheckDetachedSignature
 }
 
-/// one combined-signature verify form
-fn check_combined_verify() -> LockInstruction {
-    LockInstruction::CheckCombinedSignatureVerify
-}
-
 /// one hash of the stacked data under the stacked codec
 fn hash() -> LockInstruction {
     LockInstruction::Hash
@@ -274,27 +273,76 @@ fn canonical(
         .expect("every canonical lock table is build time checked")
 }
 
-/// the canonical genesis lock: the lock of one genesis ceremony
+/// The verifier-only genesis lock of the log: the container the genesis
+/// VLAD carries
 ///
-/// The verifier checks the combined signature of the VLAD over the inner
-/// Multisig and the container, and the detached check of the genesis
-/// entry proof over one challenge, so a valid genesis entry passes with
-/// `Success(0)`. The byte string of the ephemeral public key is the only
-/// dynamic slot.
+/// The verifier pushes the stored entry proof of the genesis entry,
+/// absorbs the `/entry` value under the label `entry`, squeezes one
+/// 64-octet challenge under the label `sign-message`, and checks the
+/// proof against the ephemeral public key: the one signature the VLAD
+/// commit carries beside it. A valid genesis entry passes with
+/// `Success(0)`.
 ///
-/// The prover repeats the entry absorption and the squeeze, and signs
-/// with the key that the relative name `signer` names.
+/// The container carries no prover transcript: the verification pass of
+/// a published log runs the verifier alone, and the genesis ceremony's
+/// build runs the prover twin [`genesis_prover_lock`] instead, whose
+/// verifier transcript is the same program and whose value order keeps
+/// the verifier value indices of this container.
+///
+/// The byte string of the ephemeral public key is the only dynamic
+/// slot.
+///
+/// # Errors
+///
+/// Reports the container rejection of the builder, which rejects a slot
+/// whose byte string exceeds the public-value cap, like every container
+/// table.
+pub fn genesis_lock(ephemeral_public_key: &[u8]) -> Result<Multiproof, crate::Error> {
+    Ok(Builder::<Purpose, Family, PlogEngine>::engine(
+        Purpose::EventAuthorization,
+        Family::Signature,
+    )
+    .public_values(vec![
+        bytes_value(ephemeral_public_key),
+        reference("/proofs/entry"),
+        bytes_value(b"entry"),
+        reference("/entry"),
+        bytes_value(b"sign-message"),
+    ])
+    .verifier(vec![
+        push(2),
+        push(3),
+        push(4),
+        absorb(),
+        push(5),
+        squeeze(),
+        push(1),
+        check_detached(),
+    ])
+    .try_build()?)
+}
+
+/// The prover twin of the genesis lock: the container the genesis
+/// ceremony's build runs
+///
+/// The twin carries the same public values and the same verifier
+/// transcript as [`genesis_lock`], with the relative name `signer` last
+/// in the value table and the prover transcript whose `sign` closes the
+/// run, so both runs derive the same challenge from the same values
+/// under the same labels. Only the ceremony build uses the twin: the
+/// build inputs stage it as the `authorization_lock`, and the VLAD
+/// carries the verifier-only container.
+///
+/// The prover lock appends `signer` after all shared public values, so
+/// the verifier value indices of the verifier-only lock carry over.
 ///
 /// # Panics
 ///
 /// The table is build time checked, and no canonical name can reject.
-#[must_use]
-pub fn genesis_lock(ephemeral_public_key: &[u8]) -> Multiproof {
+pub(crate) fn genesis_prover_lock(ephemeral_public_key: &[u8]) -> Multiproof {
     canonical(
         Purpose::EventAuthorization,
         vec![
-            reference("/ctx/vlad/multisig"),
-            reference("/ctx/container"),
             bytes_value(ephemeral_public_key),
             reference("/proofs/entry"),
             bytes_value(b"entry"),
@@ -303,34 +351,22 @@ pub fn genesis_lock(ephemeral_public_key: &[u8]) -> Multiproof {
             signer_reference(),
         ],
         vec![
-            push(1),
             push(2),
             push(3),
-            check_combined_verify(),
             push(4),
-            push(5),
-            push(6),
             absorb(),
-            push(7),
+            push(5),
             squeeze(),
-            push(3),
+            push(1),
             check_detached(),
         ],
-        vec![
-            push(5),
-            push(6),
-            absorb(),
-            push(7),
-            squeeze(),
-            push(8),
-            sign(),
-        ],
+        vec![push(3), push(4), absorb(), push(5), squeeze(), push(6), sign()],
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, genesis_lock};
+    use super::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, genesis_lock, genesis_prover_lock};
     use crate::proof::{Family, Multiproof, Purpose};
     use multi_proof::PublicValue;
     use multi_transcript::TranscriptRole;
@@ -409,31 +445,52 @@ mod tests {
         );
     }
 
-    /// the genesis lock checks the combined signature and the entry
-    /// proof, and its prover ends with one `sign`
+    /// the genesis lock is the verifier-only container over the
+    /// ephemeral slot: six public values beside the sigil, one detached
+    /// check, and no prover transcript
     #[test]
     fn test_genesis_lock() {
-        let lock = genesis_lock(&[9u8; 32]);
+        let lock = genesis_lock(&[9u8; 32]).expect("the genesis lock table builds");
         assert_eq!(lock.purpose(), &Purpose::EventAuthorization);
         assert_eq!(lock.family(), &Family::Signature);
-        assert_eq!(lock.public_values().len(), 9);
+        assert_eq!(lock.public_values().len(), 6);
         assert_eq!(sigil_of(&lock), vec![0x13]);
-        assert_eq!(
-            verifier_tags(&lock),
-            vec![0, 0, 0, 13, 0, 0, 0, 5, 0, 6, 0, 14]
+        assert_eq!(verifier_tags(&lock), vec![0, 0, 0, 5, 0, 6, 0, 14]);
+        assert!(
+            lock.prover_transcript().is_none(),
+            "the published genesis lock carries no prover transcript",
         );
+    }
+
+    /// the genesis prover twin carries the signer value after the shared
+    /// values, the same verifier program, and one prover transcript that
+    /// ends with one `sign`
+    #[test]
+    fn test_genesis_prover_lock() {
+        let lock = genesis_prover_lock(&[9u8; 32]);
+        assert_eq!(lock.purpose(), &Purpose::EventAuthorization);
+        assert_eq!(lock.family(), &Family::Signature);
+        assert_eq!(lock.public_values().len(), 7);
+        assert_eq!(sigil_of(&lock), vec![0x13]);
+        assert_eq!(verifier_tags(&lock), vec![0, 0, 0, 5, 0, 6, 0, 14]);
         assert_eq!(prover_tags(&lock), vec![0, 0, 5, 0, 6, 0, 8]);
     }
 
     /// every canonical lock carries the verifier role on its verifier
-    /// transcript and the prover role on its prover transcript
+    /// transcript and the prover role on its prover transcript, and the
+    /// verifier-only genesis lock carries no prover transcript
     #[test]
     fn test_transcript_roles() {
-        let genesis = genesis_lock(&[9u8; 32]);
-        for lock in [&*ENTRY_AUTHORIZATION_LOCK, &*KEY_PUBLICATION_LOCK, &genesis] {
+        let genesis = genesis_lock(&[9u8; 32]).expect("the genesis lock table builds");
+        for lock in [&*ENTRY_AUTHORIZATION_LOCK, &*KEY_PUBLICATION_LOCK] {
             assert_eq!(lock.verifier_transcript().role(), TranscriptRole::Verifier);
             let prover = lock.prover_transcript().expect("a canonical prover");
             assert_eq!(prover.role(), TranscriptRole::Prover);
         }
+        assert_eq!(genesis.verifier_transcript().role(), TranscriptRole::Verifier);
+        assert!(
+            genesis.prover_transcript().is_none(),
+            "the published genesis lock carries no prover transcript",
+        );
     }
 }

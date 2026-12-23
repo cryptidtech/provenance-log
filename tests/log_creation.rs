@@ -13,9 +13,9 @@
 mod common;
 
 use common::{
-    NullProvider, Site, append_entry_over, append_site_entry, build_entry, data_op, delete_op,
-    digest_of, links_of, ml_dsa_key_of, next_seqno, public_bytes, site_lock, standing_bindings,
-    standing_inputs, value_op,
+    NullProvider, Site, Signer, append_entry_over, append_site_entry, build_entry, data_op,
+    delete_op, digest_of, links_of, ml_dsa_key_of, next_seqno, public_bytes, site_lock,
+    standing_bindings, standing_inputs, value_op,
 };
 use multi_cid::Cid;
 use multi_trait::EncodeInto as _;
@@ -190,7 +190,9 @@ fn a_multi_entry_log_appends_in_order_and_advances() {
     let fresh = ml_dsa_key_of(33);
     let fresh_public = public_bytes(&fresh);
     // the signer admits the fresh key, so the build proves the
-    // possession of the key it publishes
+    // possession of the key it publishes, and the published key holds
+    // the standing authorization for the following entries
+    let mut replaced_signer = Signer::new(fresh.clone());
     site.signer.add_key(fresh);
     let ops = vec![
         data_op("/keys/primary", &fresh_public),
@@ -208,14 +210,21 @@ fn a_multi_entry_log_appends_in_order_and_advances() {
     assert!(replaced.proof(&ProofName::entry()).is_some());
     assert!(replaced.proof(&ProofName::op_lock(0, 1)).is_some());
     assert_eq!(replaced.seqno(), SeqNo::new(1));
-    // the site signer keeps the authorization over the constant root
-    // lock, so the next entry signs through the same ring head
-    let second_bindings = vec![site.root_binding.clone(), site.keys_binding.clone()];
-    let second = append_site_entry(
-        &mut site,
+    // the published fresh key holds the standing authorization now: the
+    // next entry signs under it, and the standing root's primary route
+    // verifies its proof against the committed state key
+    let second_inputs = standing_inputs(
+        &replaced_signer,
+        standing_bindings(&site),
+        standing_bindings(&site),
+    );
+    let second = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
         &[value_op("/notes/again", Value::Str(String::from("again")))],
-        second_bindings,
-        Vec::new(),
+        &second_inputs,
+        &mut replaced_signer,
     );
     assert_eq!(second.seqno(), SeqNo::new(2));
     let counts: Vec<CheckCount> = site
@@ -225,8 +234,8 @@ fn a_multi_entry_log_appends_in_order_and_advances() {
         .collect();
     assert_eq!(
         counts,
-        vec![CheckCount::new(0), CheckCount::new(0), CheckCount::new(0)],
-        "genesis, two appends",
+        vec![CheckCount::new(0), CheckCount::new(1), CheckCount::new(1)],
+        "genesis, two appends over the standing primary route",
     );
     assert_eq!(site.log.head, *second.address(), "the head advanced");
     assert_eq!(site.log.iter().count(), 3, "the log carries three entries");
@@ -289,7 +298,11 @@ fn the_fork_model_rides_two_sites_and_plain_paths() {
         .verify()
         .map(|item| item.expect("the parent log verifies").count)
         .collect();
-    assert_eq!(counts, vec![CheckCount::new(0), CheckCount::new(0)]);
+    assert_eq!(
+        counts,
+        vec![CheckCount::new(0), CheckCount::new(1)],
+        "the appended entry passes at the standing root's second check",
+    );
     // the child genesis stands on its own VLAD, with the null prev link
     // of every genesis entry
     let child_genesis_link = child.log.foot.clone();
@@ -395,7 +408,11 @@ fn an_entry_adding_a_secondary_binding_appends() {
         .verify()
         .map(|item| item.expect("the log verifies").count)
         .collect();
-    assert_eq!(counts, vec![CheckCount::new(0), CheckCount::new(0)]);
+    assert_eq!(
+        counts,
+        vec![CheckCount::new(0), CheckCount::new(1)],
+        "the secondary binding's entry passes at the standing root's second check",
+    );
 }
 
 #[test]
@@ -463,6 +480,11 @@ fn a_delete_op_removes_one_value() {
         .collect();
     assert_eq!(
         counts,
-        vec![CheckCount::new(0), CheckCount::new(0), CheckCount::new(0)]
+        vec![
+            CheckCount::new(0),
+            CheckCount::new(1),
+            CheckCount::new(1)
+        ],
+        "both appends pass at the standing root's second check",
     );
 }

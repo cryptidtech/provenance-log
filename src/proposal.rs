@@ -10,8 +10,10 @@
 //! order the specification fixes:
 //!
 //! 1. The governing bindings are the `locks` list of the previous entry,
-//!    and the genesis entry reads the genesis lock of the VLAD message as
-//!    the binding at `/`.
+//!    and the genesis entry reads the verifier-only genesis lock of the
+//!    VLAD message as the binding at `/`, whose ephemeral slot key
+//!    verifies the VLAD signature and whose program the gate holds to
+//!    the canonical genesis table.
 //! 2. The collection of a target path is each binding whose path is the
 //!    root, a folder above the target, or the target itself. An op on the
 //!    target and a binding change at the target take the same collection.
@@ -57,7 +59,7 @@ use crate::pairs::Kvp;
 use crate::proof::{Multiproof, Purpose};
 use crate::value::Value;
 use multi_codec::Codec;
-use multi_sig::Multisig;
+use multi_proof::PublicValue;
 use multi_trait::TryDecodeFrom;
 use multi_util::CodecInfo;
 use multi_vlad::Vlad;
@@ -121,40 +123,11 @@ pub(crate) struct Runs {
 pub(crate) enum RunAuthority {
     /// the lock of the binding at `/` of the governing list
     Authorization(Multiproof),
-    /// the genesis lock of the VLAD, decoded from the VLAD's message,
-    /// with the byte string of the VLAD's inner multisig the combined
-    /// check binds at `/ctx/vlad/multisig`. A genesis entry runs the
-    /// pair and its binding list carries the same lock at `/`
-    Genesis(Multiproof, Vec<u8>),
-}
-
-/// the canonical bytes of the inner multisig of one VLAD
-///
-/// The multiformats form of a VLAD frames its inner combined multisig
-/// behind the VLAD sigil, and the genesis lock binds the inner multisig
-/// alone.
-///
-/// # Errors
-///
-/// Reports [`LogError::VerifyFailed`] for a VLAD that does not decode
-/// into a canonical inner multisig.
-pub(crate) fn vlad_multisig_bytes(vlad_bytes: &[u8]) -> Result<Vec<u8>, crate::Error> {
-    let (_, rest) = Codec::try_decode_from(vlad_bytes)?;
-    let (multisig, tail) =
-        Multisig::try_decode_from(rest).map_err(|why| LogError::VerifyFailed {
-            msg: format!("the VLAD carries no decodable inner multisig: {why}"),
-            seqno: None,
-            entry_link: None,
-        })?;
-    if !tail.is_empty() {
-        return Err(LogError::VerifyFailed {
-            msg: "the VLAD carries bytes after its inner multisig".to_string(),
-            seqno: None,
-            entry_link: None,
-        }
-        .into());
-    }
-    Ok(Vec::from(&multisig))
+    /// the verifier-only genesis lock of the VLAD, decoded from the
+    /// VLAD's message and held to the canonical genesis table and the
+    /// VLAD signature before the run. A genesis entry runs its verifier
+    /// transcript, and its binding list carries the standing lock at `/`
+    Genesis(Multiproof),
 }
 
 /// whether one binding path sits in the collection of one target path
@@ -401,23 +374,23 @@ fn is_root_path(path: &Key) -> bool {
 
 /// the binding list checks of rule 3 and rule 8
 ///
-/// A binding list carries the binding at `/`, whose lock carries the
-/// `EventAuthorization` purpose and a grant. The genesis entry installs
-/// the genesis lock of the VLAD at `/`, whose content address the
-/// binding must carry, because a foreign root lock would approve its own
-/// installation.
+/// The canonical form of the binding list of one entry
+///
+/// The check holds the binding list to one binding per path in
+/// ascending path order: the list carries the binding at `/` whose lock
+/// names the `EventAuthorization` purpose and a grant, and on a genesis
+/// entry the root lock is the standing entry-authorization lock of the
+/// log, whose content address the binding must carry, because a foreign
+/// root lock would approve its own installation.
 ///
 /// # Errors
 ///
 /// Reports [`ProposalError::MissingRootBinding`],
 /// [`ProposalError::RootBindingNotEventAuthorization`],
 /// [`ProposalError::RootBindingNotGrant`], and
-/// [`ProposalError::RootNotGenesisLock`].
+/// [`ProposalError::RootNotEntryAuthorizationLock`].
 ///
-pub(crate) fn check_binding_list(
-    entry: &Entry,
-    genesis_lock: Option<&Multiproof>,
-) -> Result<(), crate::Error> {
+pub(crate) fn check_binding_list(entry: &Entry) -> Result<(), crate::Error> {
     let root = Key::default();
     let Some(root_binding) = entry.locks().iter().find(|binding| binding.path() == &root) else {
         return Err(ProposalError::MissingRootBinding.into());
@@ -429,10 +402,10 @@ pub(crate) fn check_binding_list(
     if !crate::lock::is_grant(lock) {
         return Err(ProposalError::RootBindingNotGrant.into());
     }
-    if let Some(genesis) = genesis_lock
-        && lock != genesis
+    if entry.is_genesis()
+        && lock != &*crate::transcripts::ENTRY_AUTHORIZATION_LOCK
     {
-        return Err(ProposalError::RootNotGenesisLock.into());
+        return Err(ProposalError::RootNotEntryAuthorizationLock.into());
     }
     Ok(())
 }
@@ -540,13 +513,21 @@ pub(crate) fn check_exact_proofs(
 /// resolve the lock runs of one entry over one governing list
 ///
 /// The authorization run is the lock of the governing binding at `/`, or
-/// the genesis lock of the VLAD on a genesis entry, and the binding runs
-/// follow the schedule of the rules above, over the governing list, or
-/// over the binding list the genesis entry stages.
+/// the verifier-only genesis lock of the VLAD on a genesis entry, and
+/// the binding runs follow the schedule of the rules above, over the
+/// governing list, or over the binding list the genesis entry stages.
+///
+/// The genesis branch holds the genesis model before any run resolves:
+/// the VLAD carries the verifier-only container, a container with a
+/// prover transcript rejects, the ephemeral slot key of the table
+/// decodes and passes [`crate::genesis::genesis_ephemeral_key_gate`],
+/// the container rebuilds from the slot byte-for-byte, and the VLAD
+/// signature verifies under the slot key.
 ///
 /// # Errors
 ///
-/// Reports the VLAD decode failures of a genesis entry, and
+/// Reports the VLAD decode failures of a genesis entry, the genesis
+/// model rejections of [`ProposalError`], and
 /// [`LogError::VerifyFailed`] for a governing list that carries no
 /// binding at the root for a normal entry.
 ///
@@ -573,7 +554,54 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
                 seqno: Some(entry.seqno().as_u64()),
                 entry_link: Some(entry.address().clone()),
             })?;
-        RunAuthority::Genesis(genesis, vlad_multisig_bytes(&vlad_wire)?)
+        // the verifier-only genesis lock: a container with a prover
+        // transcript runs a sign the published log can never carry
+        if genesis.prover_transcript().is_some() {
+            return Err(ProposalError::GenesisLockCarriesProver.into());
+        }
+        // the ephemeral slot: public value 1 of the canonical genesis
+        // lock carries the ephemeral key, whose bytes the gate holds to
+        // the build's depth-one suite key and whose key the VLAD
+        // signature verifies under
+        let genesis_slot = match genesis.public_values().get(crate::genesis::EPHEMERAL_SLOT) {
+            Some(PublicValue::Bytes(bytes)) => bytes.clone(),
+            _ => return Err(ProposalError::GenesisLockNotCanonical.into()),
+        };
+        let ephemeral = crate::serde::decode_multikey(&genesis_slot)
+            .map_err(|_| ProposalError::GenesisEphemeralKeyUnsupported)?;
+        crate::genesis::genesis_ephemeral_key_gate(&ephemeral)?;
+        let rebuilt = crate::transcripts::genesis_lock(&genesis_slot)?;
+        if genesis != rebuilt {
+            return Err(ProposalError::GenesisLockNotCanonical.into());
+        }
+        // the VLAD commitment: the combined signature embeds the
+        // container bytes as its message, and the slot public key
+        // verifies the signature through the multi-key verify view, the
+        // same pairing the provider's combined-signature check runs. The
+        // slot is public evidence of the ceremony, so the check runs on
+        // the public form: a multi-vlad `verify` call needs the spent
+        // private codec and a published log carries only the public
+        // bytes.
+        let commitment = vlad.multisig();
+        if commitment.message.as_slice() != vlad.message() {
+            return Err(ProposalError::VladSignatureInvalid {
+                why: "the combined signature does not carry the container bytes it commits"
+                    .to_string(),
+            }
+            .into());
+        }
+        let view = multi_key::ViewBuilder::new(&ephemeral)
+            .verify()
+            .build()
+            .map_err(|why| ProposalError::VladSignatureInvalid {
+                why: why.to_string(),
+            })?;
+        multi_key::VerifyView::verify(&*view, commitment, Some(&commitment.message)).map_err(
+            |why| ProposalError::VladSignatureInvalid {
+                why: why.to_string(),
+            },
+        )?;
+        RunAuthority::Genesis(genesis)
     } else {
         let root = Key::default();
         let lock = governing
@@ -607,8 +635,11 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
 /// runs the lock programs over a connected provider.
 ///
 /// The first entry a site proposes is the genesis entry, and the gate
-/// resolves its authorization from the VLAD the entry identifies, and
-/// holds its root binding to the genesis lock.
+/// resolves its authorization from the VLAD the entry identifies
+/// through [`resolve_runs`], whose genesis branch holds the
+/// verifier-only container, the slot key gate, the byte-for-byte
+/// rebuild, and the VLAD signature, and the gate holds its binding
+/// list to the standing lock at the root.
 ///
 /// # Errors
 ///
@@ -626,16 +657,10 @@ pub fn gate(entry: &Entry, committed: &Kvp, governing: &[LockBinding]) -> Result
             entry_link: Some(entry.address().clone()),
         })?;
     check_keys_rule(entry.ops(), schedule_governing(entry, governing))?;
-    let runs = resolve_runs(entry, governing)?;
-    let genesis_lock = if entry.is_genesis() {
-        match &runs.authorization {
-            RunAuthority::Genesis(lock, _) => Some(lock),
-            RunAuthority::Authorization(_) => None,
-        }
-    } else {
-        None
-    };
-    check_binding_list(entry, genesis_lock)?;
+    // the runs resolve, and the genesis reject of a VLAD gate rejects
+    // the entry before any run evaluates
+    resolve_runs(entry, governing)?;
+    check_binding_list(entry)?;
     check_collection_grants(entry.ops(), governing, entry.locks())?;
     check_exact_proofs(entry, governing)?;
     Ok(())

@@ -4,9 +4,10 @@
 //!
 //! The current version is the only supported version: the suite covers
 //! the version constants, the entry and log decode rejections of a
-//! wire-patched version byte, the version-four and version-five wires
-//! that the raised entry version retired, the entry builder's own
-//! version gate, and the version fill of the log builder.
+//! wire-patched version byte, the version-four, version-five, and
+//! version-seven wires that the raised entry version retired, the
+//! entry builder's own version gate, and the version fill of the log
+//! builder.
 
 mod common;
 
@@ -27,12 +28,14 @@ fn build_stage(version: u64) -> Builder {
 
 #[test]
 fn the_version_constants_hold_one_supported_version() {
-    assert_eq!(Version::CURRENT.as_u64(), 7, "the current version is seven");
+    assert_eq!(Version::CURRENT.as_u64(), 8, "the current version is eight");
     assert!(
         Version::CURRENT.is_supported(),
         "the current version supports",
     );
-    for rejected in [0_u64, 1, 2, 3, 4, 5, 6, u64::from(u32::MAX)] {
+    for rejected in [
+        0_u64, 1, 2, 3, 4, 5, 6, 7, u64::from(u32::MAX),
+    ] {
         assert!(
             !Version::new(rejected).is_supported(),
             "the version {rejected} does not support",
@@ -46,7 +49,7 @@ fn the_wire_rejects_a_patched_entry_version() {
     // the entry wire format is varuint(sigil), varuint(version), so the
     // patch is the third byte
     let wire = site.log.entries[&site.log.foot].encode_canonical();
-    for version in [1_u64, 2, 3, 4, 255] {
+    for version in [1_u64, 2, 3, 4, 7, 255] {
         let mut patched = wire.clone();
         let encoded = version.encode_into();
         for (at, byte) in encoded.into_iter().enumerate() {
@@ -93,6 +96,22 @@ fn the_wire_rejects_a_version_five_entry() {
 }
 
 #[test]
+fn the_wire_rejects_a_version_seven_entry() {
+    // the entry wire version rode seven before the verified-only VLAD
+    // break, so a version-seven wire decodes not: the raised version
+    // leaves no cross-build decode of the retired wire
+    let site = Site::new();
+    let wire = site.log.entries[&site.log.foot].encode_canonical();
+    let mut patched = wire;
+    patched[2] = 7;
+    let rejected = provenance_log::Entry::try_from(patched.as_slice());
+    assert!(
+        matches!(rejected, Err(Error::Entry(EntryError::InvalidVersion(7)))),
+        "the version-seven wire rejects: {rejected:?}",
+    );
+}
+
+#[test]
 fn the_wire_rejects_a_patched_log_version() {
     let site = Site::new();
     // the log wire is sigil, version, vlad, and the patch rides the
@@ -119,7 +138,9 @@ fn the_entry_builder_gates_the_stage_version() {
     let committed = site.committed.clone();
     // every unsupported version rejects at the build, before any
     // prover run
-    for version in [0_u64, 1, 2, 3, 4, 5, 6, u64::from(u32::MAX)] {
+    for version in [
+        0_u64, 1, 2, 3, 4, 5, 6, 7, u64::from(u32::MAX),
+    ] {
         let rejected = build_stage(version)
             .with_vlad(&site.vlad)
             .with_seqno(&SeqNo::FIRST)
@@ -163,7 +184,7 @@ fn the_log_builder_fills_the_current_version() {
 fn one_fixture_version_encodes_one_varuint_byte() {
     // the fixture versions all encode as one byte, so the patch offsets
     // of the wire rejections hold across builds
-    for version in [0_u64, 1, 2, 3] {
+    for version in [0_u64, 1, 2, 3, 4, 5, 6, 7] {
         let wired = version.encode_into();
         let byte = u8::try_from(version).expect("the fixture version fits one byte");
         assert_eq!(wired.len(), 1, "the version encodes as one byte");

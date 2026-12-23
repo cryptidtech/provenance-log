@@ -23,6 +23,7 @@ use multi_hash::{Builder as MultihashBuilder, Multihash};
 use multi_key::{Multikey, ViewBuilder};
 use multi_proof::provider::CryptoProvider;
 use multi_proof::{Builder as ContainerBuilder, PublicValue};
+use multi_sig::Multisig;
 use multi_trait::Null as _;
 use multi_transcript::ValueIndex;
 use multi_vlad::{Builder as VladBuilder, Vlad};
@@ -33,7 +34,9 @@ use provenance_log::lock::LockBinding;
 use provenance_log::op::Op;
 use provenance_log::pairs::Kvp;
 use provenance_log::proof::{Multiproof, Purpose};
-use provenance_log::provider::{PassDetail, PassDetailled};
+use provenance_log::provider::{
+    PassDetail, PassDetailled, PlogProvider, ProviderError,
+};
 use provenance_log::transcripts::KEY_PUBLICATION_LOCK;
 use provenance_log::types::{SeqNo, Version};
 use provenance_log::value::Value;
@@ -66,18 +69,23 @@ pub fn stateful_key() -> Multikey {
         .expect("the stateful key mints")
 }
 
-/// mints one depth-one merkle key the `pqc` build's VLAD gate admits
-#[cfg(feature = "pqc")]
+/// mints one depth-one merkle key of the build's genesis suite
+///
+/// The genesis model holds the VLAD slot key to the merkle-Lamport row
+/// the build's ceremony mints: the BLAKE3-512 row in the standard
+/// build, the SHA2-512 row under `fips`, and the row serves every
+/// profile, because the slot gate of the genesis branch runs in every
+/// build.
 #[must_use]
 pub fn merkle_lamport_vlad_key() -> Multikey {
-    multi_key::Builder::new_from_random_bytes_with_depth(
-        Codec::LamportMerkleBlake3512Priv,
-        1,
-        &mut rand_010::rng(),
-    )
-    .expect("the site vlad key builder stages")
-    .try_build()
-    .expect("the site vlad key mints")
+    #[cfg(not(feature = "fips"))]
+    let codec = Codec::LamportMerkleBlake3512Priv;
+    #[cfg(feature = "fips")]
+    let codec = Codec::LamportMerkleSha2512Priv;
+    multi_key::Builder::new_from_random_bytes_with_depth(codec, 1, &mut rand_010::rng())
+        .expect("the site vlad key builder stages")
+        .try_build()
+        .expect("the site vlad key mints")
 }
 
 /// mints one `ML-DSA` signature key
@@ -204,15 +212,261 @@ pub fn site_lock(public: &[u8]) -> Multiproof {
     )
 }
 
+/// the prover twin of the canonical genesis lock of one fixture
+///
+/// The twin the fixture genesis builds run: the same public values and
+/// the same verifier transcript as the published verifier-only
+/// [`provenance_log::transcripts::genesis_lock`], with the relative name
+/// `signer` last in the value table and the `sign` program the build
+/// signs with, so the verifier value indices of the published container
+/// carry over and the build yields the one-time proof the published
+/// container checks. The crate keeps its own twin private to the
+/// ceremony, so the fixtures carry this hand-built form.
+///
+/// # Panics
+///
+/// Panics when the container table rejects at its compile-time shape
+/// check.
+#[must_use]
+pub fn genesis_prover_twin(ephemeral_public: &[u8]) -> Multiproof {
+    custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            bytes_value(ephemeral_public),
+            reference("/proofs/entry"),
+            bytes_value(b"entry"),
+            reference("/entry"),
+            bytes_value(b"sign-message"),
+            reference("signer"),
+        ],
+        vec![
+            push(2),
+            push(3),
+            push(4),
+            LockInstruction::Absorb,
+            push(5),
+            LockInstruction::Squeeze,
+            push(1),
+            LockInstruction::CheckDetachedSignature,
+        ],
+        vec![
+            push(3),
+            push(4),
+            LockInstruction::Absorb,
+            push(5),
+            LockInstruction::Squeeze,
+            push(6),
+            LockInstruction::Sign,
+        ],
+    )
+}
+
+/// flips one byte of the `sign-message` label of one container
+///
+/// The flip is a wire-valid mutation: the container decodes, carries
+/// its slot value, and differs from the canonical build of the same
+/// slot, so it separates the canonicality gate from the decode failure
+/// in the suites whose tamper form rides it.
+///
+/// # Panics
+///
+/// Panics when the label is absent, the flip breaks the decode, or
+/// the mutated form fails its parse: the callers pin the container to
+/// forms that carry the label.
+#[must_use]
+pub fn flip_sign_message_byte(container: &Multiproof) -> Multiproof {
+    let mut wire_form = container.encode();
+    let label = b"sign-message";
+    let at = wire_form
+        .windows(label.len())
+        .position(|span| span == label)
+        .map_or_else(
+            || panic!("the container carries the sign-message label"),
+            |at| at + label.len() - 1,
+        );
+    wire_form[at] ^= 0x01;
+    Multiproof::try_from(wire_form.as_slice()).expect("the mutated container decodes")
+}
+
 /// the site of one fixture: the published set over the replayed state
 ///
 /// The site minted one primary key and one recovery key, published both
-/// through the genesis entry, and bound the standing root lock at `/`.
-/// The genesis entry's VLAD carries the same lock as its message, so the
-/// replay runs the genesis entry through the genesis context and every
-/// later entry through the root binding. The site signer signs every
-/// later entry, and the root lock's verifier checks it against the fixed
-/// public key the lock carries.
+/// through the genesis entry, and bound the standing
+/// entry-authorization lock at `/` beside the key-publication lock at
+/// `/keys`. The genesis entry's VLAD carries the canonical genesis lock
+/// as its message, whose slot holds the ephemeral identity key the
+/// site drops after the commit and the genesis proof: the replay runs
+/// the genesis entry through the genesis context and every later entry
+/// through the standing root binding. The site signer signs every
+/// later entry, and the standing lock's verifier checks it against the
+/// published key set.
+/// splits the leaf-one state of one recovery key into its share set
+///
+/// The split runs over the state the genesis possession proof left, so
+/// every share's next signature is the leaf the split carried.
+#[must_use]
+pub fn split_shares(advanced: &Multikey, threshold: usize, count: usize) -> Vec<Multikey> {
+    ViewBuilder::new(advanced)
+        .threshold()
+        .build()
+        .expect("the threshold view dispatches")
+        .split(threshold, count)
+        .expect("the recovery split splits")
+}
+
+/// the raw share-signature blob of one signed share
+///
+/// The `Multisig` container wraps the scheme blob in the `SigData`
+/// attribute, and the holder's ledger reads the blob wire alone.
+#[must_use]
+pub fn share_material(signed: &Multisig) -> Vec<u8> {
+    multi_sig::ViewBuilder::new(signed)
+        .data()
+        .build()
+        .expect("the share view dispatches")
+        .sig_bytes()
+        .expect("the share material reads")
+}
+
+/// signs the guardian shares of one threshold over one challenge and
+/// combines the set into the leaf-one recovery signature
+///
+/// Every holder signs its share and records the leaf the share spends
+/// once, so the reused-share rule sees the ledger the run carries.
+///
+/// # Panics
+///
+/// Panics when a formed share set signs or combines with a rejection:
+/// the suite treats the share set as sound.
+#[must_use]
+pub fn guardian_combined_shares(
+    shares: &[Multikey],
+    threshold: usize,
+    recovery_public: &[u8],
+    challenge: &[u8],
+) -> Multisig {
+    let mut share_sigs = Vec::new();
+    for share in shares.iter().take(threshold) {
+        let (signed, _successor) = provenance_log::recovery_share_sign(share, challenge)
+            .expect("the guardian share signs");
+        let mut guard = provenance_log::provider::SignStateGuard::new();
+        provenance_log::record_recovery_share(
+            &mut guard,
+            recovery_public,
+            &share_material(&signed),
+        )
+        .expect("the guardian records its leaf");
+        share_sigs.push(signed);
+    }
+    provenance_log::combine_recovery_shares(&share_sigs, threshold)
+        .expect("the guardian shares combine")
+}
+
+/// the recording provider delegates every call to the provider it
+/// wraps, and files the challenge of every `sign` call it serves by the
+/// handle the call names. A recovery build runs its possession proofs
+/// over the provider's own possession path, so the map carries one
+/// challenge after the build: the challenge the authorization run
+/// squeezed, keyed by the handle the prover transcript named.
+pub struct ChallengeRecorder {
+    pub inner: PlogProvider,
+    pub challenges: Arc<Mutex<BTreeMap<Vec<u8>, Vec<u8>>>>,
+}
+
+impl ChallengeRecorder {
+    /// a recorder over one wrapped provider and one fresh challenge map
+    #[must_use]
+    pub fn new(inner: PlogProvider) -> Self {
+        Self {
+            inner,
+            challenges: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+}
+
+impl CryptoProvider for ChallengeRecorder {
+    type Check = provenance_log::provider::Check;
+    type Error = ProviderError;
+
+    fn hash(&self, data: &[u8], codec: &[u8]) -> Result<Vec<u8>, Self::Error> {
+        self.inner.hash(data, codec)
+    }
+
+    fn sign(
+        &self,
+        context: &[u8],
+        challenge: &[u8],
+        key_handle: &[u8],
+    ) -> Result<Vec<u8>, Self::Error> {
+        if let Ok(mut map) = self.challenges.lock() {
+            map.insert(key_handle.to_vec(), challenge.to_vec());
+        }
+        self.inner.sign(context, challenge, key_handle)
+    }
+
+    fn encapsulate(&self, plaintext: &[u8], public_key: &[u8]) -> Result<Vec<u8>, Self::Error> {
+        self.inner.encapsulate(plaintext, public_key)
+    }
+
+    fn check_decapsulate(
+        &self,
+        sealed: &[u8],
+        expected: &[u8],
+        key_handle: &[u8],
+    ) -> Result<Self::Check, Self::Error> {
+        self.inner.check_decapsulate(sealed, expected, key_handle)
+    }
+
+    fn check_combined_signature(
+        &self,
+        signature: &[u8],
+        expected_msg: &[u8],
+        public_key: &[u8],
+    ) -> Result<Self::Check, Self::Error> {
+        self.inner
+            .check_combined_signature(signature, expected_msg, public_key)
+    }
+
+    fn check_detached_signature(
+        &self,
+        context: &[u8],
+        signature: &[u8],
+        msg: &[u8],
+        public_key: &[u8],
+    ) -> Result<Self::Check, Self::Error> {
+        self.inner
+            .check_detached_signature(context, signature, msg, public_key)
+    }
+
+    fn check_preimage(&self, preimage: &[u8], digest: &[u8]) -> Result<Self::Check, Self::Error> {
+        self.inner.check_preimage(preimage, digest)
+    }
+
+    fn check_mpcith(&self, inputs: &multi_proof::MpcithInputs) -> Result<Self::Check, Self::Error> {
+        self.inner.check_mpcith(inputs)
+    }
+
+    fn prove_possession(
+        &self,
+        context: &[u8],
+        challenge: &[u8],
+        key_handle: &[u8],
+    ) -> Result<Vec<u8>, Self::Error> {
+        self.inner.prove_possession(context, challenge, key_handle)
+    }
+
+    fn check_possession(
+        &self,
+        context: &[u8],
+        proof: &[u8],
+        message: &[u8],
+        public_key: &[u8],
+    ) -> Result<Self::Check, Self::Error> {
+        self.inner
+            .check_possession(context, proof, message, public_key)
+    }
+}
+
 pub struct Site {
     /// the genesis VLAD the site minted, the log's own identifier
     pub vlad: Vlad,
@@ -245,23 +499,26 @@ impl Site {
     pub fn new() -> Self {
         let primary = ml_dsa_key();
         let recovery = ml_dsa_key();
+        // the ephemeral identity key of the genesis model: leaf zero signs
+        // the combined commit of the VLAD, leaf one signs the genesis
+        // proof, and the secret drops after the two signatures
+        let ephemeral = merkle_lamport_vlad_key();
         let primary_public = public_bytes(&primary);
         let recovery_public = public_bytes(&recovery);
-        let root_lock = site_lock(&primary_public);
-        // the `pqc` build's VLAD gate admits only the one-time merkle
-        // rows, whose sign the builder advances, so the fixture rides
-        // the primary key everywhere else and mints the ceremony row
-        // over `pqc`
-        #[cfg(not(feature = "pqc"))]
-        let vlad = VladBuilder::default()
-            .with_signing_key(&primary)
-            .with_message(&provenance_log::wire::vlad_message_bytes(&root_lock))
-            .try_build()
-            .expect("the site VLAD builds");
-        #[cfg(feature = "pqc")]
-        let (vlad, _advanced) = VladBuilder::default()
-            .with_signing_key(&merkle_lamport_vlad_key())
-            .with_message(&provenance_log::wire::vlad_message_bytes(&root_lock))
+        let ephemeral_public = public_bytes(&ephemeral);
+        // the standing root: the standing entry-authorization lock rides
+        // the root binding, and the genesis entry binds it like the
+        // ceremony's own binding set
+        let root_lock = (*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone();
+        // the genesis container: the canonical verifier-only genesis lock
+        // over the ephemeral's public form, whose bytes the VLAD commit
+        // carries in every profile, because the builder advances the
+        // stateful key
+        let genesis_container = provenance_log::transcripts::genesis_lock(&ephemeral_public)
+            .expect("the fixture genesis lock builds");
+        let (vlad, leaf_one) = VladBuilder::default()
+            .with_signing_key(&ephemeral)
+            .with_message(&provenance_log::wire::vlad_message_bytes(&genesis_container))
             .try_build_advance()
             .expect("the site VLAD builds");
 
@@ -288,17 +545,18 @@ impl Site {
                 .expect("the fixture genesis state applies");
         }
 
-        let mut signer = Signer::with_keys(vec![primary, recovery.clone()]);
+        let mut signer = Signer::with_keys(vec![primary, recovery.clone(), leaf_one]);
         let provider = signer.provider(Purpose::EventAuthorization);
         let input = BuildInputs {
             bindings: bindings.clone(),
             governing: Vec::new(),
             op_signers: vec![Some(primary_public.clone()), Some(recovery_public.clone())],
             change_signers: BTreeMap::new(),
-            authorization_lock: root_lock.clone(),
             // the genesis run signs through the `signer` reference of the
-            // prover transcript: the handle of the site's primary key
-            authorization_signer: primary_public,
+            // prover twin: the handle of the ephemeral key, whose leaf one
+            // the build signs
+            authorization_lock: genesis_prover_twin(&ephemeral_public),
+            authorization_signer: ephemeral_public,
             entry_proof: None,
             genesis: true,
         };

@@ -68,10 +68,6 @@ use std::collections::BTreeSet;
 /// public value 0 of each lock names.
 pub const SPONGE_DOMAIN: &[u8] = b"provenance-log/multiproof-v1";
 
-/// The context names of the genesis validation kind
-const CTX_VLAD_MULTISIG: &str = "/ctx/vlad/multisig";
-const CTX_CONTAINER: &str = "/ctx/container";
-
 /// The context names of the binding validation kind
 const CTX_ENTRY_BODY: &str = "/ctx/entry/body";
 const CTX_PROPOSED: &str = "/ctx/proposed";
@@ -197,16 +193,9 @@ pub enum EvalError {
 /// kind does not bind does not resolve.
 #[derive(Debug)]
 enum Bindings<'a> {
-    /// the genesis validation kind
-    Genesis {
-        /// the canonical bytes of the genesis lock container, the message
-        /// the combined signature of the VLAD carries
-        container: Vec<u8>,
-        /// the canonical byte form of the inner Multisig of the VLAD
-        vlad_multisig: Vec<u8>,
-    },
     /// the entry-authorization validation kind: the run of the binding
-    /// at `/` over the entry
+    /// at `/` over the entry, which serves a genesis entry and its
+    /// standing-lock successors alike
     Entry,
     /// the binding-run validation kind: the run of one binding of the
     /// governing list over one target of the entry
@@ -252,18 +241,6 @@ struct RunCore<'a, C> {
 impl<C> RunCore<'_, C> {
     fn resolve_ctx(&self, name: &str) -> Option<Vec<u8>> {
         match &self.bindings {
-            Bindings::Genesis {
-                container,
-                vlad_multisig,
-            } => {
-                if name == CTX_VLAD_MULTISIG {
-                    return Some(vlad_multisig.clone());
-                }
-                if name == CTX_CONTAINER {
-                    return Some(container.clone());
-                }
-                None
-            }
             Bindings::Entry => None,
             Bindings::Binding { .. } => {
                 if name == CTX_ENTRY_BODY {
@@ -1062,8 +1039,9 @@ where
 
 /// The genesis validation context of the log
 ///
-/// The context runs the genesis lock of the VLAD over a proposed genesis
-/// entry. It binds the names `/ctx/vlad/multisig` and `/ctx/container`.
+/// The context runs the genesis lock the VLAD carries over a proposed
+/// genesis entry, with the same name space the entry-authorization
+/// context binds.
 pub struct GenesisContext<'a, C> {
     core: RunCore<'a, C>,
 }
@@ -1073,10 +1051,9 @@ impl<'a, C> GenesisContext<'a, C> {
     ///
     /// The `role` selects the transcript of the genesis lock the run
     /// evaluates, and a prover run binds the relative name `signer` to
-    /// the key handle it carries. The byte string of the inner Multisig
-    /// of the VLAD binds `/ctx/vlad/multisig`, and the message bytes the
-    /// VLAD carries, which the combined signature checks, bind
-    /// `/ctx/container`.
+    /// the key handle it carries. The references of the genesis lock
+    /// resolve through the reserved names of the run alone, so the
+    /// genesis run binds no `/ctx` name.
     ///
     /// # Errors
     ///
@@ -1089,15 +1066,10 @@ impl<'a, C> GenesisContext<'a, C> {
         proposed: &'a Kvp,
         entry: &'a Entry,
         genesis: &'a Multiproof,
-        vlad_multisig: Vec<u8>,
         provider: &'a C,
         role: TranscriptRole,
         signer: Option<Vec<u8>>,
     ) -> Result<Self, EvalError> {
-        // the message bytes the VLAD carries, which the combined
-        // signature checks, ride the canonical multiformats container
-        // frame, the same bytes the lock addresses hash
-        let container = crate::wire::vlad_message_bytes(genesis);
         Ok(Self {
             core: RunCore::new(
                 stack,
@@ -1106,10 +1078,7 @@ impl<'a, C> GenesisContext<'a, C> {
                 entry,
                 genesis,
                 provider,
-                Bindings::Genesis {
-                    container,
-                    vlad_multisig,
-                },
+                Bindings::Entry,
                 role,
                 signer,
             )?,

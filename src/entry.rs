@@ -771,14 +771,12 @@ impl Builder {
         } else {
             let signer = Some(inputs.authorization_signer.clone());
             let outcome = if inputs.genesis {
-                let vlad_multisig = proposal::vlad_multisig_bytes(&staged.vlad_bytes())?;
                 crate::context::GenesisContext::new(
                     &mut stack,
                     committed,
                     proposed,
                     &staged,
                     &inputs.authorization_lock,
-                    vlad_multisig,
                     provider,
                     multi_transcript::TranscriptRole::Prover,
                     signer,
@@ -1202,7 +1200,7 @@ mod tests {
         let lock = test_lock();
         // one descent, which the ascending order rejects
         let wire = hand_wire(
-            7,
+            8,
             &[("/keys/b", lock.clone()), ("/keys/a", lock.clone())],
             &[],
         );
@@ -1213,7 +1211,7 @@ mod tests {
         );
         // one repeated path, which the same order check rejects
         let wire = hand_wire(
-            7,
+            8,
             &[("/keys/a", lock.clone()), ("/keys/a", lock.clone())],
             &[],
         );
@@ -1229,7 +1227,7 @@ mod tests {
     fn test_reserved_binding_path_rejects() {
         let lock = test_lock();
         for path in ["/version/one", "/ctx/one", "/ops/0"] {
-            let wire = hand_wire(7, &[(path, lock.clone())], &[]);
+            let wire = hand_wire(8, &[(path, lock.clone())], &[]);
             let why = Entry::try_from(&wire[..]).expect_err("the reserved path rejects");
             let Error::Entry(EntryError::ReservedBindingPath { path: reserved }) = why else {
                 panic!("the reserved path rejects with its own error: {why:?}");
@@ -1244,35 +1242,35 @@ mod tests {
     fn test_proof_name_forms_and_ranges_reject() {
         let lock = test_lock();
         // a leading zero names no form
-        let wire = hand_wire(7, &[("/keys/", lock.clone())], &[("bind/01/lock/0", b"")]);
+        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("bind/01/lock/0", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the leading zero rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the leading zero rejects: {why:?}"
         );
         // an unknown form rejects
-        let wire = hand_wire(7, &[("/keys/", lock.clone())], &[("keys/primary", b"")]);
+        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("keys/primary", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the unknown form rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the unknown form rejects: {why:?}"
         );
         // the retired possession form names no form
-        let wire = hand_wire(7, &[("/keys/", lock.clone())], &[("op/7/possession", b"")]);
+        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("op/7/possession", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the retired form rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the retired form rejects: {why:?}"
         );
         // a lock run of an op outside the entry rejects
-        let wire = hand_wire(7, &[("/keys/", lock.clone())], &[("op/7/lock/0", b"")]);
+        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("op/7/lock/0", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the op index rejects");
         let Error::Entry(EntryError::ProofIndexOutOfRange { name }) = why else {
             panic!("the op index rejects with its own error: {why:?}");
         };
         assert_eq!(name, "op/7/lock/0");
         // a bind index outside the bindings rejects
-        let wire = hand_wire(7, &[("/keys/", lock.clone())], &[("bind/1/lock/0", b"")]);
+        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("bind/1/lock/0", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the bind index rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::ProofIndexOutOfRange { .. })),
@@ -1287,7 +1285,7 @@ mod tests {
         let lock = test_lock();
         // one descent: entry names sort before the bind names
         let wire = hand_wire(
-            7,
+            8,
             &[("/keys/", lock.clone())],
             &[
                 (ProofName::entry().as_str(), b""),
@@ -1301,7 +1299,7 @@ mod tests {
         );
         // one repeated name rejects on the same order rule
         let wire = hand_wire(
-            7,
+            8,
             &[("/keys/", lock.clone())],
             &[
                 (ProofName::entry().as_str(), b""),

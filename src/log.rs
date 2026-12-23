@@ -577,7 +577,7 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 recovery_rotation_rule(committed, &pass, entry)?;
                 pass
             }
-            crate::proposal::RunAuthority::Genesis(lock, vlad_multisig) => {
+            crate::proposal::RunAuthority::Genesis(lock) => {
                 let provider = factory.for_run(Purpose::EventAuthorization, &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::GenesisContext::new(
@@ -586,7 +586,6 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                     proposed,
                     entry,
                     lock,
-                    vlad_multisig.clone(),
                     &provider,
                     multi_transcript::TranscriptRole::Verifier,
                     None,

@@ -114,8 +114,9 @@ fn a_delegation_binding_authorizes_its_published_key() {
     let expected_counts = counts(&site.log);
     assert_eq!(
         expected_counts,
-        vec![CheckCount::new(0), CheckCount::new(0), CheckCount::new(0)],
-        "the delegation proof passes at its first detached check",
+        vec![CheckCount::new(0), CheckCount::new(1), CheckCount::new(0)],
+        "the standing primary route counts its second check, the delegated \
+         proof its first",
     );
     assert_eq!(authorized.seqno().as_u64(), 2, "the chain advanced");
     assert_eq!(site.log.head, *authorized.address(), "the head advanced");
@@ -195,7 +196,7 @@ fn the_delegation_chain_rotates_to_a_second_delegate() {
         expected_counts,
         vec![
             CheckCount::new(0),
-            CheckCount::new(0),
+            CheckCount::new(1),
             CheckCount::new(0),
             CheckCount::new(0),
         ],
@@ -216,7 +217,7 @@ fn a_binding_without_its_published_key_rejects_the_next_stage() {
     assert_eq!(site.log.entries.len(), 2, "the ghost binding landed");
     assert_eq!(
         counts(&site.log),
-        vec![CheckCount::new(0), CheckCount::new(0)],
+        vec![CheckCount::new(0), CheckCount::new(1)],
         "the ghost stage rides the standing authorization",
     );
     // the next stage rides the ghost binding: the verifier resolves no

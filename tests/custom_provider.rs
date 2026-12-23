@@ -3,158 +3,130 @@
 //! Custom crypto provider suites for the `ProviderFactory`
 //!
 //! The suites run the standing log flow over [`FixtureProviders`], the
-//! factory of the pinned test provider, instead of the default provider
-//! factory: a log whose entries build over [`FixtureProvider`], verify
-//! over its factory, and append through [`Log::try_append_with`]. Four
-//! tamper vectors reject with the structured errors of the replay:
+//! factory of the delegating test provider, instead of the default
+//! provider factory: a log whose entries build over [`FixtureProvider`],
+//! verify over its factory, and append through [`Log::try_append_with`].
+//! Three tamper modes reject with the structured errors of the log:
 //!
-//! - a build whose sign flips one byte of the pinned entry signature
-//! - a lock whose expected hash bytes flip, so the equality check aborts
-//! - a lock that carries a foreign key, so the signature check fails
-//! - an appended entry whose content differs, so the run squeezes a
-//!   message outside the pinned ones and the pinned signature over it
-//!   fails the signature check
+//! - a build whose sign flips one byte of the entry signature, whose
+//!   append the replay rejects with its verify failure
+//! - a VLAD whose message carries a non-canonical genesis container,
+//!   whose log build rejects with `GenesisLockNotCanonical`
+//! - a VLAD whose slot pins another suite key than the signer, whose
+//!   log build rejects with `VladSignatureInvalid`
 //!
-//! The genesis entry publishes the pinned primary key through the
-//! standing key-publication binding at `/keys`, whose run proves the
-//! possession of the published key, so the pinned possession pair rides
-//! the same log the signature pairs ride.
-//!
-//! The pinned golden pairs bind the standard and `fips` squeezes, whose
-//! message bytes a `pqc` build derives differently, so the pin-replayed
-//! tests run only outside the `pqc` build.
-//!
-//! The rejections name the verify failure of the locked run, the same
-//! structured errors the default provider produces.
+//! The genesis entry publishes both standing keys through the standing
+//! key-publication binding at `/keys`, whose run proves the possession
+//! of the published keys, and its entry-authorization proof rides the
+//! prover twin of the canonical genesis lock, whose leaf one the
+//! ephemeral key signs. The provider factory serves the whole replay:
+//! the genesis rejections of the last two modes fire ahead of any
+//! provider call, in the multi-key verification of the VLAD commitment
+//! the genesis resolve runs, and the append rejections ride the
+//! provider checks the factory answers.
 
 mod common;
 
-use common::fixture_provider::{FixtureProvider, FixtureProviders, PINS_PRIMARY_SEED, Pins};
-use common::{
-    PRIMARY_PATH, bytes_value, custom_lock, data_op, ml_dsa_key_of, public_bytes, push, reference,
+use common::fixture_provider::{
+    FixtureProvider, FixtureProviders, PINS_PRIMARY_SEED, PINS_RECOVERY_SEED,
 };
-#[cfg(not(feature = "pqc"))]
-use common::{links_of, next_seqno, value_op};
+use common::{
+    PRIMARY_PATH, RECOVERY_PATH, data_op, flip_sign_message_byte, genesis_prover_twin, links_of,
+    merkle_lamport_vlad_key, ml_dsa_key_of, next_seqno, public_bytes, value_op,
+};
+use multi_key::Multikey;
 use multi_vlad::{Builder as VladBuilder, Vlad};
-#[cfg(not(feature = "pqc"))]
 use provenance_log::Entry;
-use provenance_log::engine::LockInstruction;
 use provenance_log::entry::{BuildInputs, Builder as EntryBuilder};
-use provenance_log::error::{Error as PlogError, LogError};
+use provenance_log::error::{Error as PlogError, LogError, ProposalError};
 use provenance_log::lock::LockBinding;
 use provenance_log::log::Builder as LogBuilder;
-#[cfg(not(feature = "pqc"))]
 use provenance_log::op::Op;
-use provenance_log::pairs::Kvp;
-#[cfg(not(feature = "pqc"))]
-use provenance_log::pairs::OneTimePairs;
-use provenance_log::proof::{Multiproof, Purpose};
-#[cfg(not(feature = "pqc"))]
+use provenance_log::pairs::{Kvp, OneTimePairs};
+use provenance_log::proof::Multiproof;
+use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::value::Value;
 use provenance_log::{Key, Log, wire};
 use std::collections::BTreeMap;
 
-/// the root lock of the fixture log: the standing entry-authorization
-/// shape with one hash question and one equality check before the
-/// signature check
-fn root_lock(pins: &Pins, expected: &[u8], public: &[u8]) -> Multiproof {
-    custom_lock(
-        Purpose::EventAuthorization,
-        vec![
-            reference("/proofs/entry"),
-            reference("/entry"),
-            bytes_value(b"entry"),
-            bytes_value(b"sign-message"),
-            bytes_value(&pins.question),
-            bytes_value(&pins.codec),
-            bytes_value(expected),
-            bytes_value(public),
-            reference("signer"),
-        ],
-        vec![
-            push(1),
-            push(2),
-            push(3),
-            LockInstruction::Absorb,
-            push(4),
-            LockInstruction::Squeeze,
-            push(5),
-            push(6),
-            LockInstruction::Hash,
-            push(7),
-            LockInstruction::CheckEqVerify,
-            push(8),
-            LockInstruction::CheckDetachedSignature,
-        ],
-        vec![
-            push(2),
-            push(3),
-            LockInstruction::Absorb,
-            push(4),
-            LockInstruction::Squeeze,
-            push(5),
-            push(6),
-            LockInstruction::Hash,
-            LockInstruction::Pop,
-            push(9),
-            LockInstruction::Sign,
-        ],
-    )
+/// the standing key ring of the suites: the primary and recovery keys
+/// of the pinned seeds
+#[must_use]
+fn standing_ring() -> Vec<Multikey> {
+    Vec::from([
+        ml_dsa_key_of(PINS_PRIMARY_SEED),
+        ml_dsa_key_of(PINS_RECOVERY_SEED),
+    ])
 }
 
-/// builds the genesis site over one root lock: the VLAD over the lock's
-/// message, the genesis entry that publishes the pinned primary key with
-/// its possession proof through the standing key-publication binding at
-/// `/keys`, and the assembled log
+/// the standing binding pair of the fixture: the standing
+/// entry-authorization lock at the root, and the standing
+/// key-publication lock at `/keys`
+///
+/// # Panics
+///
+/// Panics when a well formed binding rejects: the suite treats the
+/// binding pair as sound.
+#[must_use]
+fn standing_bindings() -> Vec<LockBinding> {
+    LockBinding::canonical(vec![
+        LockBinding::new(Key::default(), (*ENTRY_AUTHORIZATION_LOCK).clone())
+            .expect("the root binds"),
+        LockBinding::new(
+            Key::try_from("/keys/").expect("the keys path parses"),
+            (*KEY_PUBLICATION_LOCK).clone(),
+        )
+        .expect("the keys binding binds"),
+    ])
+    .expect("the binding pair canonicalizes")
+}
+
+/// the genesis state and entry of one fixture log over one container
+/// form
+///
+/// The identity key rides the commit of the VLAD over the container
+/// the caller carries, and its leaf one signs the genesis proof the
+/// prover twin of the signer key runs, so the entry rides the standing
+/// bindings and publishes both standing keys of the pinned seeds.
 ///
 /// # Panics
 ///
 /// Panics when a fixture the suite treats as well formed rejects.
-fn genesis_site(lock: &Multiproof, pins: &Pins) -> (Vlad, Log, Kvp, Vec<LockBinding>) {
-    let primary = ml_dsa_key_of(PINS_PRIMARY_SEED);
-    assert_eq!(
-        public_bytes(&primary),
-        pins.primary_public,
-        "the pinned primary key mints from the pinned seed"
-    );
-    // the `pqc` build's VLAD gate admits only the one-time merkle rows,
-    // whose sign the builder advances, so the fixture rides the pinned
-    // primary key everywhere else and mints the ceremony row over `pqc`
-    #[cfg(not(feature = "pqc"))]
-    let vlad: Vlad = VladBuilder::default()
-        .with_signing_key(&primary)
-        .with_message(&wire::vlad_message_bytes(lock))
-        .try_build()
-        .expect("the fixture VLAD builds");
-    #[cfg(feature = "pqc")]
-    let (vlad, _advanced) = VladBuilder::default()
-        .with_signing_key(&common::merkle_lamport_vlad_key())
-        .with_message(&wire::vlad_message_bytes(lock))
+#[must_use]
+fn genesis_attempt(
+    ring: &[Multikey],
+    ephemeral: &Multikey,
+    container: &Multiproof,
+) -> Result<Log, PlogError> {
+    let ephemeral_public = public_bytes(ephemeral);
+    let (vlad, leaf_one) = VladBuilder::default()
+        .with_signing_key(ephemeral)
+        .with_message(&wire::vlad_message_bytes(container))
         .try_build_advance()
         .expect("the fixture VLAD builds");
-    let ops = vec![data_op(PRIMARY_PATH, &pins.primary_public)];
-    let bindings = LockBinding::canonical(vec![
-        LockBinding::new(Key::default(), lock.clone()).expect("the root binds"),
-        LockBinding::new(
-            Key::try_from("/keys/").expect("the keys path parses"),
-            (*provenance_log::transcripts::KEY_PUBLICATION_LOCK).clone(),
-        )
-        .expect("the keys binding binds"),
-    ])
-    .expect("the binding pair canonicalizes");
+    let primary_public = public_bytes(&ring[0]);
+    let recovery_public = public_bytes(&ring[1]);
+    let ops = vec![
+        data_op(PRIMARY_PATH, &primary_public),
+        data_op(RECOVERY_PATH, &recovery_public),
+    ];
+    let bindings = standing_bindings();
     let mut proposed = Kvp::new();
     for op in &ops {
-        proposed
-            .apply_op(op)
-            .expect("the fixture genesis op applies");
+        proposed.apply_op(op).expect("the fixture genesis op applies");
     }
+    let build_provider = FixtureProvider::new({
+        let mut ring = ring.to_vec();
+        ring.push(leaf_one);
+        ring
+    });
     let input = BuildInputs {
-        bindings: bindings.clone(),
+        bindings,
         governing: Vec::new(),
-        op_signers: vec![Some(pins.primary_public.clone())],
+        op_signers: vec![Some(primary_public), Some(recovery_public)],
         change_signers: BTreeMap::new(),
-        authorization_lock: lock.clone(),
-        authorization_signer: pins.primary_public.clone(),
+        authorization_lock: genesis_prover_twin(&ephemeral_public),
+        authorization_signer: ephemeral_public,
         entry_proof: None,
         genesis: true,
     };
@@ -162,31 +134,53 @@ fn genesis_site(lock: &Multiproof, pins: &Pins) -> (Vlad, Log, Kvp, Vec<LockBind
         .with_vlad(&vlad)
         .with_seqno(&provenance_log::types::SeqNo::FIRST)
         .with_ops(&ops)
-        .try_build(&Kvp::new(), &proposed, &FixtureProvider::new(), &input)
+        .try_build(&Kvp::new(), &proposed, &build_provider, &input)
         .expect("the fixture genesis entry builds");
-    let log = LogBuilder::new()
+    drop(build_provider);
+    LogBuilder::new()
         .with_vlad(&vlad)
         .append_entry(&genesis_entry)
         .try_build()
-        .expect("the fixture log builds");
-    (vlad, log, proposed, bindings)
 }
 
-/// builds one appended entry over the caller's provider, one plain value
-/// op authorized by the root binding
+/// builds the clean fixture site: the canonical container, the
+/// assembled log the factory verifies, and the state the genesis ops
+/// leave
+///
+/// # Panics
+///
+/// Panics when a fixture the suite treats as well formed rejects.
+#[must_use]
+fn genesis_site() -> (FixtureProviders, Vlad, Log, Kvp, Vec<LockBinding>) {
+    let ring = standing_ring();
+    let factory = FixtureProviders::new(ring.clone());
+    let ephemeral = merkle_lamport_vlad_key();
+    let container = provenance_log::transcripts::genesis_lock(&public_bytes(&ephemeral))
+        .expect("the canonical genesis lock builds");
+    let log = genesis_attempt(&ring, &ephemeral, &container).expect("the fixture log builds");
+    let mut committed = Kvp::new();
+    for op in log.entries[&log.foot].ops() {
+        committed.apply_op(op).expect("the genesis op replays");
+    }
+    // the VLAD the log carries, the identifier every appended entry
+    // rides
+    let vlad = log.vlad.clone();
+    (factory, vlad, log, committed, standing_bindings())
+}
+
+/// builds one appended entry over the caller's provider, one plain
+/// value op authorized by the standing entry-authorization lock
 ///
 /// # Panics
 ///
 /// Panics when an op application or the build rejects.
-#[cfg(not(feature = "pqc"))]
 #[allow(clippy::too_many_arguments)]
 fn appended_entry(
     log: &Log,
     vlad: &Vlad,
     committed: &Kvp,
     bindings: &[LockBinding],
-    lock: &Multiproof,
-    pins: &Pins,
+    primary_public: &[u8],
     provider: &FixtureProvider,
     ops: &[Op],
 ) -> Entry {
@@ -203,8 +197,8 @@ fn appended_entry(
         governing: bindings.to_vec(),
         op_signers: Vec::new(),
         change_signers: BTreeMap::new(),
-        authorization_lock: lock.clone(),
-        authorization_signer: pins.primary_public.clone(),
+        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: primary_public.to_vec(),
         entry_proof: None,
         genesis: false,
     };
@@ -218,13 +212,12 @@ fn appended_entry(
         .expect("the appended entry builds")
 }
 
-/// walks one log and assigns its opening one-time record, like the site
-/// construction does over the factory
+/// walks one log and assigns its opening one-time record, like the
+/// site construction does over the factory
 ///
 /// # Panics
 ///
 /// Panics when a clean fixture log fails the walk.
-#[cfg(not(feature = "pqc"))]
 fn seed_log(log: &mut Log, factory: &FixtureProviders) {
     let mut consumed = OneTimePairs::new();
     for record in log.verify_with(factory) {
@@ -255,15 +248,12 @@ fn expect_verify_reject(step: &str, rejection: Option<PlogError>) {
     );
 }
 
-#[cfg(not(feature = "pqc"))]
 #[test]
 fn builds_verifies_and_appends_over_the_fixture() {
-    let fixture = FixtureProviders::new();
-    let pins = fixture.pins().clone();
-    let lock = root_lock(&pins, &pins.digest, &pins.primary_public);
-    let (vlad, mut log, committed, bindings) = genesis_site(&lock, &pins);
+    let (factory, vlad, mut log, committed, bindings) = genesis_site();
+    let primary_public = public_bytes(&standing_ring()[0]);
     assert!(
-        first_error(&log, &fixture).is_none(),
+        first_error(&log, &factory).is_none(),
         "the genesis entry verifies over the fixture factory"
     );
     let ops = vec![value_op("/notes/hello", Value::Str(String::from("hello")))];
@@ -272,92 +262,76 @@ fn builds_verifies_and_appends_over_the_fixture() {
         &vlad,
         &committed,
         &bindings,
-        &lock,
-        &pins,
-        &FixtureProvider::new(),
+        &primary_public,
+        &FixtureProvider::new(standing_ring()),
         &ops,
     );
-    seed_log(&mut log, &fixture);
-    log.try_append_with(&entry, &fixture)
+    seed_log(&mut log, &factory);
+    log.try_append_with(&entry, &factory)
         .expect("the appended entry rides the fixture factory");
     assert!(
-        first_error(&log, &fixture).is_none(),
+        first_error(&log, &factory).is_none(),
         "the two-entry log verifies over the fixture factory"
     );
 }
 
-#[cfg(not(feature = "pqc"))]
 #[test]
 fn rejects_a_flipped_signature_byte() {
-    let fixture = FixtureProviders::new();
-    let pins = fixture.pins().clone();
-    let lock = root_lock(&pins, &pins.digest, &pins.primary_public);
-    let (vlad, mut log, committed, bindings) = genesis_site(&lock, &pins);
+    let (factory, vlad, mut log, committed, bindings) = genesis_site();
+    let primary_public = public_bytes(&standing_ring()[0]);
     let ops = vec![value_op("/notes/hello", Value::Str(String::from("hello")))];
     let entry = appended_entry(
         &log,
         &vlad,
         &committed,
         &bindings,
-        &lock,
-        &pins,
-        &FixtureProvider::tampered_sign(),
+        &primary_public,
+        &FixtureProvider::tampered_sign(standing_ring()),
         &ops,
     );
-    seed_log(&mut log, &fixture);
-    let rejection = log.try_append_with(&entry, &fixture).err();
+    seed_log(&mut log, &factory);
+    let rejection = log.try_append_with(&entry, &factory).err();
     expect_verify_reject("the flipped signature byte", rejection);
 }
 
 #[test]
-fn rejects_a_flipped_hash_byte() {
-    let fixture = FixtureProviders::new();
-    let pins = fixture.pins().clone();
-    let mut flipped = pins.digest.clone();
-    flipped[0] ^= 0x01;
-    let lock = root_lock(&pins, &flipped, &pins.primary_public);
-    let (_, log, _, _) = genesis_site(&lock, &pins);
-    let rejection = first_error(&log, &fixture);
-    expect_verify_reject("the flipped hash byte", rejection);
-}
-
-#[test]
-fn rejects_a_foreign_key() {
-    let fixture = FixtureProviders::new();
-    let pins = fixture.pins().clone();
-    let lock = root_lock(&pins, &pins.digest, &pins.foreign_public);
-    let (_, log, _, _) = genesis_site(&lock, &pins);
-    let rejection = first_error(&log, &fixture);
-    expect_verify_reject("the foreign key", rejection);
-}
-
-#[cfg(not(feature = "pqc"))]
-#[test]
-fn rejects_the_pinned_signature_over_a_different_message() {
-    // the appended entry carries ops the pinned entries do not, so its
-    // entry-authorization run squeezes a message outside the pinned
-    // ones, while its build answers the sign with the pinned signature:
-    // the signature check binds the message, so the replay names the
-    // verify failure
-    let fixture = FixtureProviders::new();
-    let pins = fixture.pins().clone();
-    let lock = root_lock(&pins, &pins.digest, &pins.primary_public);
-    let (vlad, mut log, committed, bindings) = genesis_site(&lock, &pins);
-    let ops = vec![value_op(
-        "/notes/hello",
-        Value::Str(String::from("goodbye")),
-    )];
-    let entry = appended_entry(
-        &log,
-        &vlad,
-        &committed,
-        &bindings,
-        &lock,
-        &pins,
-        &FixtureProvider::new(),
-        &ops,
+fn rejects_a_mutated_genesis_container() {
+    let ring = standing_ring();
+    let factory = FixtureProviders::new(ring.clone());
+    let ephemeral = merkle_lamport_vlad_key();
+    let container = provenance_log::transcripts::genesis_lock(&public_bytes(&ephemeral))
+        .expect("the canonical genesis lock builds");
+    let log = genesis_attempt(&ring, &ephemeral, &flip_sign_message_byte(&container))
+        .expect("the build accepts a wire-valid container");
+    let rejected = first_error(&log, &factory);
+    assert!(
+        matches!(
+            rejected,
+            Some(PlogError::Proposal(ProposalError::GenesisLockNotCanonical))
+        ),
+        "the mutated container rejects with its canonicality gate: {rejected:?}",
     );
-    seed_log(&mut log, &fixture);
-    let rejection = log.try_append_with(&entry, &fixture).err();
-    expect_verify_reject("the pinned signature over a different message", rejection);
+}
+
+#[test]
+fn rejects_a_foreign_slot_key() {
+    let ring = standing_ring();
+    let factory = FixtureProviders::new(ring.clone());
+    // the identity key rides the commitment, but the container's slot
+    // pins another depth-one suite key, so the commitment does not
+    // verify under the slot key the lock names
+    let ephemeral = merkle_lamport_vlad_key();
+    let foreign = merkle_lamport_vlad_key();
+    let container = provenance_log::transcripts::genesis_lock(&public_bytes(&foreign))
+        .expect("the foreign slot container builds");
+    let log = genesis_attempt(&ring, &ephemeral, &container)
+        .expect("the build accepts the foreign slot container");
+    let rejected = first_error(&log, &factory);
+    assert!(
+        matches!(
+            rejected,
+            Some(PlogError::Proposal(ProposalError::VladSignatureInvalid { .. }))
+        ),
+        "the foreign slot key rejects with the commitment gate: {rejected:?}",
+    );
 }

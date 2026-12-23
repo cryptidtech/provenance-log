@@ -521,18 +521,70 @@ pub enum ProposalError {
     #[error("the binding at the root carries no grant in its verifier transcript")]
     RootBindingNotGrant,
 
-    /// The genesis entry carries a root binding other than the genesis
-    /// lock of the VLAD
+    /// The genesis entry carries a root binding other than the standing
+    /// entry-authorization lock
     ///
-    /// The genesis lock plays the binding role at `/` of a genesis
+    /// The standing lock plays the binding role at `/` of a genesis
     /// entry: an entry whose root binding carries a foreign lock would
     /// approve its own installation, because the decision rule of the
-    /// genesis entry reads the genesis lock of the VLAD alone.
+    /// genesis entry reads the verifier-only genesis lock of the VLAD
+    /// alone, and the entry's own binding list must carry the lock whose
+    /// content address every later entry's authorization binds.
     ///
-    /// **Recovery**: stage the genesis lock that `vlad.message()`
-    /// carries.
-    #[error("the genesis entry carries a root binding other than the genesis lock of the VLAD")]
-    RootNotGenesisLock,
+    /// **Recovery**: stage the standing entry-authorization lock at the
+    /// binding root beside the standing key-publication lock.
+    #[error("the genesis entry carries a root binding other than the standing entry-authorization lock")]
+    RootNotEntryAuthorizationLock,
+
+    /// The container the VLAD carries runs a prover transcript
+    ///
+    /// The genesis model publishes the verifier-only genesis lock as the
+    /// message of the VLAD, so a container whose prover transcript is
+    /// present cannot be the canonical genesis lock.
+    ///
+    /// **Recovery**: carry the verifier-only container
+    /// `provenance_log::transcripts::genesis_lock` builds.
+    #[error("the container the VLAD carries a prover transcript")]
+    GenesisLockCarriesProver,
+
+    /// The ephemeral key of a published genesis log carries an
+    /// unsupported shape
+    ///
+    /// The gate holds the ephemeral slot key to the merkle-Lamport suite
+    /// key the ceremony mints over: the codec of the build's suite at
+    /// tree depth one. A key of another codec or another depth rejects,
+    /// in every build.
+    ///
+    /// **Recovery**: mint the ephemeral key of the suite the build's
+    /// genesis ceremony names.
+    #[error("the ephemeral key of the genesis container is not a depth-one suite key")]
+    GenesisEphemeralKeyUnsupported,
+
+    /// The container the VLAD carries is not the canonical genesis lock
+    ///
+    /// The gate rebuilds the genesis lock over the ephemeral slot bytes
+    /// and holds the container of the VLAD to the rebuild, so a container
+    /// whose table or transcripts differ rejects.
+    ///
+    /// **Recovery**: rebuild the VLAD over the container
+    /// `provenance_log::transcripts::genesis_lock` builds.
+    #[error("the container the VLAD carries is not the canonical genesis lock")]
+    GenesisLockNotCanonical,
+
+    /// The VLAD signature of a published genesis log does not verify
+    ///
+    /// The gate verifies the VLAD signature under the decoded slot key,
+    /// so a commitment the ephemeral identity key carries not rejects.
+    ///
+    /// **Recovery**: commit the VLAD over the container with the
+    /// ephemeral identity key the container carries.
+    #[error("the VLAD signature of the genesis container does not verify: {why}")]
+    VladSignatureInvalid {
+        /// the verify failure text of the VLAD, whose display names the
+        /// codec or the depth the verification rejects, and never a
+        /// secret
+        why: String,
+    },
 
     /// The entry carries no proof the exact-proofs rule requires
     ///

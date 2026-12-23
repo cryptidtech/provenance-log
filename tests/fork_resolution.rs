@@ -21,7 +21,10 @@ mod common;
 
 use common::record_of;
 #[cfg(not(feature = "pqc"))]
-use common::{Signer, append_entry_over, data_op, ml_dsa_key, next_seqno, public_bytes, site_lock};
+use common::{
+    Signer, append_entry_over, data_op, genesis_prover_twin, merkle_lamport_vlad_key, ml_dsa_key,
+    next_seqno, public_bytes,
+};
 #[cfg(not(feature = "pqc"))]
 use multi_cid::Cid;
 #[cfg(not(feature = "pqc"))]
@@ -48,7 +51,7 @@ use provenance_log::pairs::Kvp;
 use provenance_log::pairs::OneTimePairs;
 use provenance_log::provider::registry::SchemeClass;
 #[cfg(not(feature = "pqc"))]
-use provenance_log::transcripts::KEY_PUBLICATION_LOCK;
+use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::CheckCount;
 #[cfg(not(feature = "pqc"))]
 use provenance_log::types::SeqNo;
@@ -57,15 +60,15 @@ use provenance_log::{Entry, Log, Op};
 #[cfg(not(feature = "pqc"))]
 use std::collections::BTreeMap;
 
-/// the stateful leaf site: the ephemeral key the VLAD commit signs, the
-/// stateful primary key the entry publishes, and the root lock over the
-/// ephemeral key
+/// the stateful leaf site: the identity key the VLAD commit carries in
+/// its slot, the stateful primary key the entry publishes, and the
+/// standing entry-authorization lock at the root
 ///
 /// The genesis entry consumes the possession leaf of the primary, the
-/// possession leaf of the recovery, and the genesis proof's leaf of the
-/// ephemeral key, and every appended entry signs the standing lock with
-/// the next one-time leaf the site signer carries, so the candidate
-/// states ride the one-time ledger of the site.
+/// possession leaf of the recovery, and the identity key's leaf one,
+/// which signs the genesis proof, and every appended entry signs the
+/// standing lock with the next one-time leaf the site signer carries,
+/// so the candidate states ride the one-time ledger of the site.
 #[cfg(not(feature = "pqc"))]
 struct LeafSite {
     /// the genesis VLAD the site minted
@@ -76,13 +79,11 @@ struct LeafSite {
     committed: Kvp,
     /// the site signer over the primary key
     signer: Signer,
-    /// the public of the standing key the lock checks
-    lock_public: Vec<u8>,
     /// the root binding the site binds
     root_binding: LockBinding,
     /// the standing key-publication binding at /keys
     keys_binding: LockBinding,
-    /// the standing root lock
+    /// the standing entry-authorization lock the site rides
     root_lock: provenance_log::proof::Multiproof,
 }
 
@@ -141,25 +142,32 @@ fn leaf_key() -> Multikey {
 #[cfg(not(feature = "pqc"))]
 #[must_use]
 fn leaf_site() -> LeafSite {
-    let ephemeral = leaf_key();
+    let identity = merkle_lamport_vlad_key();
     let primary = leaf_key();
-    let recovery = ml_dsa_key();
+    // the standing pair rides one signature class: both tiers' checks
+    // pair with the site's entry-proof signature, so a failed first
+    // check falls through to the primary check instead of stalling the
+    // run on a codec the recovery key cannot check
+    let recovery = leaf_key();
     let primary_public = public_bytes(&primary);
     let recovery_public = public_bytes(&recovery);
-    let lock_public = public_bytes(&ephemeral);
-    let root_lock = site_lock(&lock_public);
-    // leaf 0 of the ephemeral signs the combined lock bytes, and the
-    // advanced ephemeral state returns for the genesis proof's leaf
+    let identity_public = public_bytes(&identity);
+    // the verifier-only container: the bytes the VLAD commit carries,
+    // exactly as the ceremony order fixes it; the identity's leaf zero
+    // signs the commit and its leaf one signs the genesis proof
+    let genesis_lock = provenance_log::transcripts::genesis_lock(&identity_public)
+        .expect("the leaf site genesis lock builds");
     let (vlad, leaf_one) = VladBuilder::default()
-        .with_signing_key(&ephemeral)
-        .with_message(&root_lock.encode())
+        .with_signing_key(&identity)
+        .with_message(&provenance_log::wire::vlad_message_bytes(&genesis_lock))
         .try_build_advance()
         .expect("the leaf site VLAD builds");
     let ops = vec![
         data_op("/keys/primary", &primary_public),
         data_op("/keys/recovery", &recovery_public),
     ];
-    let root_binding = LockBinding::new(Key::default(), root_lock.clone()).expect("the root binds");
+    let root_binding = LockBinding::new(Key::default(), (*ENTRY_AUTHORIZATION_LOCK).clone())
+        .expect("the root binds");
     let keys_binding = LockBinding::new(
         Key::try_from("/keys/").expect("the keys path parses"),
         (*KEY_PUBLICATION_LOCK).clone(),
@@ -180,8 +188,8 @@ fn leaf_site() -> LeafSite {
         governing: Vec::new(),
         op_signers: vec![Some(primary_public), Some(recovery_public)],
         change_signers: BTreeMap::new(),
-        authorization_lock: root_lock.clone(),
-        authorization_signer: lock_public.clone(),
+        authorization_lock: genesis_prover_twin(&identity_public),
+        authorization_signer: identity_public.clone(),
         entry_proof: None,
         genesis: true,
     };
@@ -203,12 +211,12 @@ fn leaf_site() -> LeafSite {
         consumed.merge(&item.expect("the leaf site log replays").consumed);
     }
     log.consumed_one_time = consumed.export();
+    let root_lock = (*ENTRY_AUTHORIZATION_LOCK).clone();
     LeafSite {
         vlad,
         log,
         committed: proposed,
         signer,
-        lock_public,
         root_binding,
         keys_binding,
         root_lock,
@@ -221,7 +229,7 @@ fn leaf_site() -> LeafSite {
 fn leaf_inputs(site: &LeafSite, bindings: Vec<LockBinding>) -> BuildInputs {
     BuildInputs {
         authorization_lock: site.root_lock.clone(),
-        authorization_signer: site.lock_public.clone(),
+        authorization_signer: site.signer.public(),
         bindings,
         governing: Vec::from([site.root_binding.clone(), site.keys_binding.clone()]),
         op_signers: Vec::new(),

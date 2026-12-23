@@ -61,8 +61,8 @@ fn a_site_log_verifies_and_reports_its_flows() {
         bindings,
         Vec::new(),
     );
-    // every check of the standing root binding rides its first check,
-    // and the first check of the site lock passes
+    // the standing root's primary route passes at its second check: the
+    // recovery check runs first and fails
     let counts: Vec<CheckCount> = site
         .log
         .verify()
@@ -70,8 +70,8 @@ fn a_site_log_verifies_and_reports_its_flows() {
         .collect();
     assert_eq!(
         counts,
-        vec![CheckCount::new(0), CheckCount::new(0)],
-        "the site root binding checks first and passes first",
+        vec![CheckCount::new(0), CheckCount::new(1)],
+        "the site's primary route passes at the standing lock's second check",
     );
     // the last item carries the appended entry, the state its ops leave,
     // and the one-time positions its runs consumed
@@ -266,7 +266,7 @@ fn key_replacement_publishes_and_keeps_the_standing_authorization() {
     let fresh_public = public_bytes(&fresh);
     // the signer admits the fresh key, so the build proves the
     // possession of the key it publishes
-    site.signer.add_key(fresh);
+    site.signer.add_key(fresh.clone());
     let bindings = standing_bindings(&site);
     let _appended = append_site_entry(
         &mut site,
@@ -299,22 +299,29 @@ fn key_replacement_publishes_and_keeps_the_standing_authorization() {
         matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
         "the unpublished key's signature rejects: {rejected:?}",
     );
-    // the standing authorization of the root binding rides the fixed
-    // key bytes the lock carries, so the next appends sign under the
-    // site signer's first member over the replaced primary
+    // the standing authorization rides the published key: the next
+    // append signs under the key the state publishes now
+    let mut replaced_signer = Signer::new(fresh);
     let bindings = standing_bindings(&site);
-    let _next = append_site_entry(
-        &mut site,
+    let inputs = standing_inputs(&replaced_signer, bindings.clone(), bindings);
+    let _next = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
         &[value_op("/notes/after", Value::Str(String::from("after")))],
-        bindings,
-        Vec::new(),
+        &inputs,
+        &mut replaced_signer,
     );
     let counts: Vec<CheckCount> = site
         .log
         .verify()
         .map(|item| item.expect("the log verifies").count)
         .collect();
-    assert_eq!(counts, vec![CheckCount::new(0); 3], "the appends verify");
+    assert_eq!(
+        counts,
+        vec![CheckCount::new(0), CheckCount::new(1), CheckCount::new(1)],
+        "the appends verify over the replaced primary",
+    );
 }
 
 /// the event-authorization lock whose two checks read the recovery key
@@ -392,8 +399,8 @@ fn a_new_root_binding_takes_effect_for_the_following_entries() {
         bindings,
         Vec::from([Some(fresh_recovery_public)]),
     );
-    // the swap-entry itself still rides the genesis root binding: one
-    // lock, first check, count zero
+    // the swap-entry itself still rides the genesis root binding: the
+    // primary route passes at the standing lock's second check
     let counts: Vec<CheckCount> = site
         .log
         .verify()
@@ -401,7 +408,7 @@ fn a_new_root_binding_takes_effect_for_the_following_entries() {
         .collect();
     assert_eq!(
         counts,
-        vec![CheckCount::new(0), CheckCount::new(0)],
+        vec![CheckCount::new(0), CheckCount::new(1)],
         "the swap entry rides the genesis root binding",
     );
     // the next entry signs under the primary, whose check the two-path
@@ -468,7 +475,7 @@ fn a_new_root_binding_takes_effect_for_the_following_entries() {
         counts,
         vec![
             CheckCount::new(0),
-            CheckCount::new(0),
+            CheckCount::new(1),
             CheckCount::new(1),
             CheckCount::new(0),
         ],
@@ -628,9 +635,18 @@ fn the_wire_version_patch_of_one_entry_rejects() {
 #[test]
 fn a_lock_without_a_prover_rejects_the_proof_run() {
     let mut site = Site::new();
-    // the verifier-only container is a valid lock: the direct verifier
-    // run over the genesis entry checks the proof at the committed
-    // state key and passes
+    let committed = site.committed.clone();
+    // one appended entry over the standing root: its authorization proof
+    // rides the primary key the state publishes, so the direct verifier
+    // run checks the proof at the committed state key and passes
+    let bindings = standing_bindings(&site);
+    let appended = append_site_entry(
+        &mut site,
+        &[value_op("/notes/once", Value::Str(String::from("once")))],
+        bindings,
+        Vec::new(),
+    );
+    // the verifier-only container is a valid lock
     let lock = custom_verifier(
         Purpose::EventAuthorization,
         vec![
@@ -651,15 +667,13 @@ fn a_lock_without_a_prover_rejects_the_proof_run() {
             LockInstruction::CheckDetachedSignature,
         ],
     );
-    let genesis = &site.log.entries[&site.log.foot];
-    let committed = site.committed.clone();
     let provider = site.signer.provider(Purpose::EventAuthorization);
     let mut stack = Stack::new();
     let checked = EntryContext::new(
         &mut stack,
         &committed,
         &committed,
-        genesis,
+        &appended,
         &lock,
         &provider,
         TranscriptRole::Verifier,
@@ -684,7 +698,7 @@ fn a_lock_without_a_prover_rejects_the_proof_run() {
         &mut stack,
         &committed,
         &committed,
-        genesis,
+        &appended,
         &lock,
         &provider,
         TranscriptRole::Prover,
@@ -1551,7 +1565,7 @@ fn a_key_publication_accepts_a_possession_proof_of_its_published_key() {
         .collect();
     assert_eq!(
         counts,
-        vec![CheckCount::new(0), CheckCount::new(0)],
+        vec![CheckCount::new(0), CheckCount::new(1)],
         "the publication verifies against the standing root",
     );
 }
