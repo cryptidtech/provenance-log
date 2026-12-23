@@ -544,7 +544,8 @@ impl Fixture {
 /// one reference public value of the canonical genesis tables
 fn genesis_reference(name: &str) -> PublicValue {
     PublicValue::Reference(
-        Reference::new(name.to_owned()).expect("every canonical reference name stays under the cap"),
+        Reference::new(name.to_owned())
+            .expect("every canonical reference name stays under the cap"),
     )
 }
 
@@ -636,11 +637,13 @@ impl GenesisFixture {
         // the verifier-only container: the bytes the VLAD commit carries,
         // exactly as the ceremony order fixes it, and the build twin
         // whose prover transcript the build runs
-        let genesis_container = genesis_lock(&ephemeral_wire)
-            .expect("the canonical genesis lock builds");
+        let genesis_container =
+            genesis_lock(&ephemeral_wire).expect("the canonical genesis lock builds");
         let (vlad, leaf_one) = VladBuilder::default()
             .with_signing_key(&ephemeral)
-            .with_message(&provenance_log::wire::vlad_message_bytes(&genesis_container))
+            .with_message(&provenance_log::wire::vlad_message_bytes(
+                &genesis_container,
+            ))
             .try_build_advance()
             .expect("the genesis VLAD builds");
         let ops = Vec::from([
@@ -670,11 +673,8 @@ impl GenesisFixture {
         // key-publication lock at `/keys` runs the possession proofs of
         // the two published keys
         let bindings = LockBinding::canonical(Vec::from([
-            LockBinding::new(
-                Key::default(),
-                (*ENTRY_AUTHORIZATION_LOCK).clone(),
-            )
-            .expect("the root binds"),
+            LockBinding::new(Key::default(), (*ENTRY_AUTHORIZATION_LOCK).clone())
+                .expect("the root binds"),
             LockBinding::new(
                 Key::try_from("/keys/").expect("the keys path parses"),
                 (*KEY_PUBLICATION_LOCK).clone(),

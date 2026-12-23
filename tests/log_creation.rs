@@ -13,7 +13,7 @@
 mod common;
 
 use common::{
-    NullProvider, Site, Signer, append_entry_over, append_site_entry, build_entry, data_op,
+    NullProvider, Signer, Site, append_entry_over, append_site_entry, build_entry, data_op,
     delete_op, digest_of, links_of, ml_dsa_key_of, next_seqno, public_bytes, site_lock,
     standing_bindings, standing_inputs, value_op,
 };
@@ -480,11 +480,7 @@ fn a_delete_op_removes_one_value() {
         .collect();
     assert_eq!(
         counts,
-        vec![
-            CheckCount::new(0),
-            CheckCount::new(1),
-            CheckCount::new(1)
-        ],
+        vec![CheckCount::new(0), CheckCount::new(1), CheckCount::new(1)],
         "both appends pass at the standing root's second check",
     );
 }

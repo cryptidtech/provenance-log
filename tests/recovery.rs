@@ -135,9 +135,8 @@ impl RecoverySite {
         // at the root, exactly as the ceremony orders it, so the model
         // carries no root to adopt and every later entry rides the
         // canonical lock from the first append
-        let canonical_root =
-            LockBinding::new(Key::default(), (*ENTRY_AUTHORIZATION_LOCK).clone())
-                .expect("the genesis root binds");
+        let canonical_root = LockBinding::new(Key::default(), (*ENTRY_AUTHORIZATION_LOCK).clone())
+            .expect("the genesis root binds");
         let keys_binding = LockBinding::new(
             Key::try_from("/keys/").expect("the keys path parses"),
             (*KEY_PUBLICATION_LOCK).clone(),
@@ -228,12 +227,7 @@ impl RecoverySite {
 /// the suite treats the share set as sound.
 #[must_use]
 fn guardian_combined_signature(site: &RecoverySite, challenge: &[u8]) -> Multisig {
-    guardian_combined_shares(
-        &site.shares,
-        THRESHOLD,
-        &site.recovery_public,
-        challenge,
-    )
+    guardian_combined_shares(&site.shares, THRESHOLD, &site.recovery_public, challenge)
 }
 
 /// the standing keys one recovery-authorized entry rotates to
@@ -788,10 +782,7 @@ mod pqc {
 mod pqc_compat {
     use super::*;
     use multi_codec::Codec;
-    use multi_key::{
-        Builder as KeyBuilder,
-        ViewBuilder as KeyViewBuilder,
-    };
+    use multi_key::{Builder as KeyBuilder, ViewBuilder as KeyViewBuilder};
     /// an `ES256` key whose material the profile's key views refuse,
     /// so the publication the key would seek never forms
     ///

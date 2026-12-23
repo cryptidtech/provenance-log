@@ -19,7 +19,7 @@
 mod common;
 
 use common::{
-    PRIMARY_PATH, RECOVERY_PATH, ChallengeRecorder, data_op, flip_sign_message_byte,
+    ChallengeRecorder, PRIMARY_PATH, RECOVERY_PATH, data_op, flip_sign_message_byte,
     genesis_prover_twin, links_of, merkle_lamport_vlad_key, next_seqno, public_bytes,
 };
 use multi_codec::Codec;
@@ -268,7 +268,7 @@ fn the_recovery_tier_appends_and_rotates_both_keys() {
     let recorder = ChallengeRecorder::new(
         PlogProvider::new(
             Purpose::EventAuthorization,
-            vec![throwaway.clone(), fresh_primary.clone(), fresh_recovery.clone()],
+            vec![throwaway, fresh_primary.clone(), fresh_recovery.clone()],
         )
         .persist_with(|_successor: &Multikey| {}),
     );
@@ -295,11 +295,7 @@ fn the_recovery_tier_appends_and_rotates_both_keys() {
         .expect("the first pass builds");
     let challenge = {
         let map = recorder.challenges.lock().expect("the challenge map locks");
-        assert_eq!(
-            map.len(),
-            1,
-            "the first pass serves one sign call: {map:?}"
-        );
+        assert_eq!(map.len(), 1, "the first pass serves one sign call: {map:?}");
         map.get(&throwaway_public)
             .cloned()
             .expect("the throwaway handle keys the challenge")
@@ -307,12 +303,8 @@ fn the_recovery_tier_appends_and_rotates_both_keys() {
 
     // the guardians sign the threshold shares over the challenge and
     // the combine joins the set into the leaf-one recovery signature
-    let combined = common::guardian_combined_shares(
-        &genesis.recovery_shares,
-        2,
-        &recovery_public,
-        &challenge,
-    );
+    let combined =
+        common::guardian_combined_shares(&genesis.recovery_shares, 2, &recovery_public, &challenge);
 
     // the second pass stages the combined bytes as the entry proof,
     // whose possession runs sign byte-identical proofs over the fresh
@@ -325,10 +317,7 @@ fn the_recovery_tier_appends_and_rotates_both_keys() {
     let inputs = BuildInputs {
         bindings,
         governing,
-        op_signers: vec![
-            Some(fresh_primary_public),
-            Some(fresh_recovery_public),
-        ],
+        op_signers: vec![Some(fresh_primary_public), Some(fresh_recovery_public)],
         change_signers: BTreeMap::new(),
         authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
         authorization_signer: throwaway_public,
@@ -400,8 +389,7 @@ fn a_vlad_signed_by_another_key_rejects() {
     // verify the commitment
     let identity = merkle_lamport_vlad_key();
     let other = merkle_lamport_vlad_key();
-    let container =
-        genesis_lock(&public_bytes(&identity)).expect("the canonical container builds");
+    let container = genesis_lock(&public_bytes(&identity)).expect("the canonical container builds");
     let log = tampered_log(
         &container,
         &other,
@@ -412,7 +400,9 @@ fn a_vlad_signed_by_another_key_rejects() {
     assert!(
         matches!(
             rejection,
-            Some(PlogError::Proposal(ProposalError::VladSignatureInvalid { .. }))
+            Some(PlogError::Proposal(
+                ProposalError::VladSignatureInvalid { .. }
+            ))
         ),
         "the VLAD the other key signed rejects at its commitment gate: {rejection:?}",
     );
@@ -424,8 +414,7 @@ fn a_non_canonical_container_rejects() {
     // intact, but the rebuild over the slot differs, so the resolve
     // rejects the form ahead of the VLAD signature
     let identity = merkle_lamport_vlad_key();
-    let container =
-        genesis_lock(&public_bytes(&identity)).expect("the canonical container builds");
+    let container = genesis_lock(&public_bytes(&identity)).expect("the canonical container builds");
     let mutated = flip_sign_message_byte(&container);
     let log = tampered_log(&mutated, &identity, &identity, vec![identity.clone()]);
     let rejection = first_rejection(&log);
@@ -467,15 +456,9 @@ fn a_foreign_slot_codec_rejects() {
         .with_key_bytes(&[0u8; 32])
         .try_build()
         .expect("the foreign slot key builds");
-    let container =
-        genesis_lock(&Vec::from(&foreign)).expect("the foreign-slot container builds");
+    let container = genesis_lock(&Vec::from(&foreign)).expect("the foreign-slot container builds");
     let commit = merkle_lamport_vlad_key();
-    let log = tampered_log(
-        &container,
-        &commit,
-        &commit,
-        vec![commit.clone()],
-    );
+    let log = tampered_log(&container, &commit, &commit, vec![commit.clone()]);
     let rejection = first_rejection(&log);
     assert!(
         matches!(

@@ -514,7 +514,7 @@ impl<C> RunCore<'_, C> {
                         .or_else(|| run.unbind_index())?;
                     u64::try_from(index).ok().map(|index| index.encode_into())
                 }
-                _ => None,
+                Bindings::Entry => None,
             };
         }
         match &self.bindings {
@@ -529,7 +529,7 @@ impl<C> RunCore<'_, C> {
                 },
                 _ => None,
             },
-            _ => None,
+            Bindings::Entry => None,
         }
     }
 }

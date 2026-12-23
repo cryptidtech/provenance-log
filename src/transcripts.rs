@@ -360,13 +360,23 @@ pub(crate) fn genesis_prover_lock(ephemeral_public_key: &[u8]) -> Multiproof {
             push(1),
             check_detached(),
         ],
-        vec![push(3), push(4), absorb(), push(5), squeeze(), push(6), sign()],
+        vec![
+            push(3),
+            push(4),
+            absorb(),
+            push(5),
+            squeeze(),
+            push(6),
+            sign(),
+        ],
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, genesis_lock, genesis_prover_lock};
+    use super::{
+        ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, genesis_lock, genesis_prover_lock,
+    };
     use crate::proof::{Family, Multiproof, Purpose};
     use multi_proof::PublicValue;
     use multi_transcript::TranscriptRole;
@@ -487,7 +497,10 @@ mod tests {
             let prover = lock.prover_transcript().expect("a canonical prover");
             assert_eq!(prover.role(), TranscriptRole::Prover);
         }
-        assert_eq!(genesis.verifier_transcript().role(), TranscriptRole::Verifier);
+        assert_eq!(
+            genesis.verifier_transcript().role(),
+            TranscriptRole::Verifier
+        );
         assert!(
             genesis.prover_transcript().is_none(),
             "the published genesis lock carries no prover transcript",

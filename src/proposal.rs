@@ -402,9 +402,7 @@ pub(crate) fn check_binding_list(entry: &Entry) -> Result<(), crate::Error> {
     if !crate::lock::is_grant(lock) {
         return Err(ProposalError::RootBindingNotGrant.into());
     }
-    if entry.is_genesis()
-        && lock != &*crate::transcripts::ENTRY_AUTHORIZATION_LOCK
-    {
+    if entry.is_genesis() && lock != &*crate::transcripts::ENTRY_AUTHORIZATION_LOCK {
         return Err(ProposalError::RootNotEntryAuthorizationLock.into());
     }
     Ok(())

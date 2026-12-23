@@ -34,9 +34,7 @@ use provenance_log::lock::LockBinding;
 use provenance_log::op::Op;
 use provenance_log::pairs::Kvp;
 use provenance_log::proof::{Multiproof, Purpose};
-use provenance_log::provider::{
-    PassDetail, PassDetailled, PlogProvider, ProviderError,
-};
+use provenance_log::provider::{PassDetail, PassDetailled, PlogProvider, ProviderError};
 use provenance_log::transcripts::KEY_PUBLICATION_LOCK;
 use provenance_log::types::{SeqNo, Version};
 use provenance_log::value::Value;
@@ -518,7 +516,9 @@ impl Site {
             .expect("the fixture genesis lock builds");
         let (vlad, leaf_one) = VladBuilder::default()
             .with_signing_key(&ephemeral)
-            .with_message(&provenance_log::wire::vlad_message_bytes(&genesis_container))
+            .with_message(&provenance_log::wire::vlad_message_bytes(
+                &genesis_container,
+            ))
             .try_build_advance()
             .expect("the site VLAD builds");
 
@@ -550,7 +550,7 @@ impl Site {
         let input = BuildInputs {
             bindings: bindings.clone(),
             governing: Vec::new(),
-            op_signers: vec![Some(primary_public.clone()), Some(recovery_public.clone())],
+            op_signers: vec![Some(primary_public), Some(recovery_public.clone())],
             change_signers: BTreeMap::new(),
             // the genesis run signs through the `signer` reference of the
             // prover twin: the handle of the ephemeral key, whose leaf one

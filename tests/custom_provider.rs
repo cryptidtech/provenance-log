@@ -92,7 +92,6 @@ fn standing_bindings() -> Vec<LockBinding> {
 /// # Panics
 ///
 /// Panics when a fixture the suite treats as well formed rejects.
-#[must_use]
 fn genesis_attempt(
     ring: &[Multikey],
     ephemeral: &Multikey,
@@ -113,7 +112,9 @@ fn genesis_attempt(
     let bindings = standing_bindings();
     let mut proposed = Kvp::new();
     for op in &ops {
-        proposed.apply_op(op).expect("the fixture genesis op applies");
+        proposed
+            .apply_op(op)
+            .expect("the fixture genesis op applies");
     }
     let build_provider = FixtureProvider::new({
         let mut ring = ring.to_vec();
@@ -330,7 +331,9 @@ fn rejects_a_foreign_slot_key() {
     assert!(
         matches!(
             rejected,
-            Some(PlogError::Proposal(ProposalError::VladSignatureInvalid { .. }))
+            Some(PlogError::Proposal(
+                ProposalError::VladSignatureInvalid { .. }
+            ))
         ),
         "the foreign slot key rejects with the commitment gate: {rejected:?}",
     );

@@ -20,11 +20,11 @@
 #![allow(clippy::missing_docs_in_private_items)]
 
 use multi_key::Multikey;
-use std::sync::{Arc, Mutex};
 use multi_proof::provider::CryptoProvider;
 use provenance_log::pairs::OneTimePairs;
 use provenance_log::proof::Purpose;
 use provenance_log::provider::{PlogProvider, ProviderError, ProviderFactory};
+use std::sync::{Arc, Mutex};
 
 /// the seed byte of the pinned primary key
 ///
@@ -119,16 +119,19 @@ impl FixtureProvider {
     #[must_use]
     fn engine(&self) -> PlogProvider {
         let keys = Arc::clone(&self.keys);
-        PlogProvider::new(self.purpose, self.keys.lock().expect("the ring locks").clone())
-            .persist_with(move |advanced: &Multikey| {
-                if let Ok(mut ring) = keys.lock() {
-                    if let Some(slot) = ring.iter_mut().find(|key| {
-                        super::public_bytes(key) == super::public_bytes(advanced)
-                    }) {
-                        *slot = advanced.clone();
-                    }
-                }
-            })
+        PlogProvider::new(
+            self.purpose,
+            self.keys.lock().expect("the ring locks").clone(),
+        )
+        .persist_with(move |advanced: &Multikey| {
+            if let Ok(mut ring) = keys.lock()
+                && let Some(slot) = ring
+                    .iter_mut()
+                    .find(|key| super::public_bytes(key) == super::public_bytes(advanced))
+            {
+                *slot = advanced.clone();
+            }
+        })
     }
 }
 
@@ -146,7 +149,9 @@ impl CryptoProvider for FixtureProvider {
         challenge: &[u8],
         key_handle: &[u8],
     ) -> Result<Vec<u8>, Self::Error> {
-        let mut signature = self.engine().sign(context, challenge, key_handle)
+        let mut signature = self
+            .engine()
+            .sign(context, challenge, key_handle)
             .map_err(Self::Error::from)?;
         if self.sign_tamper {
             signature[0] ^= 0x01;
@@ -155,8 +160,7 @@ impl CryptoProvider for FixtureProvider {
     }
 
     fn encapsulate(&self, plaintext: &[u8], public_key: &[u8]) -> Result<Vec<u8>, Self::Error> {
-        self
-            .engine()
+        self.engine()
             .encapsulate(plaintext, public_key)
             .map_err(Self::Error::from)
     }
@@ -167,8 +171,7 @@ impl CryptoProvider for FixtureProvider {
         expected: &[u8],
         key_handle: &[u8],
     ) -> Result<Self::Check, Self::Error> {
-        self
-            .engine()
+        self.engine()
             .check_decapsulate(sealed, expected, key_handle)
             .map_err(Self::Error::from)
     }
@@ -179,8 +182,7 @@ impl CryptoProvider for FixtureProvider {
         expected_msg: &[u8],
         public_key: &[u8],
     ) -> Result<Self::Check, Self::Error> {
-        self
-            .engine()
+        self.engine()
             .check_combined_signature(signature, expected_msg, public_key)
             .map_err(Self::Error::from)
     }
@@ -192,24 +194,21 @@ impl CryptoProvider for FixtureProvider {
         msg: &[u8],
         public_key: &[u8],
     ) -> Result<Self::Check, Self::Error> {
-        self
-            .engine()
+        self.engine()
             .check_detached_signature(context, signature, msg, public_key)
             .map_err(Self::Error::from)
     }
 
     fn check_preimage(&self, preimage: &[u8], digest: &[u8]) -> Result<Self::Check, Self::Error> {
-        self
-            .engine()
+        self.engine()
             .check_preimage(preimage, digest)
             .map_err(Self::Error::from)
     }
 
-    fn check_mpcith(
-        &self,
-        inputs: &multi_proof::MpcithInputs,
-    ) -> Result<Self::Check, Self::Error> {
-        self.engine().check_mpcith(inputs).map_err(Self::Error::from)
+    fn check_mpcith(&self, inputs: &multi_proof::MpcithInputs) -> Result<Self::Check, Self::Error> {
+        self.engine()
+            .check_mpcith(inputs)
+            .map_err(Self::Error::from)
     }
 
     fn prove_possession(
@@ -218,8 +217,7 @@ impl CryptoProvider for FixtureProvider {
         challenge: &[u8],
         key_handle: &[u8],
     ) -> Result<Vec<u8>, Self::Error> {
-        self
-            .engine()
+        self.engine()
             .prove_possession(context, challenge, key_handle)
             .map_err(Self::Error::from)
     }
@@ -231,8 +229,7 @@ impl CryptoProvider for FixtureProvider {
         message: &[u8],
         public_key: &[u8],
     ) -> Result<Self::Check, Self::Error> {
-        self
-            .engine()
+        self.engine()
             .check_possession(context, proof, message, public_key)
             .map_err(Self::Error::from)
     }

@@ -687,10 +687,12 @@ pub(crate) fn preflight_ephemeral_key(key: &Multikey) -> Result<(), GenesisError
             msg: format!("the ephemeral tree carries the depth {depth}, not one"),
         });
     }
-    let next = view.next_index().map_err(|why| GenesisError::CeremonyFailed {
-        step: NAME,
-        msg: why.to_string(),
-    })?;
+    let next = view
+        .next_index()
+        .map_err(|why| GenesisError::CeremonyFailed {
+            step: NAME,
+            msg: why.to_string(),
+        })?;
     if next != 0 {
         return Err(GenesisError::CeremonyFailed {
             step: NAME,
@@ -866,10 +868,9 @@ fn step<T, E: std::fmt::Display>(name: &'static str, result: Result<T, E>) -> Re
 mod tests {
     use super::{
         GENESIS_KEY_CODEC, GENESIS_SHARE_CODEC, GENESIS_SHARE_SIGNATURE_CODEC,
-        GENESIS_SIGNATURE_CODEC, Genesis, LAMPORT_DIGEST_BITS, LAMPORT_DIGEST_BYTES,
-        PRIMARY_PATH, RECOVERY_PATH, SHARE_TAIL_BYTES, combine_recovery_shares,
-        mint_stateful_key, preflight_ephemeral_key, public_key_bytes, record_recovery_share,
-        recovery_share_sign, run,
+        GENESIS_SIGNATURE_CODEC, Genesis, LAMPORT_DIGEST_BITS, LAMPORT_DIGEST_BYTES, PRIMARY_PATH,
+        RECOVERY_PATH, SHARE_TAIL_BYTES, combine_recovery_shares, mint_stateful_key,
+        preflight_ephemeral_key, public_key_bytes, record_recovery_share, recovery_share_sign, run,
     };
     use crate::entry::Entry;
     use crate::error::{Error, GenesisError};
@@ -1405,21 +1406,20 @@ mod tests {
     #[test]
     fn test_the_preflight_holds_the_ephemeral_to_two_unspent_leaves() {
         // the ceremony shape: the fresh depth-one tree passes
-        let fresh = mint_stateful_key(&mut rand_010::rng())
-            .expect("the ceremony shape mints");
+        let fresh = mint_stateful_key(&mut rand_010::rng()).expect("the ceremony shape mints");
         let accepted = preflight_ephemeral_key(&fresh);
-        assert!(accepted.is_ok(), "the fresh two-leaf tree passes: {accepted:?}");
+        assert!(
+            accepted.is_ok(),
+            "the fresh two-leaf tree passes: {accepted:?}"
+        );
 
         // a wider tree rejects the preflight at its depth
         let codec = GENESIS_KEY_CODEC;
-        let wide = multi_key::Builder::new_from_random_bytes_with_depth(
-            codec,
-            2,
-            &mut rand_010::rng(),
-        )
-        .expect("the wide tree stages")
-        .try_build()
-        .expect("the wide tree mints");
+        let wide =
+            multi_key::Builder::new_from_random_bytes_with_depth(codec, 2, &mut rand_010::rng())
+                .expect("the wide tree stages")
+                .try_build()
+                .expect("the wide tree mints");
         let Err(rejected) = preflight_ephemeral_key(&wide) else {
             panic!("the four-leaf tree rejects the preflight");
         };
@@ -1431,14 +1431,11 @@ mod tests {
         );
 
         // a tree whose first leaf a signature spent rejects the preflight
-        let spent_key = multi_key::Builder::new_from_random_bytes_with_depth(
-            codec,
-            1,
-            &mut rand_010::rng(),
-        )
-        .expect("the spent tree stages")
-        .try_build()
-        .expect("the spent tree mints");
+        let spent_key =
+            multi_key::Builder::new_from_random_bytes_with_depth(codec, 1, &mut rand_010::rng())
+                .expect("the spent tree stages")
+                .try_build()
+                .expect("the spent tree mints");
         let view = KeyViewBuilder::new(&spent_key)
             .sign()
             .build()

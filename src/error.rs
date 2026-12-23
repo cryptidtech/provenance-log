@@ -533,7 +533,9 @@ pub enum ProposalError {
     ///
     /// **Recovery**: stage the standing entry-authorization lock at the
     /// binding root beside the standing key-publication lock.
-    #[error("the genesis entry carries a root binding other than the standing entry-authorization lock")]
+    #[error(
+        "the genesis entry carries a root binding other than the standing entry-authorization lock"
+    )]
     RootNotEntryAuthorizationLock,
 
     /// The container the VLAD carries runs a prover transcript
