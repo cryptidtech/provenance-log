@@ -33,6 +33,7 @@
 use crate::engine::{LockInstruction, PlogEngine};
 use crate::proof::{Family, Multiproof, Purpose};
 use multi_proof::{Builder, PublicValue, Reference};
+use multi_trait::EncodeIntoBuffer as _;
 use multi_transcript::ValueIndex;
 use std::sync::LazyLock;
 
@@ -88,13 +89,26 @@ pub static ENTRY_AUTHORIZATION_LOCK: LazyLock<Multiproof> = LazyLock::new(|| {
 
 /// The canonical key-publication lock of the log
 ///
-/// The verifier pushes the stored publication proof first. It absorbs the
-/// `/ctx/entry/body` value and the published key, squeezes one 64-octet
-/// challenge, and checks the proof against the published key. A pass
-/// gives `Success(0)`.
+/// The verifier absorbs the `/ctx/entry/body` value under the label
+/// `entry`, the relative `op-index` value under the label `op`, and the
+/// published key under the label `key`, squeezes one 64-octet challenge,
+/// pushes the stored publication proof and the published key, and checks
+/// the proof through the possession check of the log over
+/// [`crate::provider::POSSESSION_CONTEXT`]. A failed check stops the run,
+/// because the possession check is a verify form.
 ///
-/// The prover repeats the two absorptions and the squeeze, and signs with
-/// the key that the relative name `signer` names.
+/// The possession check is a verify form, so it records no pass of the
+/// run. The verifier closes the run with the plain preimage check over
+/// the squeezed challenge: it duplicates the challenge, hashes it under
+/// the standing BLAKE3 codec of the lock, and checks the hash as the
+/// preimage of itself, which passes for every byte string the run
+/// reaches it with, so the run closes with one pass whose check count
+/// the schedule run reports. Every run that reaches the closure has
+/// passed the possession check, because the verify form stops the run on
+/// a fail, so the closure records the pass the possession check earned.
+///
+/// The prover repeats the three absorptions and the squeeze, and proves
+/// possession with the key handle that the relative name `signer` names.
 pub static KEY_PUBLICATION_LOCK: LazyLock<Multiproof> = LazyLock::new(|| {
     canonical(
         Purpose::KeyPublication,
@@ -102,23 +116,13 @@ pub static KEY_PUBLICATION_LOCK: LazyLock<Multiproof> = LazyLock::new(|| {
             reference("proof"),
             bytes_value(b"entry"),
             reference("/ctx/entry/body"),
+            bytes_value(b"op"),
+            reference("op-index"),
             bytes_value(b"key"),
             reference("key"),
-            bytes_value(b"sign-message"),
+            bytes_value(b"possession"),
             signer_reference(),
-        ],
-        vec![
-            push(1),
-            push(2),
-            push(3),
-            absorb(),
-            push(4),
-            push(5),
-            absorb(),
-            push(6),
-            squeeze(),
-            push(5),
-            check_detached(),
+            hash_codec_value(),
         ],
         vec![
             push(2),
@@ -128,9 +132,34 @@ pub static KEY_PUBLICATION_LOCK: LazyLock<Multiproof> = LazyLock::new(|| {
             push(5),
             absorb(),
             push(6),
-            squeeze(),
             push(7),
-            sign(),
+            absorb(),
+            push(8),
+            squeeze(),
+            dup(),
+            push(1),
+            push(7),
+            check_possession(),
+            dup(),
+            push(10),
+            hash(),
+            check_preimage(),
+            pop(),
+        ],
+        vec![
+            push(2),
+            push(3),
+            absorb(),
+            push(4),
+            push(5),
+            absorb(),
+            push(6),
+            push(7),
+            absorb(),
+            push(8),
+            squeeze(),
+            push(9),
+            prove_possession(),
         ],
     )
 });
@@ -138,6 +167,18 @@ pub static KEY_PUBLICATION_LOCK: LazyLock<Multiproof> = LazyLock::new(|| {
 /// the bytes one public value carries
 fn bytes_value(bytes: &[u8]) -> PublicValue {
     PublicValue::Bytes(bytes.to_vec())
+}
+
+/// the encoded codec of the hash step the key-publication closure runs
+///
+/// The BLAKE3 codec rides as one public value, so the closure hashes the
+/// squeezed challenge under the standing codec of the lock: the value is
+/// the varuint encoding of the codec number, the form the `hash` step
+/// reads.
+fn hash_codec_value() -> PublicValue {
+    let mut bytes = Vec::new();
+    u64::from(multi_codec::Codec::Blake3).encode_into_buffer(&mut bytes);
+    PublicValue::Bytes(bytes)
 }
 
 /// the public value of the relative name `signer`
@@ -173,6 +214,11 @@ fn over() -> LockInstruction {
     LockInstruction::Over
 }
 
+/// one `dup` copy of the top value
+fn dup() -> LockInstruction {
+    LockInstruction::Dup
+}
+
 /// one `pop`
 fn pop() -> LockInstruction {
     LockInstruction::Pop
@@ -186,6 +232,26 @@ fn check_detached() -> LockInstruction {
 /// one combined-signature verify form
 fn check_combined_verify() -> LockInstruction {
     LockInstruction::CheckCombinedSignatureVerify
+}
+
+/// one hash of the stacked data under the stacked codec
+fn hash() -> LockInstruction {
+    LockInstruction::Hash
+}
+
+/// one preimage check of the stacked preimage over the stacked digest
+fn check_preimage() -> LockInstruction {
+    LockInstruction::CheckPreimage
+}
+
+/// one possession check verify form
+fn check_possession() -> LockInstruction {
+    LockInstruction::CheckPossessionVerify
+}
+
+/// one `prove possession` of the stacked handle and challenge
+fn prove_possession() -> LockInstruction {
+    LockInstruction::ProvePossession
 }
 
 /// one `sign` of the stacked challenge over the stacked handle
@@ -314,19 +380,23 @@ mod tests {
     }
 
     /// the canonical key-publication lock carries the key publication
-    /// purpose and one detached check over the relative names
+    /// purpose and one possession check over the relative names, closed
+    /// by the preimage check of the squeezed challenge
     #[test]
     fn test_key_publication_lock() {
         let lock = &*KEY_PUBLICATION_LOCK;
         assert_eq!(lock.purpose(), &Purpose::KeyPublication);
         assert_eq!(lock.family(), &Family::Signature);
-        assert_eq!(lock.public_values().len(), 8);
+        assert_eq!(lock.public_values().len(), 11);
         assert_eq!(sigil_of(lock), vec![0x13]);
-        assert_eq!(verifier_tags(lock), vec![0, 0, 0, 5, 0, 0, 5, 0, 6, 0, 14]);
+        assert_eq!(
+            verifier_tags(lock),
+            vec![0, 0, 5, 0, 0, 5, 0, 0, 5, 0, 6, 2, 0, 0, 30, 2, 0, 7, 16, 1]
+        );
     }
 
     /// the standing locks carry non-empty prover transcripts that end
-    /// with one `sign` of the signer reference
+    /// with one `sign` or one `prove possession` of the signer reference
     #[test]
     fn test_standing_prover_transcripts() {
         assert_eq!(
@@ -335,7 +405,7 @@ mod tests {
         );
         assert_eq!(
             prover_tags(&KEY_PUBLICATION_LOCK),
-            vec![0, 0, 5, 0, 0, 5, 0, 6, 0, 8]
+            vec![0, 0, 5, 0, 0, 5, 0, 0, 5, 0, 6, 0, 29]
         );
     }
 

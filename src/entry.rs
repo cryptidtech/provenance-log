@@ -37,13 +37,13 @@
 //! other proof.
 
 use crate::error::{EntryError, Error};
-use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY};
+use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY, MAX_PROOFS_PER_ENTRY};
 use crate::lock::{LockBinding, ProofName};
 use crate::op::Op;
 use crate::pairs::Kvp;
 use crate::proof::Multiproof;
 use crate::proposal;
-use crate::provider::{self, PassDetailled};
+use crate::provider::PassDetailled;
 use crate::types::{SeqNo, Version};
 use core::cmp::Ordering;
 use core::fmt;
@@ -497,9 +497,9 @@ pub struct BuildInputs {
     /// the governing binding set: the `locks` list of the previous
     /// entry, which every run of the entry reads
     ///
-    /// A genesis entry passes an empty list, because the genesis lock of
-    /// the VLAD plays the binding role at `/` through
-    /// `authorization_lock`.
+    /// A genesis entry passes an empty list: the entry governs itself,
+    /// and its schedule runs over `bindings`, whose binding at `/` the
+    /// `authorization_lock` plays also.
     pub governing: Vec<LockBinding>,
     /// the key handles of the key-writing ops, indexed by op position
     ///
@@ -618,17 +618,26 @@ impl Builder {
 
     /// Build the entry in the canonical build order
     ///
-    /// The build stages the body, runs the possession proof of every
-    /// key-writing op, runs the governing bindings over the op and
-    /// binding targets, and runs the authorization prover last over the
-    /// entry that carries every other proof, so the entry proof commits
-    /// to every other proof. The build then seals the complete entry with
-    /// its address.
+    /// The build stages the body, computes the schedule the decision
+    /// rule requires, and runs every run of the schedule in schedule
+    /// order: the publication run of the binding at `/keys` proves the
+    /// possession of every key the entry writes through the lock's own
+    /// program, and the other runs sign with the handle the caller
+    /// stages for the binding or for the op. The build rejects a
+    /// schedule whose required proof count exceeds
+    /// [`MAX_PROOFS_PER_ENTRY`](crate::limits::MAX_PROOFS_PER_ENTRY)
+    /// before the first run, and runs the authorization prover last over
+    /// the entry that carries every other proof, so the entry proof
+    /// commits to every other proof. The build then seals the complete
+    /// entry with its address.
     ///
     /// # Errors
     ///
     /// Returns [`EntryError::MissingVlad`] when no VLAD is staged, the
     /// entry cap errors when a staged section exceeds its cap, the
+    /// canonical binding list errors, the keys-rule rejections of the
+    /// staged operations, and the evaluation errors of the prover runs
+    /// through [`Error::Eval`].s when a staged section exceeds its cap, the
     /// canonical binding list errors, the keys-rule rejections of the
     /// staged operations, and the evaluation errors of the prover runs
     /// through [`Error::Eval`].
@@ -660,50 +669,74 @@ impl Builder {
                 EntryError::TooManyLocks(inputs.bindings.len(), MAX_LOCKS_PER_ENTRY).into(),
             );
         }
-        // the keys rule holds over the staged operations
-        let ops = self.ops;
-        proposal::check_keys_rule(&ops)?;
         // the canonical binding list: one binding per path, ascending
         let bindings = LockBinding::canonical(inputs.bindings.clone())?;
+        // the keys rule holds over the staged operations, against the
+        // binding list the schedule runs over: a genesis entry governs
+        // itself
+        let ops = self.ops;
+        let governing = if inputs.genesis {
+            &bindings
+        } else {
+            &inputs.governing
+        };
+        proposal::check_keys_rule(&ops, governing)?;
+        // the schedule the build runs, and the proof cap over its runs:
+        // one proof per required run, plus the entry authorization
+        let runs = proposal::required_runs(&ops, governing, &bindings);
+        let required = runs.len().checked_add(1);
+        match required {
+            Some(count) if count > MAX_PROOFS_PER_ENTRY => {
+                return Err(EntryError::TooManyProofs(count, MAX_PROOFS_PER_ENTRY).into());
+            }
+            None => {
+                return Err(EntryError::TooManyProofs(usize::MAX, MAX_PROOFS_PER_ENTRY).into());
+            }
+            Some(_) => {}
+        }
         // stage the body, with the empty proofs map
-        let mut staged = Entry::staged(version, vlad, prev, lipmaa, seqno, ops.clone(), bindings);
-        // the body the possession challenges derive from never changes
-        // after the staging, because the body carries no proof
-        let body = staged.encode_body();
+        let mut staged = Entry::staged(
+            version,
+            vlad,
+            prev,
+            lipmaa,
+            seqno,
+            ops.clone(),
+            bindings.clone(),
+        );
         // every run starts from the empty stack the run owns: the
         // interpreter replaces the caller stack with an empty one
         let mut stack = Stack::new();
-        // run the possession proof of every key publication, in op order
-        for (index, op) in ops.iter().enumerate() {
-            if proposal::key_publication(op).is_none() {
-                continue;
-            }
-            let Some(handle) = inputs.op_signers.get(index).and_then(Option::as_ref) else {
-                return Err(crate::context::EvalError::UnresolvedReference {
-                    name: String::from("signer"),
+        // run every run the schedule requires, in schedule order: the
+        // publication run of the binding at /keys proves the possession
+        // of the key the op publishes, and the other runs sign with the
+        // handle the caller staged for the binding or for the op
+        for run in runs {
+            let signer = match run.op {
+                Some(index)
+                    if proposal::key_publication(&ops[index]).is_some()
+                        && governing[run.binding].lock()
+                            == &*crate::transcripts::KEY_PUBLICATION_LOCK =>
+                {
+                    inputs
+                        .op_signers
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .cloned()
                 }
-                .into());
+                _ => inputs.change_signers.get(&run.binding).cloned(),
             };
-            let challenge = provider::possession_challenge(&body, index)?;
-            let proof_bytes = provider
-                .prove_possession(provider::POSSESSION_CONTEXT, &challenge, handle)
-                .map_err(|error| crate::context::EvalError::Provider {
-                    source: Box::new(error),
-                })?;
-            staged.insert_proof(ProofName::op_possession(index), proof_bytes);
-        }
-        // run the governing bindings over the op and binding targets
-        for run in proposal::required_runs(staged.ops(), &inputs.governing, staged.locks()) {
-            let signer = inputs.change_signers.get(&run.binding).cloned();
-            let op = run.op.and_then(|index| staged.ops().get(index));
+            let seat = run.seat(governing, staged.locks());
+            let op = run.op.and_then(|index| ops.get(index));
             let context = crate::context::BindingContext::new(
                 &mut stack,
                 committed,
                 proposed,
                 &staged,
-                inputs.governing[run.binding].lock(),
+                governing[run.binding].lock(),
                 run.name.clone(),
                 op,
+                seat,
                 provider,
                 multi_transcript::TranscriptRole::Prover,
                 signer,
@@ -1004,7 +1037,7 @@ mod tests {
         assert_eq!(entry.locks().len(), 0);
         assert_eq!(entry.proof(&ProofName::entry()), Some(&[0xaa, 0xbb][..]));
         assert_eq!(entry.ops().len(), 0);
-        assert!(entry.proof(&ProofName::op_possession(0)).is_none());
+        assert!(entry.proof(&ProofName::op_lock(0, 0)).is_none());
         // the entry address covers every field, including the proofs
         let address = canonical_address(&entry.encode_canonical())
             .expect("the address of a built entry digests");
@@ -1084,7 +1117,7 @@ mod tests {
             Vec::new(),
         );
         entry.insert_proof(ProofName::entry(), Vec::new());
-        entry.insert_proof(ProofName::op_possession(0), Vec::new());
+        entry.insert_proof(ProofName::bind_lock(0, 0), Vec::new());
         entry.insert_proof(ProofName::op_lock(0, 1), Vec::new());
         let one = entry.seal().expect("the sealed entry digests");
         // ...and its double builds them in the reverse order
@@ -1098,7 +1131,7 @@ mod tests {
             Vec::new(),
         );
         double.insert_proof(ProofName::op_lock(0, 1), Vec::new());
-        double.insert_proof(ProofName::op_possession(0), Vec::new());
+        double.insert_proof(ProofName::bind_lock(0, 0), Vec::new());
         double.insert_proof(ProofName::entry(), Vec::new());
         let double = double.seal().expect("the sealed entry digests");
         // both encode the same canonical bytes in ascending name order
@@ -1110,9 +1143,9 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                ProofName::bind_lock(0, 0).to_string(),
                 ProofName::entry().to_string(),
                 ProofName::op_lock(0, 1).to_string(),
-                ProofName::op_possession(0).to_string(),
             ]
         );
         assert_eq!(
@@ -1144,7 +1177,7 @@ mod tests {
         let lock = test_lock();
         // one descent, which the ascending order rejects
         let wire = hand_wire(
-            6,
+            7,
             &[("/keys/b", lock.clone()), ("/keys/a", lock.clone())],
             &[],
         );
@@ -1155,7 +1188,7 @@ mod tests {
         );
         // one repeated path, which the same order check rejects
         let wire = hand_wire(
-            6,
+            7,
             &[("/keys/a", lock.clone()), ("/keys/a", lock.clone())],
             &[],
         );
@@ -1167,12 +1200,11 @@ mod tests {
     }
 
     /// the binding list of the wire rejects a binding on a reserved path
-    /// the binding list of the wire rejects a binding on a reserved path
     #[test]
     fn test_reserved_binding_path_rejects() {
         let lock = test_lock();
         for path in ["/version/one", "/ctx/one", "/ops/0"] {
-            let wire = hand_wire(6, &[(path, lock.clone())], &[]);
+            let wire = hand_wire(7, &[(path, lock.clone())], &[]);
             let why = Entry::try_from(&wire[..]).expect_err("the reserved path rejects");
             let Error::Entry(EntryError::ReservedBindingPath { path: reserved }) = why else {
                 panic!("the reserved path rejects with its own error: {why:?}");
@@ -1187,28 +1219,35 @@ mod tests {
     fn test_proof_name_forms_and_ranges_reject() {
         let lock = test_lock();
         // a leading zero names no form
-        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("bind/01/lock/0", b"")]);
+        let wire = hand_wire(7, &[("/keys/", lock.clone())], &[("bind/01/lock/0", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the leading zero rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the leading zero rejects: {why:?}"
         );
         // an unknown form rejects
-        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("keys/primary", b"")]);
+        let wire = hand_wire(7, &[("/keys/", lock.clone())], &[("keys/primary", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the unknown form rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the unknown form rejects: {why:?}"
         );
-        // a possession name of an op outside the entry rejects
-        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("op/7/possession", b"")]);
+        // the retired possession form names no form
+        let wire = hand_wire(7, &[("/keys/", lock.clone())], &[("op/7/possession", b"")]);
+        let why = Entry::try_from(&wire[..]).expect_err("the retired form rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::InvalidProofName)),
+            "the retired form rejects: {why:?}"
+        );
+        // a lock run of an op outside the entry rejects
+        let wire = hand_wire(7, &[("/keys/", lock.clone())], &[("op/7/lock/0", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the op index rejects");
         let Error::Entry(EntryError::ProofIndexOutOfRange { name }) = why else {
             panic!("the op index rejects with its own error: {why:?}");
         };
-        assert_eq!(name, "op/7/possession");
+        assert_eq!(name, "op/7/lock/0");
         // a bind index outside the bindings rejects
-        let wire = hand_wire(6, &[("/keys/", lock.clone())], &[("bind/1/lock/0", b"")]);
+        let wire = hand_wire(7, &[("/keys/", lock.clone())], &[("bind/1/lock/0", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the bind index rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::ProofIndexOutOfRange { .. })),
@@ -1223,7 +1262,7 @@ mod tests {
         let lock = test_lock();
         // one descent: entry names sort before the bind names
         let wire = hand_wire(
-            6,
+            7,
             &[("/keys/", lock.clone())],
             &[
                 (ProofName::entry().as_str(), b""),
@@ -1237,7 +1276,7 @@ mod tests {
         );
         // one repeated name rejects on the same order rule
         let wire = hand_wire(
-            6,
+            7,
             &[("/keys/", lock.clone())],
             &[
                 (ProofName::entry().as_str(), b""),
@@ -1321,26 +1360,21 @@ mod tests {
         assert!(check_link(&address).is_ok());
     }
 
-    /// the proof names parse in the five name forms
+    /// the proof names parse in the four name forms, and the removed
+    /// possession form rejects
     #[test]
     fn test_proof_name_forms_parse() {
         assert_eq!(ProofName::entry().as_str(), ENTRY_PROOF_NAME);
         assert_eq!(ProofName::op_lock(2, 3).as_str(), "op/2/lock/3");
-        assert_eq!(ProofName::op_possession(2).as_str(), "op/2/possession");
         assert_eq!(ProofName::bind_lock(1, 3).as_str(), "bind/1/lock/3");
         assert_eq!(ProofName::unbind_lock(4, 0).as_str(), "unbind/4/lock/0");
         // the parse accepts the canonical forms and rejects the rest
-        for name in [
-            "entry",
-            "op/2/lock/3",
-            "op/2/possession",
-            "bind/1/lock/3",
-            "unbind/4/lock/0",
-        ] {
+        for name in ["entry", "op/2/lock/3", "bind/1/lock/3", "unbind/4/lock/0"] {
             ProofName::parse(name).expect("the canonical form parses");
         }
         assert!(ProofName::parse("op/0/lock").is_err());
         assert!(ProofName::parse("entry/x").is_err());
         assert!(ProofName::parse("op/00/lock/0").is_err());
+        assert!(ProofName::parse("op/2/possession").is_err());
     }
 }

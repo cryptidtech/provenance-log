@@ -49,7 +49,7 @@ use crate::lock::ProofName;
 use crate::op::Op;
 use crate::pairs::Kvp;
 use crate::proof::Multiproof;
-use crate::provider::{PassDetail, PassDetailled};
+use crate::provider::{POSSESSION_CONTEXT, PassDetail, PassDetailled};
 use crate::types::{CheckCount, Pass, StackValue};
 use crate::value::Value;
 use multi_codec::Codec;
@@ -215,6 +215,9 @@ enum Bindings<'a> {
         run: ProofName,
         /// the op target of the run, and nothing on a binding-change run
         op: Option<&'a Op>,
+        /// the changed or removed binding of a binding-change run, whose
+        /// committed primary key the relative `key` name binds
+        seat: Option<&'a Key>,
     },
 }
 
@@ -516,16 +519,37 @@ impl<C> RunCore<'_, C> {
     ///
     /// A prover run binds `signer` to the key handle the caller of the
     /// run selects. A binding run binds `proof` to the proof data of the
-    /// run, and `key` to the value the op target writes, on an op target
-    /// alone.
+    /// run, `op-index` to the target index the run name carries, and
+    /// `key` to the value the op target writes, on an op target, or to
+    /// the committed primary key under the changed binding path, on a
+    /// binding-change target, where the changer proves possession of the
+    /// key the seat holds before the entry applies.
     fn resolve_relative(&self, name: &str) -> Option<Vec<u8>> {
         if name == "signer" {
             return self.signer.clone();
         }
+        if name == "op-index" {
+            return match &self.bindings {
+                Bindings::Binding { run, .. } => {
+                    let index = run
+                        .op_index()
+                        .or_else(|| run.bind_index())
+                        .or_else(|| run.unbind_index())?;
+                    u64::try_from(index).ok().map(|index| index.encode_into())
+                }
+                _ => None,
+            };
+        }
         match &self.bindings {
-            Bindings::Binding { run, op } => match name {
+            Bindings::Binding { run, op, seat } => match name {
                 "proof" => self.entry.proof(run).map(ToOwned::to_owned),
-                "key" => op.and_then(|op| op.value()).map(value_payload),
+                "key" => match op {
+                    Some(op) => op.value().map(value_payload),
+                    None => seat.as_ref().and_then(|path| {
+                        let primary = format!("{}/primary", path.as_str());
+                        state_value(self.committed, &primary)
+                    }),
+                },
                 _ => None,
             },
             _ => None,
@@ -956,7 +980,7 @@ impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
                     let challenge = self.pop_challenge(tag)?;
                     let proof = self
                         .provider
-                        .prove_possession(&[], &challenge, &handle)
+                        .prove_possession(POSSESSION_CONTEXT, &challenge, &handle)
                         .map_err(boxed)?;
                     self.stack
                         .push(StackValue::Bytes(proof))
@@ -974,8 +998,11 @@ impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
                     }
                     let check = self
                         .provider
-                        .check_possession(&[], &proof, &message, &public_key)
+                        .check_possession(POSSESSION_CONTEXT, &proof, &message, &public_key)
                         .map_err(boxed)?;
+                    // the possession check is a verify form: a fail stops
+                    // the run with the tag, and a pass leaves the caller
+                    // instructions to close the run
                     Self::flow_verify(check.passed(), tag)?;
                 }
             }
@@ -1167,13 +1194,13 @@ impl<C: CryptoProvider<Check: PassDetailled>> Context<PlogEngine> for EntryConte
 ///
 /// The context runs one binding of the governing list over one target of
 /// the entry. It binds the names `/ctx/entry/body` and
-/// `/ctx/proposed/<path>`, and the relative names `key` and `proof`
-/// resolve through the target, beside the `signer` name of a prover run.
-/// No other `/ctx` name resolves. The `key` name binds the value the op
-/// target writes, and nothing on a binding-change target, and the
-/// `proof` name binds the proof data of the run: a prover run of the
-/// build resolves it to nothing, because the proof exists only when the
-/// verifier runs.
+/// `/ctx/proposed/<path>`, and the relative names `key`, `op-index`, and
+/// `proof` resolve through the target, beside the `signer` name of a
+/// prover run. No other `/ctx` name resolves. The `key` name binds the
+/// value the op target writes, or the committed primary key under the
+/// changed binding path on a binding-change target, and the `proof` name
+/// binds the proof data of the run: a prover run of the build resolves
+/// it to nothing, because the proof exists only when the verifier runs.
 pub struct BindingContext<'a, C> {
     core: RunCore<'a, C>,
 }
@@ -1182,10 +1209,12 @@ impl<'a, C> BindingContext<'a, C> {
     /// a binding-run validation context
     ///
     /// The `run` is the proof name of the run, and the `op` carries the
-    /// facts of an op target, and nothing on a binding-change target.
-    /// The `role` selects the transcript of the binding the run
-    /// evaluates, and a prover run binds the relative name `signer` to
-    /// the key handle it carries.
+    /// facts of an op target, and nothing on a binding-change target,
+    /// whose changed or removed binding the `seat` carries, for the
+    /// relative `key` name the run may read the seat's committed
+    /// primary key through. The `role` selects the transcript of the
+    /// binding the run evaluates, and a prover run binds the relative
+    /// name `signer` to the key handle it carries.
     ///
     /// # Errors
     ///
@@ -1200,6 +1229,7 @@ impl<'a, C> BindingContext<'a, C> {
         run_lock: &'a Multiproof,
         run: ProofName,
         op: Option<&'a Op>,
+        seat: Option<&'a Key>,
         provider: &'a C,
         role: TranscriptRole,
         signer: Option<Vec<u8>>,
@@ -1212,7 +1242,7 @@ impl<'a, C> BindingContext<'a, C> {
                 entry,
                 run_lock,
                 provider,
-                Bindings::Binding { run, op },
+                Bindings::Binding { run, op, seat },
                 role,
                 signer,
             )?,

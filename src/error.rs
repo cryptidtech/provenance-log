@@ -567,6 +567,28 @@ pub enum ProposalError {
         /// the path of the private key
         path: String,
     },
+
+    /// The governing list carries no binding at `/keys` for one key
+    /// publication
+    ///
+    /// An entry whose ops publish a key runs the possession proof of the
+    /// published key through the binding at `/keys`, and a governing
+    /// list that carries no binding there rejects on the keys rule.
+    ///
+    /// **Recovery**: publish the key over an entry whose governing list
+    /// carries the binding at `/keys`.
+    #[error("the governing list carries no binding at /keys for a key publication")]
+    MissingKeysBinding,
+
+    /// The binding at `/keys` is not the standing key-publication lock
+    ///
+    /// A key publication proves the possession of the published key
+    /// through the standing key-publication lock, and a governing list
+    /// that carries another lock at `/keys` rejects on the keys rule.
+    ///
+    /// **Recovery**: carry the standing key-publication lock at `/keys`.
+    #[error("the binding at /keys is not the standing key-publication lock")]
+    KeysBindingNotStanding,
 }
 
 /// Errors of the genesis ceremony

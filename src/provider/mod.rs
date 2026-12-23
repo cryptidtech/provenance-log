@@ -75,8 +75,8 @@ pub use guard::SignStateGuard;
 use multi_hash::Multihash;
 use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
 use multi_proof::provider::{CryptoProvider, MpcithInputs, Verdict};
-use multi_trait::{EncodeInto, EncodeIntoBuffer, TryDecodeFrom};
-use multi_util::{CodecInfo, Varbytes, Varuint};
+use multi_trait::{EncodeInto, TryDecodeFrom};
+use multi_util::{CodecInfo, Varbytes};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -89,41 +89,9 @@ const SEAL_AEAD_CODEC: multi_codec::Codec = multi_codec::Codec::Xchacha20Poly130
 /// The domain context of every possession proof of the log
 ///
 /// The context rides the provider call of the possession proof, beside
-/// the challenge the body and the op index derive through
-/// [`possession_challenge`].
+/// the challenge the key-publication lock squeezes: 64 octets over the
+/// entry body, the op index, and the published key.
 pub const POSSESSION_CONTEXT: &[u8] = b"provenance-log/possession-v1";
-
-/// the challenge of the possession proof of one op of an entry
-///
-/// The challenge is the SHA2-256 digest of the domain context, the
-/// varuint op index, and the body of the entry, in that order, as
-/// exactly 32 octets. The build and the verification pass derive the
-/// same challenge from the same staged body, so the proof and its
-/// check bind to the entry they name.
-///
-/// # Errors
-///
-/// Reports the digest-build failures of the SHA2-256 builder through
-/// [`crate::Error`].
-///
-/// # Panics
-///
-/// A SHA2-256 digest is 32 octets, so the 32-octet conversion never
-/// rejects.
-pub fn possession_challenge(body: &[u8], index: usize) -> Result<Vec<u8>, crate::Error> {
-    let mut data = Vec::from(POSSESSION_CONTEXT);
-    Varuint(index).encode_into_buffer(&mut data);
-    data.extend_from_slice(body);
-    let mut builder = multi_hash::Builder::new(multi_codec::Codec::Sha2256)?;
-    builder.update(&data);
-    builder.output_len(32);
-    let digest: [u8; 32] = builder
-        .try_build()?
-        .as_ref()
-        .try_into()
-        .expect("the sha2-256 digest holds 32 octets");
-    Ok(digest.to_vec())
-}
 
 /// The pass or fail outcome of one check
 ///

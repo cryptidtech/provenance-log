@@ -24,7 +24,7 @@ mod common;
 
 /// the JSON vector of one store-only entry over the null links: the
 /// genesis link CIDs, whose readable form rides the `cid` struct
-const EXPECTED_ENTRY_JSON: &str = r##"{"version":6,"vlad":{"multisig":{"codec":"identity","message":"f00","attributes":[]}},"prev":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"lipmaa":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"seqno":0,"ops":[{"Update":{"path":"/one","value":{"Str":"one"}}}],"locks":[{"path":"/","container":{"purpose":"event-authorization","family":"signature","public_values":[{"bytes":"zL"},{"reference":"/proofs/entry"},{"bytes":"zCSjSaz4"},{"reference":"/entry"},{"bytes":"z3BKX6hjk68ubGCCo6"},{"reference":"/keys/recovery"},{"reference":"/keys/primary"},{"reference":"signer"}],"verifier":"zBWG8w7iLK824QZdWfDLE6xT1AJq","prover":"z8fNdhVVgxKqRiK83"}}],"proofs":{"entry":"zDza"}}"##;
+const EXPECTED_ENTRY_JSON: &str = r##"{"version":7,"vlad":{"multisig":{"codec":"identity","message":"f00","attributes":[]}},"prev":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"lipmaa":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"seqno":0,"ops":[{"Update":{"path":"/one","value":{"Str":"one"}}}],"locks":[{"path":"/","container":{"purpose":"event-authorization","family":"signature","public_values":[{"bytes":"zL"},{"reference":"/proofs/entry"},{"bytes":"zCSjSaz4"},{"reference":"/entry"},{"bytes":"z3BKX6hjk68ubGCCo6"},{"reference":"/keys/recovery"},{"reference":"/keys/primary"},{"reference":"signer"}],"verifier":"zBWG8w7iLK824QZdWfDLE6xT1AJq","prover":"z8fNdhVVgxKqRiK83"}}],"proofs":{"entry":"zDza"}}"##;
 
 #[test]
 fn test_the_value_round_trips_json() {
@@ -113,26 +113,26 @@ fn test_the_readable_entry_pins_the_json_vector() {
 #[test]
 fn test_the_readable_entry_rejects_an_invalid_proof_name() {
     // the genesis entry of the fixture carries the entry proof and the
-    // possession proofs of its published keys
+    // run proofs of its published keys
     let site = Site::new();
     let genesis = site.log.iter().next().expect("the genesis entry");
     assert!(
         genesis
             .proof_names()
-            .any(|name| *name == ProofName::op_possession(0)),
-        "the genesis entry carries the possession proof",
+            .any(|name| *name == ProofName::op_lock(0, 1)),
+        "the genesis entry carries the run proof",
     );
     let text = serde_json::to_string(genesis).expect("the entry serializes");
     assert!(
-        text.contains("\"op/0/possession\""),
-        "the possession proof name rides the entry JSON: {text}",
+        text.contains("\"op/0/lock/1\""),
+        "the run proof name rides the entry JSON: {text}",
     );
     for (broken, rule) in [
-        ("op/0/POSSESSION", "invalid proof name"),
-        ("op/00/possession", "invalid proof name"),
+        ("op/0/LOCK/1", "invalid proof name"),
+        ("op/00/lock/1", "invalid proof name"),
         ("", "invalid proof name"),
     ] {
-        let patched = text.replace("op/0/possession", broken);
+        let patched = text.replace("op/0/lock/1", broken);
         assert_ne!(patched, text, "the name of the rule {broken:?} patches");
         let error = serde_json::from_str::<Entry>(&patched).expect_err(&format!(
             "the proof name {broken:?} of the readable entry rejects"

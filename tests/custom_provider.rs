@@ -15,6 +15,11 @@
 //!   message outside the pinned ones and the pinned signature over it
 //!   fails the signature check
 //!
+//! The genesis entry publishes the pinned primary key through the
+//! standing key-publication binding at `/keys`, whose run proves the
+//! possession of the published key, so the pinned possession pair rides
+//! the same log the signature pairs ride.
+//!
 //! The rejections name the verify failure of the locked run, the same
 //! structured errors the default provider produces.
 
@@ -88,7 +93,8 @@ fn root_lock(pins: &Pins, expected: &[u8], public: &[u8]) -> Multiproof {
 
 /// builds the genesis site over one root lock: the VLAD over the lock's
 /// message, the genesis entry that publishes the pinned primary key with
-/// its possession proof, and the assembled log
+/// its possession proof through the standing key-publication binding at
+/// `/keys`, and the assembled log
 ///
 /// # Panics
 ///
@@ -108,8 +114,13 @@ fn genesis_site(lock: &Multiproof, pins: &Pins) -> (Vlad, Log, Kvp, Vec<LockBind
     let ops = vec![data_op(PRIMARY_PATH, &pins.primary_public)];
     let bindings = LockBinding::canonical(vec![
         LockBinding::new(Key::default(), lock.clone()).expect("the root binds"),
+        LockBinding::new(
+            Key::try_from("/keys/").expect("the keys path parses"),
+            (*provenance_log::transcripts::KEY_PUBLICATION_LOCK).clone(),
+        )
+        .expect("the keys binding binds"),
     ])
-    .expect("the single binding canonicalizes");
+    .expect("the binding pair canonicalizes");
     let mut proposed = Kvp::new();
     for op in &ops {
         proposed

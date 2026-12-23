@@ -7,12 +7,17 @@
 //! encodings, the sigil and encoding constants, the store replay of one
 //! entry's ops, the one-time record export, the varuint frames of
 //! the sequence numbers, the decode of a lock whose container version is
-//! not the version of this release, and the decode of an entry that
-//! carries a lock with an out-of-set instruction.
+//! not the version of this release, the decode of an entry that
+//! carries a lock with an out-of-set instruction, the wire and readable
+//! decodes whose proof count sits one past the cap, and the builder
+//! whose required runs sit one past the cap.
 
 mod common;
 
-use common::{Site, append_site_entry, build_entry, data_op, next_seqno, push, value_op};
+use common::{
+    Site, append_site_entry, build_entry, data_op, folder_lock, ml_dsa_key_of, next_seqno,
+    public_bytes, push, value_op,
+};
 use multi_codec::Codec;
 use multi_proof::{Builder, FullSet, PublicValue};
 use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _};
@@ -21,12 +26,12 @@ use multi_util::{CodecInfo as _, EncodingInfo as _};
 use provenance_log::Key;
 use provenance_log::engine::LockInstruction;
 use provenance_log::entry::{ENTRY_ADDRESS_DIGEST_LEN, canonical_address};
-use provenance_log::error::{Error, LogError};
-use provenance_log::lock::ProofName;
+use provenance_log::error::{EntryError, Error, LogError};
+use provenance_log::lock::{LockBinding, ProofName};
 use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::types::{SeqNo, Version};
 use provenance_log::value::Value;
-use provenance_log::{Entry, Log, OneTimePairs, PlogEngine};
+use provenance_log::{BuildInputs, Entry, Log, OneTimePairs, PlogEngine};
 use std::collections::BTreeSet;
 
 #[test]
@@ -347,9 +352,11 @@ fn an_entry_carrying_an_out_of_set_lock_does_not_decode() {
     let entry = &site.log.entries[&site.log.foot];
     // the carried container rides the committed body at one frame that
     // opens with its own length: the committed body carries the binding
-    // frames, so the search stays inside the body bytes
+    // frames, so the search stays inside the body bytes; the genesis
+    // list carries the root binding first, so the splice replaces its
+    // frame and keeps the standing /keys frame
     let old_container = entry.locks()[0].lock().encode();
-    assert_eq!(entry.locks().len(), 1, "the carried container count");
+    assert_eq!(entry.locks().len(), 2, "the carried container count");
     let wire = entry.encode_canonical();
     // the committed frame of the binding: the count byte, the root
     // path, and the length prefix ride the container in the locks
@@ -441,5 +448,129 @@ fn the_wire_rejects_a_duplicate_entry_cid() {
     assert!(
         matches!(rejected, Err(Error::Log(LogError::DuplicateEntry(_)))),
         "the duplicate entry CID rejects: {rejected:?}",
+    );
+}
+
+#[test]
+fn the_wire_rejects_a_proof_count_above_the_cap() {
+    let site = Site::new();
+    let genesis = site.log.entries[&site.log.foot].clone();
+    // the forged wire carries the sound body and a proofs section whose
+    // varuint count sits one above the cap: the decoder reads the count
+    // before any proof frame, so the junk frame bytes never parse
+    let mut forged = genesis.encode_body();
+    forged.extend(257u64.encode_into());
+    forged.extend([0x07, 0x11, 0x41]);
+    let rejected = Entry::try_from(forged.as_slice());
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Entry(EntryError::TooManyProofs(257, 256)))
+        ),
+        "the count above the cap rejects the wire: {rejected:?}",
+    );
+}
+
+#[test]
+fn the_readable_entry_rejects_a_proof_count_above_the_cap() {
+    let site = Site::new();
+    let genesis = site.log.entries[&site.log.foot].clone();
+    // the readable proofs map of one sound entry grows one entry past
+    // the cap: the readable decode reads the proof count before any
+    // name or value rule, so the patched names never parse
+    let mut readable = serde_json::to_value(&genesis).expect("the entry serializes");
+    let proofs = readable
+        .as_object_mut()
+        .and_then(|map| map.get_mut("proofs"))
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("the readable entry carries the proofs map");
+    proofs.clear();
+    for index in 0..257usize {
+        proofs.insert(format!("op/0/lock/{index}"), String::from("zQ").into());
+    }
+    let text = serde_json::to_string(&readable).expect("the patched entry serializes");
+    let rejected = serde_json::from_str::<Entry>(&text);
+    assert!(
+        matches!(
+            &rejected,
+            Err(error) if error
+                .to_string()
+                .contains("entry has 257 proofs, maximum allowed is 256"),
+        ),
+        "the count above the cap rejects the readable entry: {rejected:?}",
+    );
+}
+
+#[test]
+fn the_builder_rejects_required_runs_above_the_proof_cap() {
+    let mut site = Site::new();
+    // one branch binding per segment of the deep path: the branch of
+    // step `step` sits at /g01/g02/.../g{step}/, whose collection covers
+    // the target /g01/g02/.../g16/leaf, so every op of the deep entry
+    // requires one run per branch
+    let mut path = String::new();
+    let mut branches = Vec::new();
+    for step in 1..=16u8 {
+        let key = ml_dsa_key_of(step);
+        let public = public_bytes(&key);
+        path = format!("{path}g{step:02}/");
+        let branch = LockBinding::new(
+            Key::try_from(format!("/{path}")).expect("the branch path parses"),
+            folder_lock(&public),
+        )
+        .expect("the branch binding builds");
+        branches.push(branch);
+        site.signer.add_key(key);
+    }
+    // the list carries the root, the branch chain, and the /keys/ seat,
+    // whose ascending paths the install lands as the governing list
+    let mut list = Vec::from([site.root_binding.clone()]);
+    list.extend(branches);
+    list.push(site.keys_binding.clone());
+    let installed = append_site_entry(&mut site, &[], list.clone(), Vec::new());
+    assert_eq!(
+        installed.locks().len(),
+        18,
+        "the install lands the root, the branches, and the seat",
+    );
+    // sixteen ops at the deep target: each op requires one run per
+    // covering branch, so the schedule requires 256 runs plus the entry
+    // authorization, one past the cap, and the builder rejects the
+    // schedule before any run
+    let deep_target = format!("/{path}leaf");
+    let seqno = next_seqno(&site.log);
+    let links = common::links_of(&site.log, seqno);
+    let ops = (0..16usize)
+        .map(|index| value_op(&deep_target, Value::Str(format!("deep{index}"))))
+        .collect::<Vec<_>>();
+    let inputs = BuildInputs {
+        authorization_lock: site.root_lock.clone(),
+        authorization_signer: site.signer.public(),
+        bindings: list.clone(),
+        governing: list,
+        op_signers: vec![None; 16],
+        change_signers: std::collections::BTreeMap::new(),
+        genesis: false,
+    };
+    let mut proposed = site.committed.clone();
+    for op in &ops {
+        proposed.apply_op(op).expect("the deep op applies");
+    }
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    let built = provenance_log::entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_seqno(&seqno)
+        .with_prev(&links.0)
+        .with_lipmaa(&links.1)
+        .with_ops(&ops)
+        .try_build(&site.committed, &proposed, &provider, &inputs);
+    drop(provider);
+    site.signer.absorb();
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Entry(EntryError::TooManyProofs(257, 256)))
+        ),
+        "the required runs above the cap reject at the build: {built:?}",
     );
 }

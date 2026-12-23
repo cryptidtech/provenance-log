@@ -5,9 +5,11 @@
 //! The fixtures build the whole flow of one log on the public API. The
 //! site mints the standing set, publishes its keys through the genesis
 //! entry, and binds the standing entry-authorization lock at the root of
-//! the binding list, so its VLAD carries the same lock as its message and
-//! the whole log replays: every appended entry rides the root binding at
-//! `/`. The ML-DSA keys carry no one-time leaves, so the fixtures keep
+//! the binding list beside the standing key-publication lock at `/keys`,
+//! so its VLAD carries the genesis lock as its message and the whole log
+//! replays: every appended entry rides the root binding at `/`, and its
+//! key publications ride the binding at `/keys`. The ML-DSA keys carry
+//! no one-time leaves, so the fixtures keep
 //! every signature byte-deterministic over the fixed seeds.
 
 #![allow(clippy::missing_docs_in_private_items, dead_code)]
@@ -180,6 +182,8 @@ pub struct Site {
     pub committed: Kvp,
     /// the root binding the site binds, the lock at `/`
     pub root_binding: LockBinding,
+    /// the standing key-publication binding the site binds at `/keys`
+    pub keys_binding: LockBinding,
     /// the site signer over the primary key
     pub signer: Signer,
     /// the recovery secret of the site, for the suites that use it
@@ -211,15 +215,21 @@ impl Site {
             .expect("the site VLAD builds");
 
         // the genesis entry: the two key publications, the root binding,
-        // and the possession proofs of both published keys
+        // the standing key-publication binding at /keys, and the run
+        // proofs of both published keys through the /keys lock
         let ops = vec![
             data_op(PRIMARY_PATH, &primary_public),
             data_op(RECOVERY_PATH, &recovery_public),
         ];
         let bindings = LockBinding::canonical(vec![
             LockBinding::new(Key::default(), root_lock.clone()).expect("the root binds"),
+            LockBinding::new(
+                Key::try_from("/keys/").expect("the keys path parses"),
+                (*KEY_PUBLICATION_LOCK).clone(),
+            )
+            .expect("the keys binding binds"),
         ])
-        .expect("the single binding canonicalizes");
+        .expect("the binding pair canonicalizes");
         let mut proposed = Kvp::new();
         for op in &ops {
             proposed
@@ -269,9 +279,13 @@ impl Site {
             log,
             committed,
             root_binding: bindings
-                .into_iter()
-                .next()
+                .first()
+                .cloned()
                 .expect("the binding list holds the root"),
+            keys_binding: bindings
+                .last()
+                .cloned()
+                .expect("the binding list holds /keys"),
             signer,
             recovery,
             recovery_public,
@@ -396,6 +410,17 @@ impl Signer {
     }
 }
 
+/// the standing binding list of one site: the root binding, and the
+/// standing key-publication binding at `/keys`
+///
+/// The binding list the appended entries of a site carry and run over:
+/// a key publication rides the `/keys` binding, whose run proves the
+/// possession of the published key.
+#[must_use]
+pub fn standing_bindings(site: &Site) -> Vec<LockBinding> {
+    Vec::from([site.root_binding.clone(), site.keys_binding.clone()])
+}
+
 /// the build inputs of one appended entry over the root binding
 ///
 /// The signer handle binds the relative name `signer` of the standing
@@ -422,7 +447,10 @@ pub fn standing_inputs(
         bindings,
         governing,
         op_signers: Vec::new(),
-        change_signers: BTreeMap::new(),
+        // the standing governing list carries the key-publication binding
+        // at position one, whose runs prove the possession of the key the
+        // seat holds, so the changer's handle rides the position
+        change_signers: BTreeMap::from([(1usize, signer.public())]),
         genesis: false,
     }
 }
@@ -558,14 +586,16 @@ pub fn append_site_entry(
     bindings: Vec<LockBinding>,
     op_signers: Vec<Option<Vec<u8>>>,
 ) -> Entry {
-    let governing = vec![site.root_binding.clone()];
+    // the governing list is the prior locks of the site: the standing
+    // root binding, and the standing key-publication binding at /keys
+    let governing = standing_bindings(site);
     let inputs = BuildInputs {
         authorization_lock: site.root_lock.clone(),
         authorization_signer: site.signer.public(),
         bindings,
         governing,
         op_signers,
-        change_signers: BTreeMap::new(),
+        change_signers: BTreeMap::from([(1usize, site.signer.public())]),
         genesis: false,
     };
     append_entry_over(
@@ -875,6 +905,46 @@ pub fn custom_lock(
         .prover(prover)
         .try_build()
         .expect("the custom lock builds")
+}
+
+/// the folder binding lock over one key's public form
+///
+/// The verifier folds the entry body the run carries into the squeeze
+/// label, and checks the run's own proof against the key the lock fixes.
+/// The prover repeats the fold and signs with the handle the run
+/// selects, so a run under a foreign handle fails the check.
+#[must_use]
+pub fn folder_lock(public: &[u8]) -> Multiproof {
+    custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            reference("/ctx/entry/body"),
+            bytes_value(b"sub-run"),
+            bytes_value(b"sub-challenge"),
+            bytes_value(public),
+            reference("proof"),
+            reference("signer"),
+        ],
+        vec![
+            push(5),
+            push(2),
+            push(1),
+            LockInstruction::Absorb,
+            push(3),
+            LockInstruction::Squeeze,
+            push(4),
+            LockInstruction::CheckDetachedSignature,
+        ],
+        vec![
+            push(2),
+            push(1),
+            LockInstruction::Absorb,
+            push(3),
+            LockInstruction::Squeeze,
+            push(6),
+            LockInstruction::Sign,
+        ],
+    )
 }
 
 /// one byte-string public value

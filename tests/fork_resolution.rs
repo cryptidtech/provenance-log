@@ -35,6 +35,7 @@ use provenance_log::ladder::{Candidate, LadderError, select_winner};
 use provenance_log::lock::LockBinding;
 use provenance_log::pairs::{Kvp, OneTimePairs};
 use provenance_log::provider::registry::SchemeClass;
+use provenance_log::transcripts::KEY_PUBLICATION_LOCK;
 use provenance_log::types::{CheckCount, SeqNo};
 use provenance_log::{Entry, Log, Op};
 use std::collections::BTreeMap;
@@ -61,6 +62,8 @@ struct LeafSite {
     lock_public: Vec<u8>,
     /// the root binding the site binds
     root_binding: LockBinding,
+    /// the standing key-publication binding at /keys
+    keys_binding: LockBinding,
     /// the standing root lock
     root_lock: provenance_log::proof::Multiproof,
 }
@@ -130,6 +133,13 @@ fn leaf_site() -> LeafSite {
         data_op("/keys/recovery", &recovery_public),
     ];
     let root_binding = LockBinding::new(Key::default(), root_lock.clone()).expect("the root binds");
+    let keys_binding = LockBinding::new(
+        Key::try_from("/keys/").expect("the keys path parses"),
+        (*KEY_PUBLICATION_LOCK).clone(),
+    )
+    .expect("the keys binding binds");
+    let bindings = LockBinding::canonical(Vec::from([root_binding.clone(), keys_binding.clone()]))
+        .expect("the binding pair canonicalizes");
     let mut proposed = Kvp::new();
     for op in &ops {
         proposed
@@ -139,7 +149,7 @@ fn leaf_site() -> LeafSite {
     let mut signer = Signer::with_keys(vec![primary, recovery, leaf_one]);
     let provider = signer.provider(provenance_log::proof::Purpose::EventAuthorization);
     let input = BuildInputs {
-        bindings: vec![root_binding.clone()],
+        bindings,
         governing: Vec::new(),
         op_signers: vec![Some(primary_public), Some(recovery_public)],
         change_signers: BTreeMap::new(),
@@ -172,6 +182,7 @@ fn leaf_site() -> LeafSite {
         signer,
         lock_public,
         root_binding,
+        keys_binding,
         root_lock,
     }
 }
@@ -183,7 +194,7 @@ fn leaf_inputs(site: &LeafSite, bindings: Vec<LockBinding>) -> BuildInputs {
         authorization_lock: site.root_lock.clone(),
         authorization_signer: site.lock_public.clone(),
         bindings,
-        governing: vec![site.root_binding.clone()],
+        governing: Vec::from([site.root_binding.clone(), site.keys_binding.clone()]),
         op_signers: Vec::new(),
         change_signers: BTreeMap::new(),
         genesis: false,
@@ -194,7 +205,7 @@ fn leaf_inputs(site: &LeafSite, bindings: Vec<LockBinding>) -> BuildInputs {
 /// and the site signer carries the state the entry consumed
 #[must_use]
 fn append_leaf(site: &mut LeafSite, ops: &[Op]) -> Entry {
-    let bindings = vec![site.root_binding.clone()];
+    let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
     let inputs = leaf_inputs(site, bindings);
     let mut signer = next_signer(site);
     let entry = append_entry_over(
@@ -212,7 +223,7 @@ fn append_leaf(site: &mut LeafSite, ops: &[Op]) -> Entry {
 /// stages one leaf candidate at the open position over one signer
 #[must_use]
 fn stage_leaf(site: &LeafSite, ops: &[Op], signer: &mut Signer) -> Entry {
-    let bindings = vec![site.root_binding.clone()];
+    let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
     let inputs = leaf_inputs(site, bindings);
     let seqno = next_seqno(&site.log);
     let (prev, lipmaa) = common::links_of(&site.log, seqno);
@@ -256,7 +267,7 @@ fn disagreeing_candidates_reject_the_call() {
     // previous link names the genesis entry
     let mut first = site.signer.clone();
     let valid = stage_leaf(&site, &[data_op("/fork/branch", b"valid")], &mut first);
-    let bindings = vec![site.root_binding.clone()];
+    let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
     let inputs = leaf_inputs(&site, bindings);
     let (disagreeing, _proposed) = common::build_entry(
         &site.vlad,
@@ -289,7 +300,7 @@ fn a_fork_of_unverifiable_candidates_rejects_unresolvable() {
     let outsider_public = public_bytes(&outsider);
     let mut ring = Signer::with_keys(Vec::from([outsider]));
     let mut first = ring.clone();
-    let bindings = vec![site.root_binding.clone()];
+    let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
     let inputs = BuildInputs {
         authorization_lock: site.root_lock.clone(),
         authorization_signer: outsider_public,
@@ -385,7 +396,7 @@ fn a_losing_replacement_leaves_the_log_unchanged() {
     // entry, and the full tie keeps the own entry
     let mut tied = site.signer.clone();
     let first = append_leaf(&mut site, &[data_op("/fork/leaf", b"one")]);
-    let bindings = vec![site.root_binding.clone()];
+    let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
     let inputs = leaf_inputs(&site, bindings);
     let seqno = SeqNo::new(1);
     let prev = prev_at(&site.log, 1);
@@ -436,7 +447,7 @@ fn a_winning_replacement_discards_the_later_entries() {
     // signer state rides the leaves of the two appended entries and one
     // more, so its leaf outranks the leaf of the own entry at the fork
     let mut fresh = next_signer(&site);
-    let bindings = vec![site.root_binding.clone()];
+    let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
     let inputs = leaf_inputs(&site, bindings);
     let seqno = SeqNo::new(1);
     let prev = prev_at(&site.log, 1);
@@ -476,7 +487,7 @@ fn a_winning_replacement_discards_the_later_entries() {
     // the leaf of every discarded entry stays in the record, so one
     // more entry over the discarded leaf position does not re-enter
     let mut stale = site.signer.clone();
-    let bindings = vec![site.root_binding.clone()];
+    let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
     let inputs = leaf_inputs(&site, bindings);
     let seqno = next_seqno(&site.log);
     let (prev, lipmaa) = common::links_of(&site.log, seqno);
@@ -541,7 +552,7 @@ fn a_non_grant_lock_rejects_the_root_binding() {
     );
     let binding = LockBinding::new(Key::default(), stack_lock).expect("the root binds");
     let mut stale = site.signer.clone();
-    let inputs = leaf_inputs(&site, Vec::from([binding]));
+    let inputs = leaf_inputs(&site, Vec::from([binding, site.keys_binding.clone()]));
     let seqno = next_seqno(&site.log);
     let (prev, lipmaa) = common::links_of(&site.log, seqno);
     let (change, _proposed) = common::build_entry(

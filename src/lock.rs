@@ -155,9 +155,8 @@ pub fn binding_path_reserved(path: &Key) -> bool {
 ///
 /// - `entry`: the run of the binding at `/` over the entry.
 /// - `op/<i>/lock/<j>`: the run of binding `j` of the previous binding
-///   list for op `i`.
-/// - `op/<i>/possession`: the possession proof of the key that op `i`
-///   writes.
+///   list for op `i`. The run of the binding at `/keys` checks the
+///   possession of the key the op publishes.
 /// - `bind/<k>/lock/<j>`: the run of previous binding `j` for the added
 ///   or replaced binding `k` of the new list.
 /// - `unbind/<k>/lock/<j>`: the run of previous binding `j` for the
@@ -179,12 +178,6 @@ impl ProofName {
     #[must_use]
     pub fn op_lock(op: usize, binding: usize) -> Self {
         Self(format!("op/{op}/lock/{binding}"))
-    }
-
-    /// the name of the possession proof of the key that op `i` writes
-    #[must_use]
-    pub fn op_possession(op: usize) -> Self {
-        Self(format!("op/{op}/possession"))
     }
 
     /// the name of the run of previous binding `j` for the added or
@@ -211,7 +204,7 @@ impl ProofName {
     #[must_use]
     pub fn op_index(&self) -> Option<usize> {
         match self.segments().as_slice() {
-            ["op", op, "lock", _] | ["op", op, "possession"] => index_ok(op).ok(),
+            ["op", op, "lock", _] => index_ok(op).ok(),
             _ => None,
         }
     }
@@ -222,6 +215,16 @@ impl ProofName {
     pub fn bind_index(&self) -> Option<usize> {
         match self.segments().as_slice() {
             ["bind", added, "lock", _] => index_ok(added).ok(),
+            _ => None,
+        }
+    }
+
+    /// the removed binding index of an unbind name, and nothing on the
+    /// other forms
+    #[must_use]
+    pub fn unbind_index(&self) -> Option<usize> {
+        match self.segments().as_slice() {
+            ["unbind", removed, "lock", _] => index_ok(removed).ok(),
             _ => None,
         }
     }
@@ -250,7 +253,6 @@ impl ProofName {
             ["op", op, "lock", binding] => {
                 Ok(Self::op_lock(index_of(op, form)?, index_of(binding, form)?))
             }
-            ["op", op, "possession"] => Ok(Self::op_possession(index_of(op, form)?)),
             ["bind", added, "lock", binding] => Ok(Self::bind_lock(
                 index_of(added, form)?,
                 index_of(binding, form)?,
@@ -448,7 +450,6 @@ mod tests {
             ProofName::bind_lock(0, 1),
             ProofName::entry(),
             ProofName::op_lock(0, 1),
-            ProofName::op_possession(0),
             ProofName::unbind_lock(0, 1),
         ];
         let mut sorted = names.clone();
@@ -456,7 +457,6 @@ mod tests {
         assert_eq!(names, sorted, "the canonical forms ascend");
         assert_eq!(ProofName::entry().as_str(), "entry");
         assert_eq!(ProofName::op_lock(3, 7).as_str(), "op/3/lock/7");
-        assert_eq!(ProofName::op_possession(2).as_str(), "op/2/possession");
         assert_eq!(ProofName::bind_lock(5, 0).as_str(), "bind/5/lock/0");
         assert_eq!(ProofName::unbind_lock(1, 4).as_str(), "unbind/1/lock/4");
     }
@@ -467,7 +467,6 @@ mod tests {
             ("entry", ProofName::entry()),
             ("op/0/lock/1", ProofName::op_lock(0, 1)),
             ("op/12/lock/0", ProofName::op_lock(12, 0)),
-            ("op/7/possession", ProofName::op_possession(7)),
             ("bind/1/lock/2", ProofName::bind_lock(1, 2)),
             ("unbind/3/lock/0", ProofName::unbind_lock(3, 0)),
         ] {
@@ -478,7 +477,8 @@ mod tests {
     #[test]
     fn test_name_parse_rejects() {
         // one name with a leading zero, one name out of the forms, one
-        // empty name, and one truncation each reject
+        // empty name, and one truncation each reject, and the possession
+        // form the earlier wire carried rejects
         assert!(matches!(
             ProofName::parse("op/01/lock/1"),
             Err(ProofNameError::InvalidIndex(..))
@@ -493,6 +493,10 @@ mod tests {
         ));
         assert!(matches!(
             ProofName::parse("op/1/locks/1"),
+            Err(ProofNameError::UnknownForm(..))
+        ));
+        assert!(matches!(
+            ProofName::parse("op/1/possession"),
             Err(ProofNameError::UnknownForm(..))
         ));
         assert!(matches!(
@@ -511,13 +515,14 @@ mod tests {
         let op = ProofName::op_lock(5, 2);
         assert_eq!(op.op_index(), Some(5));
         assert_eq!(op.bind_index(), None);
-        let possession = ProofName::op_possession(9);
-        assert_eq!(possession.op_index(), Some(9));
         let bind = ProofName::bind_lock(3, 1);
         assert_eq!(bind.bind_index(), Some(3));
         assert_eq!(bind.op_index(), None);
+        let unbind = ProofName::unbind_lock(6, 0);
+        assert_eq!(unbind.unbind_index(), Some(6));
+        assert_eq!(unbind.bind_index(), None);
         assert_eq!(ProofName::entry().op_index(), None);
-        assert_eq!(ProofName::unbind_lock(0, 0).bind_index(), None);
+        assert_eq!(ProofName::entry().unbind_index(), None);
     }
 
     #[test]

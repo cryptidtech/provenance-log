@@ -92,9 +92,9 @@ impl fmt::Display for SeqNo {
 /// Entry/Log version newtype for type safety
 ///
 /// A `Version` tracks the format version of entries and logs to enable future
-/// upgrades. The current (and only supported) version is 6; entries carry
+/// upgrades. The current (and only supported) version is 7; entries carry
 /// the name-value store, the full binding list, the proof-name keys, and the
-/// CID-form links, and version 5 and earlier reject at decode.
+/// CID-form links, and version 6 and earlier reject at decode.
 ///
 /// # Thread Safety
 ///
@@ -106,12 +106,12 @@ impl fmt::Display for SeqNo {
 /// use provenance_log::Version;
 ///
 /// let current = Version::CURRENT;
-/// assert_eq!(current.as_u64(), 6);
+/// assert_eq!(current.as_u64(), 7);
 /// assert!(current.is_supported());
 ///
 /// // Check if a version is supported
-/// let version_5 = Version::new(5);
-/// assert!(!version_5.is_supported());
+/// let version_6 = Version::new(6);
+/// assert!(!version_6.is_supported());
 ///
 /// let future_version = Version::new(99);
 /// assert!(!future_version.is_supported());
@@ -125,9 +125,9 @@ impl Version {
     /// The current wire carries the name-value store with the full
     /// binding list of the log: the locks section of an entry names every
     /// binding of the log after the entry, the proofs section keys on
-    /// the proof-name set, the links carry CIDs, and version 5 and
+    /// the proof-name set, the links carry CIDs, and version 6 and
     /// earlier entries reject at decode.
-    pub const CURRENT: Self = Self(6);
+    pub const CURRENT: Self = Self(7);
 
     /// Create a new version
     pub const fn new(value: u64) -> Self {

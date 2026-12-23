@@ -246,14 +246,17 @@ where
     ];
 
     // the binding set after the entry: the genesis lock carries the
-    // entry authorization at the root, and the ceremony binds no other
-    // lock
+    // entry authorization at the root, and the standing key-publication
+    // lock at /keys runs the possession proof of every published key
     let bindings = step(
         "genesis staging",
-        LockBinding::canonical(vec![LockBinding::new(
-            Key::default(),
-            genesis_lock.clone(),
-        )?]),
+        LockBinding::canonical(vec![
+            LockBinding::new(Key::default(), genesis_lock.clone())?,
+            LockBinding::new(
+                Key::try_from("/keys/")?,
+                crate::transcripts::KEY_PUBLICATION_LOCK.clone(),
+            )?,
+        ]),
     )?;
 
     // the proposed state the build prover and the entry itself play
@@ -292,9 +295,9 @@ where
         }
     });
 
-    // the entry, through the build order: the possession proofs of the
-    // two published keys first, and the genesis prover transcript over
-    // the entry that carries them last
+    // the entry, through the build order: the publication runs of the
+    // two published keys, and the genesis prover transcript over the
+    // entry that carries them last
     let input = BuildInputs {
         bindings,
         governing: Vec::new(),
@@ -627,9 +630,11 @@ mod tests {
         crate::serde::decode_multikey(primary_public.as_slice())
             .expect("the published primary key is a multikey");
 
-        // the binding set is the genesis lock at the root alone, and the
-        // proofs ride at the reserved names
-        assert_eq!(genesis.genesis_entry.locks().len(), 1);
+        // the binding set is the genesis lock at the root and the
+        // standing key-publication lock at /keys, and the proofs ride at
+        // the reserved names: the entry proof at `entry`, and the
+        // publication runs of the two published keys at their run names
+        assert_eq!(genesis.genesis_entry.locks().len(), 2);
         assert!(
             genesis.genesis_entry.proof(&ProofName::entry()).is_some(),
             "the genesis proof rides at entry"
@@ -637,16 +642,16 @@ mod tests {
         assert!(
             genesis
                 .genesis_entry
-                .proof(&ProofName::op_possession(0))
+                .proof(&ProofName::op_lock(0, 1))
                 .is_some(),
-            "the primary possession proof rides at op/0/possession"
+            "the primary publication proof rides at op/0/lock/1"
         );
         assert!(
             genesis
                 .genesis_entry
-                .proof(&ProofName::op_possession(1))
+                .proof(&ProofName::op_lock(1, 1))
                 .is_some(),
-            "the recovery possession proof rides at op/1/possession"
+            "the recovery publication proof rides at op/1/lock/1"
         );
         assert_eq!(genesis.genesis_entry.proofs().count(), 3);
 

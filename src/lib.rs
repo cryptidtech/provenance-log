@@ -122,7 +122,7 @@ pub mod limits {
     pub const MAX_PROOF_SIZE: usize = 10 * 1024 * 1024;
 
     /// Maximum number of named proofs per entry
-    pub const MAX_PROOFS_PER_ENTRY: usize = 16;
+    pub const MAX_PROOFS_PER_ENTRY: usize = 256;
 
     /// Maximum key path length in characters
     pub const MAX_KEY_PATH_LENGTH: usize = 1024;

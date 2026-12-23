@@ -17,8 +17,9 @@
 //! trailing-octets reject of the strict decode.
 
 use crate::entry::Entry;
+use crate::error::EntryError;
 use crate::key::Key;
-use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY, MAX_PROOF_SIZE};
+use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY, MAX_PROOF_SIZE, MAX_PROOFS_PER_ENTRY};
 use crate::lock::{LockBinding, ProofName};
 use crate::log::{Entries, Log};
 use crate::op::Op;
@@ -135,6 +136,12 @@ fn entry_from_readable<E: Error>(
     let version = Version::new(version);
     if !version.is_supported() {
         return Err(E::custom("the entry version is not the current version"));
+    }
+    if proofs.len() > MAX_PROOFS_PER_ENTRY {
+        return Err(E::custom(EntryError::TooManyProofs(
+            proofs.len(),
+            MAX_PROOFS_PER_ENTRY,
+        )));
     }
     // the readable form carries the same link rule the wire carries:
     // every link is the null CID or the entry address form
