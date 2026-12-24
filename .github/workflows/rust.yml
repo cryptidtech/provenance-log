@@ -58,10 +58,10 @@ jobs:
 
       - name: Run tests
         if: matrix.run-tests
-        # The test jobs run the default feature set: the suites gated behind
-        # fips, compat, and slow-tests stay outside the jobs' budgets. Code
-        # Lint above keeps --all-features, so the gated code stays
-        # lint-checked.
+        # The test jobs run the default feature set, which carries the
+        # `pqc` profile: the suites gated behind fips, compat, and
+        # slow-tests stay outside the jobs' budgets. Code Lint above
+        # keeps --all-features, so the gated code stays lint-checked.
         run: |
           cargo +${{ matrix.rust }} test --verbose --target ${{ matrix.target }}
 
@@ -102,16 +102,16 @@ jobs:
 
       - name: Run tests
         if: matrix.run-tests
-        # The test jobs run the default feature set: the suites gated behind
-        # fips, compat, and slow-tests stay outside the jobs' budgets. Code
-        # Lint above keeps --all-features, so the gated code stays
-        # lint-checked.
+        # The test jobs run the default feature set, which carries the
+        # `pqc` profile: the suites gated behind fips, compat, and
+        # slow-tests stay outside the jobs' budgets. Code Lint above
+        # keeps --all-features, so the gated code stays lint-checked.
         run: |
           cargo +${{ matrix.rust }} test --verbose --target ${{ matrix.target }}
 
-  pqc:
+  classic:
     needs: msrv
-    name: Test pqc
+    name: Test classic
     runs-on: [self-hosted, linux, x64]
 
     steps:
@@ -121,10 +121,48 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run tests
-        # The pqc profile rebuilds the provider allowlists and the digest
-        # sizes, and the suites bind their codec expectations per feature
-        # set, so the profile runs the whole test tree on its own.
-        run: cargo test --features pqc
+        # The classic set drops the default `pqc` profile: the provider
+        # lists serve the classic and compat codec rows and the
+        # 32-octet digest forms, and the suites bind their codec
+        # expectations per feature set, so the set runs the whole test
+        # tree on its own.
+        run: cargo test --no-default-features --features std,serde,multiformats
+
+  fips:
+    needs: msrv
+    name: Test fips
+    runs-on: [self-hosted, linux, x64]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        # The fips build switches the transcript and address digests to
+        # the SHA2 forms, and the challenge pins bind the challenge
+        # bytes per feature set, so the build runs the whole test tree
+        # on its own.
+        run: cargo test --features fips
+
+  classic_fips:
+    needs: msrv
+    name: Test classic fips
+    runs-on: [self-hosted, linux, x64]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        # The classic fips set drops the default `pqc` profile and
+        # switches the digests to the SHA2 forms: the classic codec
+        # views over the fips digest forms, whose suites bind their
+        # codec expectations per feature set.
+        run: cargo test --no-default-features --features std,serde,multiformats,fips
 
   audit:
     needs: [build_linux, build_macos]
