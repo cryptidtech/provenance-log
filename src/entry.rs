@@ -430,7 +430,7 @@ impl Entry {
     /// carries no proof, so the accessor reports none, and a name whose
     /// value decodes to no canonical multisig reports the framing
     /// rejection: the typed decode of [the decoders](crate::serde) and
-    /// [the build](Entry::try_build) hold the same form, so an entry
+    /// [the build](Builder::try_build) hold the same form, so an entry
     /// that decodes carries at least one canonical multisig at the
     /// name.
     ///
@@ -683,9 +683,6 @@ impl Builder {
     ///
     /// Returns [`EntryError::MissingVlad`] when no VLAD is staged, the
     /// entry cap errors when a staged section exceeds its cap, the
-    /// canonical binding list errors, the keys-rule rejections of the
-    /// staged operations, and the evaluation errors of the prover runs
-    /// through [`Error::Eval`].s when a staged section exceeds its cap, the
     /// canonical binding list errors, the keys-rule rejections of the
     /// staged operations, and the evaluation errors of the prover runs
     /// through [`Error::Eval`].

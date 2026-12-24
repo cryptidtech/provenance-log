@@ -1198,19 +1198,28 @@ mod tests {
     }
 
     /// the stateful one-time end-to-end signs. The key material is the
-    /// XMSS-2^10 fixture, whose key generation dominates the test
+    /// one-time merkle-Lamport ladder of the ceremony suite, whose leaf
+    /// guard the test holds
     #[cfg(feature = "slow-tests")]
     mod stateful {
         use super::*;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        /// the XMSS keyring with a persister that counts its successors
-        fn xmss_fixture() -> (Arc<AtomicUsize>, PlogProvider, Vec<u8>) {
-            // the builder generates the structured XMSS material, whose
-            // key generation dominates the test
-            let secret = multi_key::Builder::new_from_random_bytes(
-                multi_codec::Codec::XmssSha210256Priv,
+        /// the merkle-Lamport keyring with a persister that counts its
+        /// successors
+        fn ladder_fixture() -> (Arc<AtomicUsize>, PlogProvider, Vec<u8>) {
+            // the builder generates the one-time leaf ladder of the
+            // ceremony suite. The `pqc` build refuses the 256-bit
+            // Lamport rows at the key builder, so the fixture mints the
+            // one-time BLAKE3-512 row over that profile
+            #[cfg(not(feature = "pqc"))]
+            let codec = multi_codec::Codec::LamportMerkleBlake3256Priv;
+            #[cfg(feature = "pqc")]
+            let codec = multi_codec::Codec::LamportMerkleBlake3512Priv;
+            let secret = multi_key::Builder::new_from_random_bytes_with_depth(
+                codec,
+                1,
                 &mut rand_010::rng(),
             )
             .expect("the builder generates")
@@ -1231,7 +1240,7 @@ mod tests {
         /// carries the first leaf alone
         #[test]
         fn test_stateful_sign_records_then_rejects_reuse() {
-            let (persisted, provider, handle) = xmss_fixture();
+            let (persisted, provider, handle) = ladder_fixture();
             let first = provider.sign(&[], b"one", &handle).expect("the sign runs");
             assert_ne!(first, Vec::<u8>::new());
             assert_eq!(persisted.load(Ordering::SeqCst), 1);

@@ -22,7 +22,7 @@
 //! verifier-only container of this module: the VLAD the genesis
 //! ceremony commits carries its bytes, and the published log runs its
 //! verifier transcript alone, while the build runs the prover twin
-//! [`genesis_prover_lock`] the ceremony keeps crate-private. The
+//! `genesis_prover_lock` the ceremony keeps crate-private. The
 //! MPC-in-the-head key suites stay unimplemented in this release, so
 //! every lock here carries the signature family.
 //!
@@ -285,7 +285,7 @@ fn canonical(
 ///
 /// The container carries no prover transcript: the verification pass of
 /// a published log runs the verifier alone, and the genesis ceremony's
-/// build runs the prover twin [`genesis_prover_lock`] instead, whose
+/// build runs the prover twin `genesis_prover_lock` instead, whose
 /// verifier transcript is the same program and whose value order keeps
 /// the verifier value indices of this container.
 ///

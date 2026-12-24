@@ -693,7 +693,7 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
 ///
 /// The first entry a site proposes is the genesis entry, and the gate
 /// resolves its authorization from the VLAD the entry identifies
-/// through [`resolve_runs`], whose genesis branch holds the
+/// through `resolve_runs`, whose genesis branch holds the
 /// verifier-only container, the slot key gate, the byte-for-byte
 /// rebuild, and the VLAD signature, and the gate holds its binding
 /// list to the standing lock at the root.
