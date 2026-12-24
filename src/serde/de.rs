@@ -164,7 +164,28 @@ fn entry_from_readable<E: Error>(
             ));
         }
     }
+    // the typed ingest: the keys rule of the staged operations holds
+    // the op values to the key store rules at the decode, whose form
+    // the readable form keeps, like the wire keeps
+    crate::serde::check_keys_ingest(&ops).map_err(|e| E::custom(e.to_string()))?;
     let named_proofs = proofs_from_readable(proofs, ops.len(), locks.len())?;
+    // the typed ingest: the proof that a signature check consumes is a
+    // multisig. The readable form keeps the same typed decode the wire
+    // keeps: the genesis entry runs the entry proof through the
+    // signature check of its genesis lock, so the value at the entry
+    // name decodes as a multisig, and every other proof value keeps the
+    // form the op that reads it consumes.
+    if SeqNo::new(seqno) == SeqNo::FIRST
+        && prev.is_null()
+        && let Some((_, entry_proof)) = named_proofs
+            .iter()
+            .find(|(name, _)| name == &ProofName::entry())
+        && super::decode_proof_multisig(entry_proof).is_err()
+    {
+        return Err(E::custom(EntryError::ProofNotMultisig {
+            name: crate::entry::ENTRY_PROOF_NAME.to_owned(),
+        }));
+    }
     let mut entry = Entry::staged(
         version,
         vlad,

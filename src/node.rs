@@ -13,6 +13,8 @@ use crate::error::OpError;
 use crate::proof::Multiproof;
 use multi_codec::Codec;
 use multi_hash::{Builder, Multihash};
+use multi_trait::TryDecodeFrom as _;
+use multi_util::CodecInfo as _;
 use std::fmt;
 
 /// the digest byte count of one lock address
@@ -24,6 +26,16 @@ const LOCK_ADDRESS_PREFIX_LEN: usize = 2;
 
 /// the total byte count of one lock address
 const LOCK_ADDRESS_LEN: usize = LOCK_ADDRESS_PREFIX_LEN + LOCK_ADDRESS_DIGEST_LEN;
+
+/// the multihash codec of one lock address digest
+///
+/// The digest of the canonical lock bytes carries this hashing codec:
+/// the 64-byte blake3 output under the default build, and the SHA2-512
+/// digest under the `fips` build.
+#[cfg(feature = "fips")]
+const LOCK_ADDRESS_HASH_CODEC: Codec = Codec::Sha2512;
+#[cfg(not(feature = "fips"))]
+const LOCK_ADDRESS_HASH_CODEC: Codec = Codec::Blake3;
 
 /// the lowercase hex digit table of the address name form
 const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
@@ -52,17 +64,36 @@ pub struct LockAddress(Vec<u8>);
 fn lock_multihash(canonical: &[u8]) -> Result<Multihash, multi_hash::Error> {
     #[cfg(feature = "fips")]
     {
-        let mut builder = Builder::new(Codec::Sha2512)?;
+        let mut builder = Builder::new(LOCK_ADDRESS_HASH_CODEC)?;
         builder.update(canonical);
         builder.try_build()
     }
     #[cfg(not(feature = "fips"))]
     {
-        let mut builder = Builder::new(Codec::Blake3)?;
+        let mut builder = Builder::new(LOCK_ADDRESS_HASH_CODEC)?;
         builder.update(canonical);
         builder.output_len(LOCK_ADDRESS_DIGEST_LEN);
         builder.try_build()
     }
+}
+
+/// the complete multihash of one address byte form, or not
+///
+/// The address bytes carry exactly one multihash: the prefix codec of
+/// the build's lock digest, a 64-byte digest, and no bytes behind the
+/// multihash and no framing that re-encodes to other bytes, so every
+/// accepted form is the canonical one the [digest](LockAddress::digest)
+/// and [the container forms](LockAddress::of_lock) write.
+fn address_multihash(address: &[u8]) -> Option<Multihash> {
+    let (multihash, rest) = Multihash::try_decode_from(address).ok()?;
+    if !rest.is_empty()
+        || multihash.codec() != LOCK_ADDRESS_HASH_CODEC
+        || multihash.as_ref().len() != LOCK_ADDRESS_DIGEST_LEN
+        || Vec::from(&multihash) != address
+    {
+        return None;
+    }
+    Some(multihash)
 }
 
 impl LockAddress {
@@ -99,13 +130,37 @@ impl LockAddress {
         Ok(Self(Vec::from(&mh)))
     }
 
-    /// the address of one byte sequence of the address length, or not
+    /// the address of one byte sequence of the address form, or not
+    ///
+    /// The bytes must decode as one complete multihash whose prefix
+    /// codec is the build's lock hash codec, whose digest carries the
+    /// 64-byte address length, and whose framing re-encodes to the same
+    /// bytes: the byte form the address construction accepts is the
+    /// canonical one.
     fn from_bytes(address: Vec<u8>) -> Option<Self> {
-        if address.len() == LOCK_ADDRESS_LEN {
-            Some(Self(address))
-        } else {
-            None
+        if address.len() != LOCK_ADDRESS_LEN {
+            return None;
         }
+        address_multihash(&address).map(|_| Self(address))
+    }
+
+    /// the multihash of the address bytes
+    ///
+    /// The address carries one complete multihash: the prefix codec of
+    /// the build's lock digest, and the 64-byte digest. The accessor
+    /// decodes the framing, and a rejection reports the degenerate
+    /// fallback form of the infallible [digest](Self::digest): every
+    /// byte-accepting construction validates the multihash form at the
+    /// accept, so an address whose bytes decode carries the form.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`OpError::InvalidEncoding`] when the multihash framing
+    /// of the address bytes rejects.
+    pub fn multihash(&self) -> Result<Multihash, OpError> {
+        address_multihash(&self.0).ok_or_else(|| OpError::InvalidEncoding {
+            reason: "the address bytes carry no lock multihash form".to_owned(),
+        })
     }
 
     /// the complete address bytes
@@ -136,8 +191,8 @@ impl LockAddress {
 
     /// the address of one lowercase or uppercase hex name, or not
     ///
-    /// The inverse of [`LockAddress::hex`]: the name must decode to
-    /// exactly 66 bytes.
+    /// The inverse of [`LockAddress::hex`]: the name must decode to the
+    /// 66-byte canonical multihash form of the address.
     #[must_use]
     pub fn from_hex(hex: &str) -> Option<Self> {
         let bytes = hex.as_bytes();
@@ -168,11 +223,12 @@ impl fmt::Debug for LockAddress {
 
 #[cfg(test)]
 mod tests {
-    use super::LockAddress;
+    use super::{LOCK_ADDRESS_DIGEST_LEN, LOCK_ADDRESS_HASH_CODEC, LOCK_ADDRESS_LEN, LockAddress};
     use crate::engine::LockInstruction;
     use crate::proof::{Family, Purpose};
     use multi_proof::{Builder, PublicValue};
     use multi_transcript::ValueIndex;
+    use multi_util::CodecInfo as _;
 
     /// a small container of the log purpose, for the lock digest
     fn container() -> crate::proof::Multiproof {
@@ -230,5 +286,49 @@ mod tests {
             LockAddress::of_lock(&container).unwrap().as_bytes(),
             direct.as_bytes()
         );
+    }
+
+    #[test]
+    fn test_address_multihash_carries_the_build_lock_codec() {
+        let address = LockAddress::digest(b"abc");
+        // the accessor reads the multihash the digest framed
+        let multihash = address.multihash().expect("the address multihash decodes");
+        assert_eq!(multihash.codec(), LOCK_ADDRESS_HASH_CODEC);
+        assert_eq!(multihash.as_ref().len(), LOCK_ADDRESS_DIGEST_LEN);
+        // the byte-decoding paths accept the same canonical bytes
+        let hex = address.hex();
+        assert_eq!(LockAddress::from_hex(&hex), Some(address));
+    }
+
+    #[test]
+    fn test_address_bytes_reject_the_foreign_multihash_form() {
+        // one multihash over the foreign hashing codec carries the same
+        // digest length, and the address form of it still rejects
+        #[cfg(feature = "fips")]
+        let foreign_codec = multi_codec::Codec::Blake3;
+        #[cfg(not(feature = "fips"))]
+        let foreign_codec = multi_codec::Codec::Sha2512;
+        let mut builder = multi_hash::Builder::new(foreign_codec).expect("the hash codec resolves");
+        builder.update([7u8; 32]);
+        builder.output_len(LOCK_ADDRESS_DIGEST_LEN);
+        let foreign = builder.try_build().expect("the foreign multihash builds");
+        assert_eq!(
+            LockAddress::from_bytes(Vec::from(&foreign)),
+            None,
+            "the foreign codec rejects"
+        );
+        // the address byte form that one digest byte truncates rejects
+        let address = LockAddress::digest(b"abc");
+        let short = address.as_bytes()[..LOCK_ADDRESS_LEN - 1].to_vec();
+        assert_eq!(LockAddress::from_bytes(short), None);
+        // an address carried over the foreign bytes reports the
+        // rejection the accessor holds, and the accepted form keeps its
+        // multihash
+        let degenerate = LockAddress(Vec::from(&foreign));
+        assert!(matches!(
+            degenerate.multihash(),
+            Err(crate::error::OpError::InvalidEncoding { .. })
+        ));
+        assert!(address.multihash().is_ok());
     }
 }

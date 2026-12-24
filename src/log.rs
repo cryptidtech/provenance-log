@@ -581,6 +581,7 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
                 let pass = authorization_pass(pass, entry)?;
                 recovery_rotation_rule(committed, &pass, entry)?;
+                primary_rotation_rule(committed, &pass, entry)?;
                 pass
             }
             crate::proposal::RunAuthority::Genesis(lock) => {
@@ -750,8 +751,8 @@ const RECOVERY_KEY_PATH: &str = "/keys/recovery";
 /// the reserved path of the standing primary key the rotation rule reads
 const PRIMARY_KEY_PATH: &str = "/keys/primary";
 
-/// the public key codec of the ceremony suite the rotation rule holds
-/// every fresh recovery key to
+/// the public key codec of the ceremony suite the rotation rules hold
+/// every fresh recovery key and every fresh primary key to
 ///
 /// The suite mapping follows the ceremony: in the standard build the
 /// ceremony mints its standing keys over the BLAKE3-512 pair codec,
@@ -805,8 +806,9 @@ const SUITE_PUBLIC_KEY_CODEC: Codec = Codec::LamportMerkleSha2512Pub;
 /// walk.
 ///
 /// An entry whose passing check speaks for any other key — the primary
-/// key, or the ephemeral key of a genesis entry — carries no rule, and
-/// no committed recovery key carries one.
+/// key, which the primary rule holds to its own rotation over the
+/// ceremony tier, or the ephemeral key of a genesis entry — carries no
+/// recovery rule, and no committed recovery key carries one.
 ///
 /// # Errors
 ///
@@ -905,12 +907,156 @@ fn recovery_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result
     Ok(())
 }
 
+/// the rotation rule of a primary-authorized entry
+///
+/// The entry whose entry-authorization pass speaks for the committed
+/// primary key rides the key the pass reads, so the rule binds that
+/// pass to the key management the key's tier carries. A ceremony-tier
+/// primary key lives on the leaf ladder: each pass consumes one leaf
+/// of the tree, and the entry must publish a fresh primary key of the
+/// same public codec, whose possession proof rides the entry's
+/// key-publication runs. An entry that passes on a ceremony-tier
+/// primary key and republishes nothing, or republishes the committed
+/// value, keeps the log open to the key the pass spent and rejects.
+///
+/// The published primary key of the rotation must decode as one public
+/// multikey. The rule holds the published primary key to the tier the
+/// recovery rule holds the fresh recovery key to: a primary key of the
+/// ceremony suite names the suite's public codec, so its fresh
+/// replacement must name the same codec, the codec the next round's
+/// checks and a fresh leaf tree ride. A ceremony replacement in
+/// another codec is no fresh primary key and rejects.
+///
+/// A standing primary key outside the ceremony suite carries no leaf
+/// budget, so its pass owes no publication: the entry rides free, and
+/// a replacement the entry does publish needs the multikey decode
+/// alone, fresh against the committed value. A committed primary key
+/// whose bytes decode as no multikey is a tier the rule cannot read,
+/// and the entry rejects closed.
+///
+/// The rule fails closed on its own preconditions. A pass with no check
+/// detail is the pass that names no passing check: no check spoke for
+/// the committed primary key, and the entry rejects instead of skipping
+/// the rule, because the replay may not admit a primary pass whose key
+/// the rule cannot read.
+///
+/// The schedule the append runs and the schedule the fork resolution
+/// runs share one rule: both run the entry-authorization pass through
+/// this rule, so a candidate the primary key authorizes plays by it in
+/// either walk. A recovery entry is no shape the rule owes a second
+/// rejection: its pass speaks for the committed recovery key, which the
+/// recovery rule already binds to a rotation of both standing keys.
+///
+/// # Errors
+///
+/// Reports [`LogError::PrimaryWithoutRotation`] when the passing check
+/// spoke for a ceremony-tier committed primary key and the entry
+/// publishes no `Update` of `/keys/primary` at all, or a published
+/// primary key equal to the committed value, or a fresh primary key
+/// whose codec is outside the ceremony suite. It reports the same
+/// rejection when the passing check spoke for a committed primary key
+/// outside the ceremony suite and the entry publishes a replacement
+/// equal to the committed value or a value that decodes as no
+/// multikey, and when the committed primary key's bytes fail the
+/// multikey decode, or the pass carries no check detail. The decode
+/// failure and the codec mismatch share the rejection: the rule
+/// reports every no-rotation shape as one rejection. It reports
+/// [`LogError::VerifyFailed`] when the standing primary path constant
+/// no longer parses, which is the internal failure the rule cannot
+/// recover from and rejects closed on.
+fn primary_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<(), crate::Error> {
+    let without_rotation = || LogError::PrimaryWithoutRotation {
+        seqno: Some(entry.seqno().as_u64()),
+        entry_link: Some(entry.address().clone()),
+    };
+    // the reserved path of the primary key parses under the log's own key
+    // rules. The path is a crate constant whose parse cannot fail, and
+    // the branch is the rule's last line of defense: a parse that
+    // stopped would leave the rule unable to read the committed primary
+    // key, so the entry rejects on the internal rejection instead of
+    // skipping the rule
+    let Ok(primary) = Key::try_from(PRIMARY_KEY_PATH) else {
+        return Err(LogError::VerifyFailed {
+            msg: "the standing primary key path no longer parses as a key path".to_string(),
+            seqno: Some(entry.seqno().as_u64()),
+            entry_link: Some(entry.address().clone()),
+        }
+        .into());
+    };
+    // a pass with no detail names no check that passed, so it speaks for
+    // no primary key: the entry rejects closed instead of skipping the
+    // rule, and the semantic choice is that a detail-less pass is no
+    // primary authorization, never a pass the rule walks past. The
+    // authorization gate rejects a detail-less pass before this rule
+    // runs, so the branch carries the fail-closed defense the rule owns
+    // alone
+    let Some(detail) = pass.detail.as_ref() else {
+        return Err(without_rotation().into());
+    };
+    // the committed primary key the passing check spoke for
+    let Some(old_primary) = committed_value(committed, &primary) else {
+        return Ok(());
+    };
+    if detail.key != old_primary {
+        return Ok(());
+    }
+    // the tier the committed primary names decides the budget the pass
+    // spends. A ceremony-tier primary key rides the leaf ladder: each
+    // pass consumes one leaf of the tree, and the pass must publish its
+    // fresh successor of the same public codec, whose possession proof
+    // rides the entry's key-publication runs. A standing primary
+    // outside the ceremony suite carries no leaf budget, so the entry
+    // owes no publication, and a replacement the entry does publish
+    // needs the multikey decode alone, fresh against the committed
+    // value. A committed primary key whose bytes decode as no multikey
+    // is a tier the rule cannot read, and the entry rejects closed
+    match crate::serde::decode_multikey(&old_primary) {
+        Ok(committed) if committed.codec() == SUITE_PUBLIC_KEY_CODEC => {
+            // the ceremony-tier budget: the entry publishes the fresh
+            // primary key, the last update op at the path
+            let Some(new_primary) = published_key(entry, &primary) else {
+                return Err(without_rotation().into());
+            };
+            if new_primary == old_primary {
+                return Err(without_rotation().into());
+            }
+            match crate::serde::decode_multikey(new_primary.as_slice()) {
+                Ok(published) if published.codec() == SUITE_PUBLIC_KEY_CODEC => {}
+                _ => return Err(without_rotation().into()),
+            }
+        }
+        Ok(_) => {
+            if let Some(new_primary) = published_key(entry, &primary) {
+                if new_primary == old_primary {
+                    return Err(without_rotation().into());
+                }
+                if crate::serde::decode_multikey(new_primary.as_slice()).is_err() {
+                    return Err(without_rotation().into());
+                }
+            }
+        }
+        Err(_) => return Err(without_rotation().into()),
+    }
+    Ok(())
+}
+
 /// the data bytes of one key value of the committed state, if it reads
 fn committed_value(committed: &Kvp, path: &Key) -> Option<Vec<u8>> {
     match committed.get_value(path) {
         Some(Value::Data(bytes)) => Some(bytes.clone()),
         _ => None,
     }
+}
+
+/// the last published data value of one path of one entry
+///
+/// The ops of the entry carry the publications in order, and the last
+/// update op at the path is the published value the entry leaves.
+fn published_key(entry: &Entry, path: &Key) -> Option<Vec<u8>> {
+    entry.ops().iter().rev().find_map(|op| match op {
+        Op::Update(at, Value::Data(bytes)) if at == path => Some(bytes.clone()),
+        _ => None,
+    })
 }
 
 /// the last published data values of the two standing paths of one entry
@@ -922,18 +1068,10 @@ fn published_keys(
     recovery: &Key,
     primary: &Key,
 ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-    let mut rotated_recovery = None;
-    let mut rotated_primary = None;
-    for op in entry.ops() {
-        if let Op::Update(path, Value::Data(bytes)) = op {
-            if path == recovery {
-                rotated_recovery = Some(bytes.clone());
-            } else if path == primary {
-                rotated_primary = Some(bytes.clone());
-            }
-        }
-    }
-    (rotated_recovery, rotated_primary)
+    (
+        published_key(entry, recovery),
+        published_key(entry, primary),
+    )
 }
 
 /// the run-failure wrap of one context construction

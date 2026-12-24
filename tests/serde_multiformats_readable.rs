@@ -23,8 +23,10 @@ use provenance_log::{Entry, Log};
 mod common;
 
 /// the JSON vector of one store-only entry over the null links: the
-/// genesis link CIDs, whose readable form rides the `cid` struct
-const EXPECTED_ENTRY_JSON: &str = r##"{"version":8,"vlad":{"multisig":{"codec":"identity","message":"f00","attributes":[]}},"prev":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"lipmaa":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"seqno":0,"ops":[{"Update":{"path":"/one","value":{"Str":"one"}}}],"locks":[{"path":"/","container":{"purpose":"event-authorization","family":"signature","public_values":[{"bytes":"zL"},{"reference":"/proofs/entry"},{"bytes":"zCSjSaz4"},{"reference":"/entry"},{"bytes":"z3BKX6hjk68ubGCCo6"},{"reference":"/keys/recovery"},{"reference":"/keys/primary"},{"reference":"signer"}],"verifier":"zBWG8w7iLK824QZdWfDLE6xT1AJq","prover":"z8fNdhVVgxKqRiK83"}}],"proofs":{"entry":"zDza"}}"##;
+/// genesis link CIDs, whose readable form rides the `cid` struct. The
+/// entry proof carries the fixed multisig frame the null provider
+/// signs, whose readable form is one base58btc string.
+const EXPECTED_ENTRY_JSON: &str = r##"{"version":8,"vlad":{"multisig":{"codec":"identity","message":"f00","attributes":[]}},"prev":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"lipmaa":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"seqno":0,"ops":[{"Update":{"path":"/one","value":{"Str":"one"}}}],"locks":[{"path":"/","container":{"purpose":"event-authorization","family":"signature","public_values":[{"bytes":"zL"},{"reference":"/proofs/entry"},{"bytes":"zCSjSaz4"},{"reference":"/entry"},{"bytes":"z3BKX6hjk68ubGCCo6"},{"reference":"/keys/recovery"},{"reference":"/keys/primary"},{"reference":"signer"}],"verifier":"zBWG8w7iLK824QZdWfDLE6xT1AJq","prover":"z8fNdhVVgxKqRiK83"}}],"proofs":{"entry":"z2HVrfCHw7nz4PiwxxM1E45sgib9UY58NW6E"}}"##;
 
 #[test]
 fn test_the_value_round_trips_json() {

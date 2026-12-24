@@ -173,6 +173,25 @@ pub enum EntryError {
     /// Invalid proof name (no form of the proof-name set)
     #[error("invalid proof name: the name must take one of the proof-name forms")]
     InvalidProofName,
+    /// A proof that a signature check consumes does not decode as a
+    /// `Multisig`
+    ///
+    /// The typed ingest holds the entry proof of a genesis entry or of
+    /// an entry whose carried root binding is the standing
+    /// entry-authorization lock to the multisig form of the signature
+    /// objects: those containers consume the proof through a signature
+    /// check, and a proof value whose bytes decode to no `Multisig`
+    /// rejects at decode and at the build. The other proof values keep
+    /// the form the op that reads them consumes, so a preimage proof
+    /// stays raw, a decapsulation proof stays sealed, and an MPCitH
+    /// proof stays its current form.
+    ///
+    /// **Recovery**: carry the signature bytes the check consumes.
+    #[error("the proof {name:?} a signature check consumes does not decode as a multisig")]
+    ProofNotMultisig {
+        /// the proof name whose value decodes to no multisig
+        name: String,
+    },
     /// Too many proofs in entry
     #[error("entry has {0} proofs, maximum allowed is {1}")]
     TooManyProofs(usize, usize),
@@ -380,6 +399,37 @@ pub enum LogError {
     /// its possession proof and the fresh primary key.
     #[error("the recovery-authorized entry published no rotation of the standing keys")]
     RecoveryWithoutRotation {
+        /// The sequence number of the entry that failed verification, if known
+        seqno: Option<u64>,
+        /// The content address of the entry that failed verification, if known
+        entry_link: Option<multi_cid::Cid>,
+    },
+
+    /// A primary-authorized entry published no rotation of the standing
+    /// primary key
+    ///
+    /// The entry's proof passed on the primary check of the
+    /// entry-authorization lock, which speaks for the committed primary
+    /// key. The primary rule binds that pass to the key management the
+    /// key's tier carries: over a primary key of the ceremony suite, the
+    /// leaf the pass consumes is single-use, and the entry must publish
+    /// a new primary key of the suite's public codec, whose possession
+    /// proof rides the entry's key-publication runs. An entry whose
+    /// ceremony pass publishes no fresh primary key, or one equal to the
+    /// committed value, or one outside the suite's codec, republishes
+    /// nothing fresh and rejects. Over a committed primary key outside
+    /// the ceremony suite the pass owes no publication, and a
+    /// replacement the entry does publish must decode as one public
+    /// multikey, fresh against the committed value. A committed primary
+    /// key that decodes as no multikey, and a pass that carries no
+    /// check detail, reject closed too. Every one of those shapes
+    /// rejects on this variant.
+    ///
+    /// **Recovery**: publish the rotation op with the entry, a fresh
+    /// primary key of the codec the next round's checks ride, with its
+    /// possession proof.
+    #[error("the primary-authorized entry published no rotation of the standing primary key")]
+    PrimaryWithoutRotation {
         /// The sequence number of the entry that failed verification, if known
         seqno: Option<u64>,
         /// The content address of the entry that failed verification, if known
@@ -796,4 +846,15 @@ pub enum ValueError {
     /// Invalid value type name
     #[error("invalid value type name {0}")]
     InvalidValueName(String),
+    /// The data payload of the value decodes to no `Multikey`
+    ///
+    /// The typed accessor of the keys ([the value
+    /// multikey](crate::value::Value::as_multikey)) decodes the data
+    /// payload as one `Multikey`, and a payload whose frames reject
+    /// reports here.
+    ///
+    /// **Recovery**: encode the key in the multiformats `Multikey`
+    /// frame the publication puts under `/keys/`.
+    #[error("the data payload of the value decodes to no multikey")]
+    NotMultikey,
 }

@@ -64,6 +64,37 @@ pub struct Candidate {
     pub state_position: Option<u64>,
 }
 
+impl Candidate {
+    /// the candidate of one pass detail, with the key the run spoke for
+    ///
+    /// The typed constructor of the ingest: the key material a passed
+    /// signature check speaks for is the public key byte form one
+    /// multiformats `Multikey` frame carries, so the constructor decodes
+    /// the frame, and the non-empty forms alone accept. The
+    /// [reported-entry form](Self::from) folds a rejection of this
+    /// constructor into the fallback form that names no verified
+    /// competitor.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`LadderError::NotMultikey`] when the key material
+    /// decodes to no multikey.
+    pub fn from_detail(
+        check_count: CheckCount,
+        scheme_class: SchemeClass,
+        key: &[u8],
+        state_position: Option<u64>,
+    ) -> Result<Self, LadderError> {
+        crate::serde::decode_multikey(key).map_err(|_| LadderError::NotMultikey)?;
+        Ok(Self {
+            check_count,
+            scheme_class,
+            declared_key: key.to_vec(),
+            state_position,
+        })
+    }
+}
+
 impl From<&ReportedEntry> for Candidate {
     /// the ladder candidate of one reported entry
     ///
@@ -72,21 +103,24 @@ impl From<&ReportedEntry> for Candidate {
     /// detail of the passed check. The verification of an entry holds
     /// the detail of an authorization pass to the single-signer and
     /// threshold checks, so the fallback for a pass with no detail
-    /// names no verified competitor.
+    /// names no verified competitor, and the fallback for a detail
+    /// whose key material decodes to no multikey joins it.
     fn from(reported: &ReportedEntry) -> Self {
+        let fallback = Self {
+            check_count: reported.pass.count,
+            scheme_class: SchemeClass::SingleSigner,
+            declared_key: Vec::new(),
+            state_position: None,
+        };
         match &reported.pass.detail {
-            Some(detail) => Self {
-                check_count: reported.pass.count,
-                scheme_class: detail.class,
-                declared_key: detail.key.clone(),
-                state_position: detail.leaf,
-            },
-            None => Self {
-                check_count: reported.pass.count,
-                scheme_class: SchemeClass::SingleSigner,
-                declared_key: Vec::new(),
-                state_position: None,
-            },
+            Some(detail) => Self::from_detail(
+                reported.pass.count,
+                detail.class,
+                detail.key.as_slice(),
+                detail.leaf,
+            )
+            .unwrap_or(fallback),
+            None => fallback,
         }
     }
 }
@@ -110,6 +144,14 @@ pub enum LadderError {
         /// the reused one-time leaf position
         position: u64,
     },
+
+    /// a competitor declares key material that decodes to no `Multikey`
+    ///
+    /// The typed ingest of [the candidates](Candidate::from_detail)
+    /// holds the declared key of a pass detail to the public key byte
+    /// form one multiformats `Multikey` frame carries.
+    #[error("the candidate declares key material that decodes to no multikey")]
+    NotMultikey,
 }
 
 /// resolve the winner of a set of fully valid competitors
@@ -287,5 +329,47 @@ mod tests {
                 position: 4
             })
         ));
+    }
+
+    #[test]
+    fn test_from_detail_accepts_the_multikey_frame() {
+        let frame = Vec::<u8>::from(
+            &multi_key::Builder::new(multi_codec::Codec::MlDsa65Priv)
+                .with_key_bytes(&[0x11; 32])
+                .try_build()
+                .expect("the ML-DSA key mints"),
+        );
+        let candidate = Candidate::from_detail(
+            CheckCount::new(2),
+            SchemeClass::SingleSigner,
+            &frame,
+            Some(4),
+        )
+        .expect("the multikey frame accepts");
+        assert_eq!(candidate.declared_key, frame);
+        assert_eq!(candidate.state_position, Some(4));
+        // the empty key material rejects the same way the foreign bytes
+        // reject
+        let why = Candidate::from_detail(CheckCount::new(2), SchemeClass::SingleSigner, &[], None)
+            .expect_err("the empty key rejects");
+        assert!(
+            matches!(why, LadderError::NotMultikey),
+            "the empty key rejects: {why:?}"
+        );
+    }
+
+    #[test]
+    fn test_from_detail_rejects_the_non_multikey_material() {
+        let why = Candidate::from_detail(
+            CheckCount::new(0),
+            SchemeClass::Threshold,
+            &[0x5a; 40],
+            None,
+        )
+        .expect_err("the foreign key rejects");
+        assert!(
+            matches!(why, LadderError::NotMultikey),
+            "the foreign key rejects: {why:?}"
+        );
     }
 }

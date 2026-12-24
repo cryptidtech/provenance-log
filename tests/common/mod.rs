@@ -978,10 +978,29 @@ pub fn delete_op(path: &str) -> Op {
 ///
 /// The null provider of the store-only suites: the build order runs no
 /// check, so the provider answers the sign steps alone, and one fixed
-/// byte string keeps every fixture entry byte-deterministic. A test-local
-/// struct: the crate carries the same provider in the entry unit tests.
+/// multisig frame keeps every fixture entry byte-deterministic. A
+/// test-local struct: the crate carries the same provider in the entry
+/// unit tests, and the typed ingest of the build holds the fixed sign
+/// output to the multisig form.
 #[derive(Debug)]
 pub struct NullProvider;
+
+/// the fixed multisig proof the null provider signs
+///
+/// The typed ingest of the build holds the entry proof at the standing
+/// entry-authorization lock to the `Multisig` form, so the fixed sign
+/// output of the provider rides one canonical multisig frame, whose
+/// fixed message and signature bytes keep the fixture entries
+/// byte-deterministic.
+#[must_use]
+pub fn null_multisig_frame() -> Vec<u8> {
+    let fixed = multi_sig::Builder::new(Codec::EddsaMsig)
+        .with_message_bytes(b"null provider")
+        .with_signature_bytes(&[0xaa, 0xbb])
+        .try_build()
+        .expect("the fixed multisig frame builds");
+    Vec::from(&fixed)
+}
 
 /// the error of the null provider
 #[derive(Debug)]
@@ -1025,7 +1044,7 @@ impl CryptoProvider for NullProvider {
         _challenge: &[u8],
         _key_handle: &[u8],
     ) -> Result<Vec<u8>, Self::Error> {
-        Ok([0xaa, 0xbb].to_vec())
+        Ok(null_multisig_frame())
     }
 
     fn encapsulate(&self, _plaintext: &[u8], _public_key: &[u8]) -> Result<Vec<u8>, Self::Error> {
@@ -1094,8 +1113,8 @@ impl CryptoProvider for NullProvider {
 /// builds one store-only entry over the null provider
 ///
 /// The store-only suites exercise the pair store's bookkeeping alone, so
-/// the entry carries the fixed proof bytes of the null provider at the
-/// standing entry-authorization lock, over the null VLAD wire.
+/// the entry carries the fixed multisig proof bytes of the null provider
+/// at the standing entry-authorization lock, over the null VLAD wire.
 ///
 /// # Panics
 ///

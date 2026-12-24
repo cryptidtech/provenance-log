@@ -422,6 +422,36 @@ impl Entry {
         self.proofs.keys()
     }
 
+    /// the multisig of one named proof of the entry, when present
+    ///
+    /// The typed accessor of the proof ingest: the proof that a
+    /// signature check consumes carries the `Multisig` form, so the
+    /// caller that reads such a proof names it here. The absent name
+    /// carries no proof, so the accessor reports none, and a name whose
+    /// value decodes to no canonical multisig reports the framing
+    /// rejection: the typed decode of [the decoders](crate::serde) and
+    /// [the build](Entry::try_build) hold the same form, so an entry
+    /// that decodes carries at least one canonical multisig at the
+    /// name.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`EntryError::ProofNotMultisig`] when the value of the
+    /// name decodes to no multisig.
+    pub fn proof_multisig(&self, name: &ProofName) -> Result<Option<multi_sig::Multisig>, Error> {
+        let Some(bytes) = self.proof(name) else {
+            return Ok(None);
+        };
+        crate::serde::decode_proof_multisig(bytes)
+            .map(Some)
+            .map_err(|_| {
+                EntryError::ProofNotMultisig {
+                    name: name.as_str().to_owned(),
+                }
+                .into()
+            })
+    }
+
     /// the entry address of the complete canonical wire
     #[must_use]
     pub const fn address(&self) -> &Cid {
@@ -797,6 +827,22 @@ impl Builder {
             };
             proof_bytes_of(outcome)?
         };
+        // the typed ingest of the build: the proof that a signature
+        // check consumes is a multisig. The genesis build runs the
+        // entry proof through the genesis lock's signature check, so
+        // its value at the entry name decodes as a multisig. Every
+        // other build keeps the proof form its provider carries: the
+        // genesis form types the entry proof at the decode of the wire
+        // and the readable, whose check the build meets with the frame
+        // the signature provider signs, and a custom CheckPreimage
+        // root keeps the raw preimage proof and a CheckDecapsulate
+        // root keeps the sealed proof.
+        if inputs.genesis && crate::serde::decode_proof_multisig(&proof_bytes).is_err() {
+            return Err(EntryError::ProofNotMultisig {
+                name: ENTRY_PROOF_NAME.to_owned(),
+            }
+            .into());
+        }
         staged.insert_proof(ProofName::entry(), proof_bytes);
         // seal the complete entry with its address
         staged.seal()
@@ -833,6 +879,25 @@ mod tests {
         BuildInputs, Builder, ENTRY_ADDRESS_DIGEST_LEN, ENTRY_PROOF_NAME, Entry, canonical_address,
         check_link,
     };
+    use crate::error::ProposalError;
+    use multi_key::Multikey;
+
+    /// the fixed multisig proof the null provider signs
+    ///
+    /// The typed ingest of the build and the decode hold the entry
+    /// proof of the genesis form to the `Multisig` form, so the fixed
+    /// sign output of the provider rides one canonical multisig frame,
+    /// whose fixed message and signature bytes keep the entries of the
+    /// tests byte-deterministic.
+    #[must_use]
+    fn null_multisig_frame() -> Vec<u8> {
+        let fixed = multi_sig::Builder::new(Codec::EddsaMsig)
+            .with_message_bytes(b"null provider")
+            .with_signature_bytes(&[0xaa, 0xbb])
+            .try_build()
+            .expect("the fixed multisig frame builds");
+        Vec::from(&fixed)
+    }
     use crate::error::{EntryError, Error};
     use crate::key::Key;
     use crate::lock::{LockBinding, ProofName};
@@ -900,7 +965,7 @@ mod tests {
             _challenge: &[u8],
             _key_handle: &[u8],
         ) -> Result<Vec<u8>, Self::Error> {
-            Ok([0xaa, 0xbb].to_vec())
+            Ok(null_multisig_frame())
         }
 
         fn encapsulate(
@@ -1013,10 +1078,11 @@ mod tests {
             )
     }
 
-    /// the wire of one entry the test hand-builds, with the binding
-    /// and proof sections the test names
-    fn hand_wire(
+    /// the ops-carrying wire of one entry the test hand-builds, with
+    /// the op, binding, and proof sections the test names
+    fn hand_ops_wire(
         version: u64,
+        ops: &[crate::Op],
         bindings: &[(&str, Multiproof)],
         proofs: &[(&str, &[u8])],
     ) -> Vec<u8> {
@@ -1029,9 +1095,12 @@ mod tests {
         let null: Vec<u8> = Cid::null().encode_into();
         out.extend_from_slice(&null);
         out.extend_from_slice(&null);
-        // the seqno and the empty ops
+        // the seqno and the ops, in the order the test carries
         SeqNo::FIRST.as_u64().encode_into_buffer(&mut out);
-        wire_count(0).encode_into_buffer(&mut out);
+        wire_count(ops.len()).encode_into_buffer(&mut out);
+        for op in ops {
+            op.encode_into_buffer(&mut out);
+        }
         // the bindings, in the order the test carries
         wire_count(bindings.len()).encode_into_buffer(&mut out);
         for (path, lock) in bindings {
@@ -1052,13 +1121,26 @@ mod tests {
         out
     }
 
+    /// the wire of one entry the test hand-builds, with the binding
+    /// and proof sections the test names
+    fn hand_wire(
+        version: u64,
+        bindings: &[(&str, Multiproof)],
+        proofs: &[(&str, &[u8])],
+    ) -> Vec<u8> {
+        hand_ops_wire(version, &[], bindings, proofs)
+    }
+
     /// a built entry carries the entry proof and the address of its
     /// complete canonical wire
     #[test]
     fn test_build_carries_the_locks_and_the_address() {
         let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
         assert_eq!(entry.locks().len(), 0);
-        assert_eq!(entry.proof(&ProofName::entry()), Some(&[0xaa, 0xbb][..]));
+        assert_eq!(
+            entry.proof(&ProofName::entry()),
+            Some(&null_multisig_frame()[..])
+        );
         assert_eq!(entry.ops().len(), 0);
         assert!(entry.proof(&ProofName::op_lock(0, 0)).is_none());
         // the entry address covers every field, including the proofs
@@ -1110,7 +1192,13 @@ mod tests {
         assert_eq!(&without[..body.len()], &body[..]);
         // the entry proof contributes the count varuint, the name
         // varuint, the name, the data varuint, and the data
-        assert_eq!(canonical.len(), body.len() + 10);
+        let frame = null_multisig_frame();
+        let mut sink = Vec::new();
+        wire_count(frame.len()).encode_into_buffer(&mut sink);
+        assert_eq!(
+            canonical.len(),
+            body.len() + 1 + 1 + ENTRY_PROOF_NAME.len() + sink.len() + frame.len()
+        );
         assert_eq!(without.len(), body.len() + 1);
     }
 
@@ -1403,5 +1491,281 @@ mod tests {
         assert!(ProofName::parse("entry/x").is_err());
         assert!(ProofName::parse("op/00/lock/0").is_err());
         assert!(ProofName::parse("op/2/possession").is_err());
+    }
+
+    /// the build holds the entry proof at the genesis form to the
+    /// multisig, and every other form keeps the raw form its provider
+    /// carries: the standing root binding types the entry proof at the
+    /// decode, whose forms the wire tests hold
+    #[test]
+    fn test_build_holds_the_entry_proof_to_the_multisig() {
+        // the genesis form rejects the foreign entry proof
+        let foreign = || BuildInputs {
+            bindings: Vec::new(),
+            governing: Vec::new(),
+            op_signers: Vec::new(),
+            change_signers: std::collections::BTreeMap::new(),
+            authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+            authorization_signer: vec![7u8; 8],
+            entry_proof: Some(vec![0xaa, 0xbb]),
+            genesis: true,
+        };
+        let why = Builder::default()
+            .with_vlad(&Vlad::default())
+            .with_seqno(&SeqNo::FIRST)
+            .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &foreign())
+            .expect_err("the foreign entry proof rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::ProofNotMultisig { .. })),
+            "the foreign entry proof rejects: {why:?}"
+        );
+        // the multisig entry proof builds
+        let built = Builder::default()
+            .with_vlad(&Vlad::default())
+            .with_seqno(&SeqNo::FIRST)
+            .try_build(
+                &Kvp::new(),
+                &Kvp::new(),
+                &NullProvider,
+                &BuildInputs {
+                    entry_proof: Some(null_multisig_frame()),
+                    ..foreign()
+                },
+            )
+            .expect("the multisig entry proof builds");
+        assert_eq!(
+            built.proof(&ProofName::entry()),
+            Some(&null_multisig_frame()[..])
+        );
+        // a non-genesis build over the standing authorization lock
+        // keeps the raw form its provider carries: the build types the
+        // genesis form alone, and the standing root binding types the
+        // entry proof at the decode
+        let built = Builder::default()
+            .with_vlad(&Vlad::default())
+            .with_seqno(&SeqNo::FIRST)
+            .try_build(
+                &Kvp::new(),
+                &Kvp::new(),
+                &NullProvider,
+                &BuildInputs {
+                    genesis: false,
+                    ..foreign()
+                },
+            )
+            .expect("the raw entry proof keeps its form");
+        assert_eq!(built.proof(&ProofName::entry()), Some(&[0xaa, 0xbb][..]));
+        // a foreign authorization lock keeps the raw form its op
+        // consumes: the typed ingest types the genesis form alone
+        Builder::default()
+            .with_vlad(&Vlad::default())
+            .with_seqno(&SeqNo::FIRST)
+            .try_build(
+                &Kvp::new(),
+                &Kvp::new(),
+                &NullProvider,
+                &BuildInputs {
+                    authorization_lock: test_lock(),
+                    genesis: false,
+                    ..foreign()
+                },
+            )
+            .expect("the raw entry proof keeps its form");
+    }
+
+    /// the wire holds the entry proof at the genesis form to the
+    /// multisig, and the other proof values keep the raw form
+    #[test]
+    fn test_wire_holds_the_entry_proof_to_the_multisig() {
+        let frame = null_multisig_frame();
+        // the genesis wire rejects the foreign entry proof
+        let wire = hand_wire(Version::CURRENT.as_u64(), &[], &[("entry", &[0xaa, 0xbb])]);
+        let why = Entry::try_from(&wire[..]).expect_err("the foreign entry proof rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::ProofNotMultisig { .. })),
+            "the foreign entry proof rejects: {why:?}"
+        );
+        // the genesis wire carries the multisig entry proof
+        let wire = hand_wire(Version::CURRENT.as_u64(), &[], &[("entry", &frame)]);
+        let (decoded, rest) =
+            Entry::try_decode_from(&wire[..]).expect("the multisig entry proof decodes");
+        assert_eq!(rest.len(), 0);
+        assert_eq!(decoded.proof(&ProofName::entry()), Some(&frame[..]));
+        // a proof outside the entry name keeps the raw form: the typed
+        // ingest types the entry name alone
+        let lock = test_lock();
+        let wire = hand_wire(
+            Version::CURRENT.as_u64(),
+            &[("/keys/secondary", lock)],
+            &[("bind/0/lock/0", &[0xaa, 0xbb]), ("entry", &frame)],
+        );
+        let (decoded, rest) =
+            Entry::try_decode_from(&wire[..]).expect("the raw bind proof decodes");
+        assert_eq!(rest.len(), 0);
+        assert_eq!(
+            decoded.proof(&ProofName::bind_lock(0, 0)),
+            Some(&[0xaa, 0xbb][..])
+        );
+    }
+
+    /// one ML-DSA private key, over the seed byte
+    ///
+    /// The ML-DSA codec mounts in every set, and its secret form names
+    /// the private codec the keys rule rejects at the key store.
+    #[must_use]
+    fn ml_dsa_key_of(seed: u8) -> Multikey {
+        multi_key::Builder::new(Codec::MlDsa65Priv)
+            .with_key_bytes(&[seed; 32])
+            .try_build()
+            .expect("the ML-DSA key mints")
+    }
+
+    /// the public byte form of one secret key frame
+    #[must_use]
+    fn public_frame_of(secret: &Multikey) -> Vec<u8> {
+        let public = multi_key::ViewBuilder::new(secret)
+            .conv()
+            .build()
+            .expect("the public key view dispatches")
+            .to_public_key()
+            .expect("the public key derives");
+        Vec::from(&public)
+    }
+
+    /// the wire holds the keys rule of the staged operations to the
+    /// key store forms at the decode, and the readable form keeps it
+    #[test]
+    fn test_wire_holds_the_keys_ingest() {
+        let public = public_frame_of(&ml_dsa_key_of(0x33));
+        // one public signing key under /keys/ decodes
+        let wire = hand_ops_wire(
+            Version::CURRENT.as_u64(),
+            &[crate::Op::Update(
+                Key::try_from(String::from("/keys/secondary")).expect("the path builds"),
+                crate::Value::Data(public.clone()),
+            )],
+            &[],
+            &[],
+        );
+        let (decoded, rest) = Entry::try_decode_from(&wire[..]).expect("the publication decodes");
+        assert_eq!(rest.len(), 0);
+        assert_eq!(decoded.ops().len(), 1);
+        // one byte string that decodes as a multikey outside /keys/
+        // rejects
+        let wire = hand_ops_wire(
+            Version::CURRENT.as_u64(),
+            &[crate::Op::Update(
+                Key::try_from(String::from("/notes/secret")).expect("the path builds"),
+                crate::Value::Data(public),
+            )],
+            &[],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the outside publication rejects");
+        assert!(
+            matches!(
+                &why,
+                Error::Proposal(ProposalError::MultikeyOutsideKeysPath { .. })
+            ),
+            "the outside publication rejects: {why:?}"
+        );
+        // one byte string at /keys/ that decodes to no multikey rejects
+        let wire = hand_ops_wire(
+            Version::CURRENT.as_u64(),
+            &[crate::Op::Update(
+                Key::try_from(String::from("/keys/secret")).expect("the path builds"),
+                crate::Value::Data(Vec::from([0xde, 0xad])),
+            )],
+            &[],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the foreign value rejects");
+        assert!(
+            matches!(
+                &why,
+                Error::Proposal(ProposalError::KeysPathNotMultikey { .. })
+            ),
+            "the foreign value rejects: {why:?}"
+        );
+        // one string value at /keys/ rejects the same way
+        let wire = hand_ops_wire(
+            Version::CURRENT.as_u64(),
+            &[crate::Op::Update(
+                Key::try_from(String::from("/keys/secret")).expect("the path builds"),
+                crate::Value::Str(String::from("a note")),
+            )],
+            &[],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the string publication rejects");
+        assert!(
+            matches!(
+                &why,
+                Error::Proposal(ProposalError::KeysPathNotMultikey { .. })
+            ),
+            "the string publication rejects: {why:?}"
+        );
+        // one private key under /keys/ rejects
+        let wire = hand_ops_wire(
+            Version::CURRENT.as_u64(),
+            &[crate::Op::Update(
+                Key::try_from(String::from("/keys/secret")).expect("the path builds"),
+                crate::Value::Data(Vec::from(&ml_dsa_key_of(0x44))),
+            )],
+            &[],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the private key rejects");
+        assert!(
+            matches!(
+                &why,
+                Error::Proposal(ProposalError::KeysPathPrivateKey { .. })
+            ),
+            "the private key rejects: {why:?}"
+        );
+        // one key of no signing suite under /keys/ rejects: the plain
+        // X25519 key outside the `pqc` profile, whose key view the
+        // profile cuts, and the ML-KEM768 key in the `pqc` profile
+        #[cfg(not(feature = "pqc"))]
+        let kem = multi_key::Builder::new(Codec::X25519Priv)
+            .with_key_bytes(&[0x55; 32])
+            .try_build()
+            .expect("the X25519 key mints");
+        #[cfg(feature = "pqc")]
+        let kem = multi_key::Builder::new(Codec::Mlkem768Priv)
+            .with_key_bytes(&[0x55; 64])
+            .try_build()
+            .expect("the ML-KEM key mints");
+        let wire = hand_ops_wire(
+            Version::CURRENT.as_u64(),
+            &[crate::Op::Update(
+                Key::try_from(String::from("/keys/secret")).expect("the path builds"),
+                crate::Value::Data(public_frame_of(&kem)),
+            )],
+            &[],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the non-signing key rejects");
+        assert!(
+            matches!(
+                &why,
+                Error::Proposal(ProposalError::KeysPathNotSigningKey { .. })
+            ),
+            "the non-signing key rejects: {why:?}"
+        );
+        // a delete under /keys/ rejects, and a delete elsewhere decodes
+        let wire = hand_ops_wire(
+            Version::CURRENT.as_u64(),
+            &[crate::Op::Delete(
+                Key::try_from(String::from("/keys/old")).expect("the path builds"),
+            )],
+            &[],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the key delete rejects");
+        assert!(
+            matches!(&why, Error::Proposal(ProposalError::KeysPathDelete { .. })),
+            "the key delete rejects: {why:?}"
+        );
     }
 }

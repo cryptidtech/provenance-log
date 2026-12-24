@@ -23,16 +23,17 @@ use common::{
     flip_sign_message_byte, genesis_prover_twin, links_of, merkle_lamport_vlad_key, next_seqno,
     public_bytes, push,
 };
+use multi_cid::Cid;
 use multi_codec::Codec;
 use multi_key::{Builder as MultikeyBuilder, Multikey};
 use multi_proof::PublicValue;
-use multi_trait::EncodeInto as _;
+use multi_trait::{EncodeInto as _, TryDecodeFrom as _};
 use multi_vlad::Builder as VladBuilder;
 use provenance_log::engine::LockInstruction;
 use provenance_log::entry::{BuildInputs, Builder as EntryBuilder};
-use provenance_log::error::{EntryError, Error as PlogError, ProposalError};
+use provenance_log::error::{EntryError, Error as PlogError, LogError, ProposalError};
 use provenance_log::genesis::Genesis;
-use provenance_log::lock::LockBinding;
+use provenance_log::lock::{LockBinding, ProofName};
 use provenance_log::log::Builder as LogBuilder;
 use provenance_log::pairs::{Kvp, OneTimePairs};
 use provenance_log::proof::{Multiproof, Purpose};
@@ -248,6 +249,183 @@ fn primary_rotation_entry(genesis: &Genesis) -> Entry {
         .with_ops(&ops)
         .try_build(&committed, &proposed, &builder, &inputs)
         .expect("the primary entry builds")
+}
+
+/// one primary-rotating step of the chained ceremony tier
+///
+/// The step builds one entry over the log's next sequence number and
+/// links, whose op rotates the standing primary key through its
+/// possession proof, and whose entry proof the caller's key signs. The
+/// possession sign leaves the successor state of the fresh key, which
+/// the step captures, so the next step's entry proof rides the leaf
+/// state the possession consumed.
+///
+/// # Panics
+///
+/// Panics when a well formed step rejects: the suite treats the
+/// primary flow as sound.
+#[must_use]
+fn chained_primary_rotation(
+    log: &Log,
+    genesis: &Genesis,
+    committed: &Kvp,
+    authorizer: &Multikey,
+) -> (Entry, Kvp, Multikey) {
+    use std::sync::{Arc, Mutex};
+
+    let fresh = merkle_lamport_vlad_key();
+    let fresh_public = public_bytes(&fresh);
+    let ops = vec![data_op(PRIMARY_PATH, &fresh_public)];
+    let mut proposed = committed.clone();
+    for op in &ops {
+        proposed
+            .apply_op(op)
+            .unwrap_or_else(|why| panic!("the chained rotation op applies: {why}"));
+    }
+    let bindings = genesis.genesis_entry.locks().to_vec();
+    let governing = bindings.clone();
+    let seqno = next_seqno(log);
+    let (prev, lipmaa) = links_of(log, seqno);
+    let next: Arc<Mutex<Option<Multikey>>> = Arc::new(Mutex::new(None));
+    let handle_public = fresh_public.clone();
+    let slot = Arc::clone(&next);
+    let builder = PlogProvider::new(Purpose::EventAuthorization, vec![authorizer.clone(), fresh])
+        .persist_with(move |successor: &Multikey| {
+            if public_bytes(successor) == handle_public {
+                slot.lock()
+                    .expect("the successor slot locks")
+                    .replace(successor.clone());
+            }
+        });
+    let inputs = BuildInputs {
+        bindings,
+        governing,
+        op_signers: vec![Some(fresh_public)],
+        change_signers: BTreeMap::new(),
+        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: public_bytes(authorizer),
+        entry_proof: None,
+        genesis: false,
+    };
+    let entry = EntryBuilder::new()
+        .with_vlad(&genesis.vlad)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&ops)
+        .try_build(committed, &proposed, &builder, &inputs)
+        .unwrap_or_else(|why| panic!("the chained rotation entry builds: {why}"));
+    let successor = next
+        .lock()
+        .expect("the successor slot locks")
+        .take()
+        .unwrap_or_else(|| panic!("the possession leaves a successor"));
+    (entry, proposed, successor)
+}
+
+/// the recovery entry the guardians stage over fixed links
+///
+/// The first pass runs the whole prover order over a throwaway
+/// authorization signer, whose sign call the recorder files with the
+/// challenge the authorization run squeezed. The guardians sign the
+/// threshold shares over the recorded challenge, and the second pass
+/// stages the combined bytes as the entry proof, whose possession runs
+/// sign byte-identical proofs over the fresh keys' unspent states.
+///
+/// # Panics
+///
+/// Panics when a well formed step rejects: the suite treats the
+/// recovery flow as sound.
+#[must_use]
+fn guardian_replacement_entry(
+    genesis: &Genesis,
+    committed: &Kvp,
+    bindings: Vec<LockBinding>,
+    seqno: SeqNo,
+    prev: &Cid,
+    lipmaa: &Cid,
+) -> Entry {
+    let fresh_primary = merkle_lamport_vlad_key();
+    let fresh_recovery = merkle_lamport_vlad_key();
+    let fresh_primary_public = public_bytes(&fresh_primary);
+    let fresh_recovery_public = public_bytes(&fresh_recovery);
+    let ops = vec![
+        data_op(PRIMARY_PATH, &fresh_primary_public),
+        data_op(RECOVERY_PATH, &fresh_recovery_public),
+    ];
+    let mut proposed = committed.clone();
+    for op in &ops {
+        proposed
+            .apply_op(op)
+            .unwrap_or_else(|why| panic!("the replacement op applies: {why}"));
+    }
+    let governing = bindings.clone();
+    let throwaway = merkle_lamport_vlad_key();
+    let throwaway_public = public_bytes(&throwaway);
+    let recorder = ChallengeRecorder::new(
+        PlogProvider::new(
+            Purpose::EventAuthorization,
+            vec![throwaway, fresh_primary.clone(), fresh_recovery.clone()],
+        )
+        .persist_with(|_successor: &Multikey| {}),
+    );
+    let inputs = BuildInputs {
+        bindings: bindings.clone(),
+        governing: governing.clone(),
+        op_signers: vec![
+            Some(fresh_primary_public.clone()),
+            Some(fresh_recovery_public.clone()),
+        ],
+        change_signers: BTreeMap::new(),
+        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: throwaway_public.clone(),
+        entry_proof: None,
+        genesis: false,
+    };
+    EntryBuilder::new()
+        .with_vlad(&genesis.vlad)
+        .with_prev(prev)
+        .with_lipmaa(lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&ops)
+        .try_build(committed, &proposed, &recorder, &inputs)
+        .expect("the first pass builds");
+    let challenge = {
+        let map = recorder.challenges.lock().expect("the challenge map locks");
+        assert_eq!(map.len(), 1, "the first pass serves one sign call: {map:?}");
+        map.get(&throwaway_public)
+            .cloned()
+            .expect("the throwaway handle keys the challenge")
+    };
+    let combined = common::guardian_combined_shares(
+        &genesis.recovery_shares,
+        2,
+        &published_bytes(committed, RECOVERY_PATH),
+        &challenge,
+    );
+    let pass_two_provider = PlogProvider::new(
+        Purpose::EventAuthorization,
+        vec![fresh_primary, fresh_recovery],
+    )
+    .persist_with(|_successor: &Multikey| {});
+    let inputs = BuildInputs {
+        bindings,
+        governing,
+        op_signers: vec![Some(fresh_primary_public), Some(fresh_recovery_public)],
+        change_signers: BTreeMap::new(),
+        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: throwaway_public,
+        entry_proof: Some(Vec::from(&combined)),
+        genesis: false,
+    };
+    EntryBuilder::new()
+        .with_vlad(&genesis.vlad)
+        .with_prev(prev)
+        .with_lipmaa(lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&ops)
+        .try_build(committed, &proposed, &pass_two_provider, &inputs)
+        .expect("the second pass builds")
 }
 
 #[test]
@@ -609,5 +787,431 @@ fn the_genesis_entry_appends_to_an_empty_log() {
         counts,
         Vec::from([(0_u64, 0_u32)]),
         "the genesis run reports count zero",
+    );
+}
+
+#[test]
+fn a_primary_authorized_entry_without_its_rotation_rejects() {
+    let genesis = ceremony();
+    let mut log = genesis.log.clone();
+    let committed = committed_state(&genesis.genesis_entry);
+    // one plain note op, whose target the standing key-publication
+    // binding does not govern: the ceremony primary authorizes the
+    // entry, and the entry publishes no update of the primary path
+    let ops = vec![data_op("/notes/ride", b"the plain ride")];
+    let mut proposed = committed.clone();
+    for op in &ops {
+        proposed
+            .apply_op(op)
+            .unwrap_or_else(|why| panic!("the plain ride op applies: {why}"));
+    }
+    let bindings = genesis.genesis_entry.locks().to_vec();
+    let seqno = next_seqno(&genesis.log);
+    let (prev, lipmaa) = links_of(&genesis.log, seqno);
+    let builder = PlogProvider::new(
+        Purpose::EventAuthorization,
+        vec![genesis.primary_key.clone()],
+    )
+    .persist_with(|_successor: &Multikey| {});
+    let inputs = BuildInputs {
+        bindings: bindings.clone(),
+        governing: bindings,
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
+        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: public_bytes(&genesis.primary_key),
+        entry_proof: None,
+        genesis: false,
+    };
+    let entry = EntryBuilder::new()
+        .with_vlad(&genesis.vlad)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&ops)
+        .try_build(&committed, &proposed, &builder, &inputs)
+        .expect("the plain primary entry builds");
+    let rejected = log.try_append(&entry);
+    assert!(
+        matches!(
+            &rejected,
+            Err(PlogError::Log(LogError::PrimaryWithoutRotation { .. }))
+        ),
+        "the ceremony primary's pass publishes no rotation and rejects: {rejected:?}",
+    );
+    assert_eq!(log.entries.len(), 1, "the rejected entry leaves the log");
+}
+
+#[test]
+fn three_primary_rotations_chain_over_the_ceremony_tier() {
+    let genesis = ceremony();
+    let mut log = genesis.log.clone();
+    let mut committed = committed_state(&genesis.genesis_entry);
+    // round one authorizes with the ceremony primary of the genesis;
+    // each later round authorizes with the key the last round published,
+    // whose possession successor carries the leaf state the entry proof
+    // rides
+    let mut authorizer = genesis.primary_key.clone();
+    for round in 0..3 {
+        let (entry, proposed, successor) =
+            chained_primary_rotation(&log, &genesis, &committed, &authorizer);
+        log.try_append(&entry)
+            .unwrap_or_else(|why| panic!("the entry of round {round} appends: {why}"));
+        committed = proposed;
+        authorizer = successor;
+    }
+    let counts = pass_counts(&log);
+    assert_eq!(
+        counts,
+        Vec::from([(0_u64, 0_u32), (1, 1), (2, 1), (3, 1)]),
+        "the three chained primary passes report their runs",
+    );
+}
+
+#[test]
+fn the_recovery_tier_replaces_the_forged_primary_entry() {
+    let genesis = ceremony();
+    let mut log = genesis.log.clone();
+    let committed = committed_state(&genesis.genesis_entry);
+    let bindings = genesis.genesis_entry.locks().to_vec();
+    let seqno = next_seqno(&genesis.log);
+    // the links the forged entry and the replacement share, which the
+    // log's genesis head fixes ahead of the forged append
+    let (prev, lipmaa) = links_of(&genesis.log, seqno);
+
+    // the forged seqno-one entry: the ceremony primary signs the
+    // primary-rotating shape the single-use rule holds its passes to,
+    // so the append lands the entry the site did not stage
+    let forged = primary_rotation_entry(&genesis);
+    log.try_append(&forged)
+        .unwrap_or_else(|why| panic!("the forged entry appends: {why}"));
+
+    // the replacement the guardians stage over the same links: the
+    // threshold pass rotates both standing keys
+    let replacement =
+        guardian_replacement_entry(&genesis, &committed, bindings, seqno, &prev, &lipmaa);
+    // the recovery pass of the replacement wins the rung over the
+    // primary pass of the forged entry, whose check count runs higher
+    let replaced = log
+        .try_replace(&replacement)
+        .unwrap_or_else(|why| panic!("the replace runs: {why}"));
+    assert!(replaced, "the recovery entry wins the rung and lands");
+    assert_eq!(
+        log.head,
+        *replacement.address(),
+        "the replacement takes the head",
+    );
+    assert!(
+        log.entries
+            .iter()
+            .all(|(_, entry)| *entry.address() != *forged.address()),
+        "the forged entry leaves the log",
+    );
+    let counts = pass_counts(&log);
+    assert_eq!(
+        counts,
+        Vec::from([(0_u64, 0_u32), (1, 0)]),
+        "the replacement's recovery pass reports count zero",
+    );
+}
+
+/// the publication entry of one new signing key over the ceremony tier
+///
+/// The entry rotates the standing primary key, the publication the
+/// single-use rule holds every primary-authorized entry to, and it
+/// publishes the new key at a fresh path under `/keys/`, whose op rides
+/// the possession proof of the published key through the standing
+/// key-publication lock, and whose entry proof the standing primary
+/// signs. The build produces the entry, and the caller commits it.
+///
+/// # Panics
+///
+/// Panics when a well formed step rejects: the suite treats the
+/// publication flow as sound.
+#[must_use]
+fn primary_publication_entry(genesis: &Genesis, committed: &Kvp) -> (Entry, Vec<u8>, Vec<u8>) {
+    // the new key, and the rotated standing primary key
+    let fresh_key = merkle_lamport_vlad_key();
+    let fresh_public = public_bytes(&fresh_key);
+    let rotated = merkle_lamport_vlad_key();
+    let rotated_public = public_bytes(&rotated);
+    let ops = vec![
+        data_op("/keys/secondary", &fresh_public),
+        data_op(PRIMARY_PATH, &rotated_public),
+    ];
+    let mut proposed = committed.clone();
+    for op in &ops {
+        proposed
+            .apply_op(op)
+            .unwrap_or_else(|why| panic!("the publication op applies: {why}"));
+    }
+    let bindings = genesis.genesis_entry.locks().to_vec();
+    let seqno = next_seqno(&genesis.log);
+    let (prev, lipmaa) = links_of(&genesis.log, seqno);
+    let builder = PlogProvider::new(
+        Purpose::EventAuthorization,
+        vec![genesis.primary_key.clone(), fresh_key, rotated],
+    )
+    .persist_with(|_successor: &Multikey| {});
+    let inputs = BuildInputs {
+        bindings: bindings.clone(),
+        governing: bindings,
+        op_signers: vec![Some(fresh_public.clone()), Some(rotated_public.clone())],
+        change_signers: BTreeMap::new(),
+        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: public_bytes(&genesis.primary_key),
+        entry_proof: None,
+        genesis: false,
+    };
+    let entry = EntryBuilder::new()
+        .with_vlad(&genesis.vlad)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&ops)
+        .try_build(committed, &proposed, &builder, &inputs)
+        .expect("the publication entry builds");
+    (entry, fresh_public, rotated_public)
+}
+
+#[test]
+fn the_new_signing_key_publishes_through_the_keys_lock() {
+    let genesis = ceremony();
+    let mut log = genesis.log.clone();
+    let committed = committed_state(&genesis.genesis_entry);
+    let (entry, fresh_public, rotated_public) = primary_publication_entry(&genesis, &committed);
+    // the publication appends the entry the genesis accepts, and the
+    // pass carries the possession proofs beside the entry signature
+    log.try_append(&entry).unwrap_or_else(|why| {
+        panic!("the publication entry appends after the genesis accepts: {why}")
+    });
+    assert_eq!(pass_counts(&log).len(), 2, "the pass covers both entries");
+    assert!(
+        first_rejection(&log).is_none(),
+        "the pass carries no rejection",
+    );
+    // the possession runs of the published keys name their proofs at
+    // the ops
+    let runs = entry
+        .proof_names()
+        .filter(|name| name.op_index().is_some())
+        .count();
+    assert_eq!(runs, 2, "the two key publications carry their proofs");
+    // the entry proof decodes as the multisig the standing signature
+    // check consumes
+    entry
+        .proof_multisig(&ProofName::entry())
+        .expect("the entry proof decodes")
+        .expect("the entry carries its proof");
+    // the published keys carry the multikey frame, through the typed
+    // accessor of the keys
+    let mut committed = committed;
+    for op in entry.ops() {
+        committed.apply_op(op).expect("the publication commits");
+    }
+    let published = published_bytes(&committed, "/keys/secondary");
+    assert_eq!(published, fresh_public, "the key publishes its bytes");
+    let decoded = Value::Data(published)
+        .as_multikey()
+        .expect("the published key carries the frame")
+        .expect("the key carries");
+    assert_eq!(Vec::<u8>::from(&decoded), fresh_public);
+    let decoded = Value::Data(published_bytes(&committed, PRIMARY_PATH))
+        .as_multikey()
+        .expect("the rotated key carries the frame")
+        .expect("the key carries");
+    assert_eq!(Vec::<u8>::from(&decoded), rotated_public);
+}
+
+#[test]
+fn the_swapped_root_binding_rejects_at_the_fresh_build() {
+    let genesis = ceremony();
+    // the foreign root: one genesis-shape lock over a slot key no VLAD
+    // commit carries, whose purpose and grant the binding rules accept
+    let foreign_root =
+        genesis_lock(&public_bytes(&merkle_lamport_vlad_key())).expect("the foreign root builds");
+    // the readable form of the genesis entry, whose root binding the
+    // test swaps: the re-decode re-seals the entry with the address of
+    // its own tampered wire
+    let mut json =
+        serde_json::to_value(&genesis.genesis_entry).expect("the genesis entry serializes");
+    let locks = json
+        .get_mut("locks")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("the locks array rides");
+    let root = locks.first_mut().expect("the genesis binds the root");
+    assert_eq!(
+        root.get("path").and_then(serde_json::Value::as_str),
+        Some("/"),
+        "the root binding rides the root path",
+    );
+    *root
+        .get_mut("container")
+        .expect("the binding carries the container") =
+        serde_json::to_value(&foreign_root).expect("the foreign root serializes");
+    let tampered: Entry = serde_json::from_value(json).expect("the swapped entry decodes");
+    // the fresh build over the decoded entry rejects at the resolve of
+    // the genesis entry
+    let log = LogBuilder::new()
+        .with_vlad(&genesis.vlad)
+        .append_entry(&tampered)
+        .try_build()
+        .expect("the fresh log builds");
+    let why = first_rejection(&log).expect("the swapped root rejects");
+    assert!(
+        matches!(
+            &why,
+            PlogError::Proposal(ProposalError::RootNotEntryAuthorizationLock)
+        ),
+        "the swapped root rejects with its own error: {why:?}",
+    );
+}
+
+#[test]
+fn the_foreign_entry_proof_rejects_at_the_decode_and_the_other_names_stay_raw() {
+    let genesis = ceremony();
+    // the genesis entry, whose entry proof the genesis lock's signature
+    // check consumes: its foreign form rejects at the typed decode of
+    // the wire and the readable forms
+    let entry = genesis.genesis_entry;
+    let foreign_bytes: &[u8] = b"tampered proof bytes";
+    let foreign = multi_base::encode(multi_base::Base::Base58Btc, foreign_bytes);
+    // the readable form carries the entry proof, whose swap to the
+    // foreign bytes rejects at the typed decode of the reading
+    let mut json = serde_json::to_value(&entry).expect("the genesis entry serializes");
+    let proofs = json
+        .get_mut("proofs")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("the proofs map rides");
+    proofs
+        .insert(
+            String::from("entry"),
+            serde_json::Value::String(foreign.clone()),
+        )
+        .expect("the entry proof rides");
+    let why = serde_json::from_value::<Entry>(json).expect_err("the foreign entry proof rejects");
+    assert!(
+        why.to_string().contains("multisig"),
+        "the foreign entry proof rejects at its typed decode: {why}",
+    );
+    // the proof at the possession name keeps the raw form: the swap to
+    // the foreign bytes decodes, because the typed ingest types the
+    // entry name alone
+    let other = entry
+        .proof_names()
+        .find(|name| name.op_index().is_some())
+        .cloned()
+        .expect("the possession proof rides");
+    let mut json = serde_json::to_value(&entry).expect("the genesis entry serializes");
+    let proofs = json
+        .get_mut("proofs")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("the proofs map rides");
+    proofs
+        .insert(
+            String::from(other.as_str()),
+            serde_json::Value::String(foreign),
+        )
+        .expect("the possession proof rides");
+    let swapped: Entry =
+        serde_json::from_value(json).expect("the foreign possession proof keeps its raw form");
+    assert_eq!(swapped.proof(&other), Some(foreign_bytes));
+    // the wire form rejects the same swap: the entry proof the wire
+    // carries rejects at the typed decode, and the possession proof
+    // keeps the raw form there too
+    let base = entry.encode_without_proof(Some(&ProofName::entry()));
+    // the without form carries the possession proofs alone, whose count
+    // the test raises for the foreign entry proof the test inserts
+    // ahead of them, whose position keeps the ascending name order
+    let count_at = entry.encode_body().len();
+    let raised = base[count_at] + 1;
+    let mut wire = Vec::with_capacity(base.len() + 24);
+    let (head, rest_part) = base.split_at(count_at + 1);
+    wire.extend_from_slice(head);
+    *wire.last_mut().expect("the count rides") = raised;
+    let name_len =
+        u64::try_from(ProofName::entry().as_str().len()).expect("the name fits the wire");
+    wire.extend(name_len.encode_into());
+    wire.extend_from_slice(ProofName::entry().as_str().as_bytes());
+    let foreign_len = u64::try_from(foreign_bytes.len()).expect("the proof fits the wire");
+    wire.extend(foreign_len.encode_into());
+    wire.extend_from_slice(foreign_bytes);
+    wire.extend_from_slice(rest_part);
+    let why = Entry::try_decode_from(&wire[..]).expect_err("the foreign entry proof rejects");
+    let PlogError::Entry(EntryError::ProofNotMultisig { name }) = why else {
+        panic!("the foreign entry proof rejects with its own error: {why:?}");
+    };
+    assert_eq!(name, "entry");
+    let sound = entry.encode_canonical();
+    let (_, rest) = Entry::try_decode_from(&sound[..]).expect("the sound wire decodes");
+    assert_eq!(rest.len(), 0);
+}
+
+#[test]
+fn the_foreign_key_value_rejects_at_the_readable_decode() {
+    let genesis = ceremony();
+    let committed = committed_state(&genesis.genesis_entry);
+    let (entry, fresh_public, _rotated_public) = primary_publication_entry(&genesis, &committed);
+    // the untouched readable form decodes, whose updates carry the
+    // public keys and the possession runs carry their proofs
+    let json = serde_json::to_value(&entry).expect("the publication entry serializes");
+    let round: Entry = serde_json::from_value(json.clone()).expect("the readable form decodes");
+    assert_eq!(
+        Vec::<u8>::from(
+            &round
+                .ops()
+                .first()
+                .and_then(|op| op.value())
+                .and_then(|value| value.as_multikey().expect("the publication carries"))
+                .expect("the published key carries")
+        ),
+        fresh_public,
+    );
+    // the update under /keys/ whose byte string decodes to no multikey
+    // rejects at the typed decode of the reading
+    let garbage = [0xde_u8, 0xad];
+    let encoded = multi_base::encode(multi_base::Base::Base58Btc, garbage);
+    let mut json = json;
+    let ops = json
+        .get_mut("ops")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("the ops array rides");
+    let op = ops.first_mut().expect("the publication op rides");
+    let body = op.get_mut("Update").expect("the update op rides");
+    *body.get_mut("value").expect("the update value rides") =
+        serde_json::json!({ "Data": encoded });
+    let why = serde_json::from_value::<Entry>(json).expect_err("the garbage publication rejects");
+    assert!(
+        why.to_string()
+            .contains("carries a value that is no public multikey"),
+        "the garbage publication rejects: {why}",
+    );
+    // the key frame at a path outside /keys/ rejects the same way
+    let mut json = serde_json::to_value(&entry).expect("the publication entry serializes");
+    let ops = json
+        .get_mut("ops")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("the ops array rides");
+    let op = &mut ops[1];
+    let body = op.get_mut("Update").expect("the rotation op rides");
+    *body.get_mut("path").expect("the path rides") =
+        serde_json::Value::String(String::from("/notes/note"));
+    let why = serde_json::from_value::<Entry>(json).expect_err("the outside publication rejects");
+    assert!(
+        why.to_string().contains("sits outside the /keys/ prefix"),
+        "the outside publication rejects: {why}",
+    );
+    // a delete under /keys/ rejects the same way
+    let mut json = serde_json::to_value(&entry).expect("the publication entry serializes");
+    let ops = json
+        .get_mut("ops")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("the ops array rides");
+    *ops.first_mut().expect("the publication op rides") =
+        serde_json::json!({ "Delete": { "path": "/keys/old" } });
+    let why = serde_json::from_value::<Entry>(json).expect_err("the key delete rejects");
+    assert!(
+        why.to_string().contains("rejects on the keys rule"),
+        "the key delete rejects: {why}",
     );
 }

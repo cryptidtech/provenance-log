@@ -154,7 +154,11 @@ impl CryptoProvider for FixtureProvider {
             .sign(context, challenge, key_handle)
             .map_err(Self::Error::from)?;
         if self.sign_tamper {
-            signature[0] ^= 0x01;
+            // the flip rides one payload byte, so the frame keeps its
+            // multiformats framing and the corrupted signature rejects
+            // at the signature check
+            let last = signature.len() - 1;
+            signature[last] ^= 0x01;
         }
         Ok(signature)
     }

@@ -20,7 +20,7 @@ use crate::types::{SeqNo, Version};
 use crate::{key::Key, lock::LockBinding};
 use multi_cid::Cid;
 use multi_codec::Codec;
-use multi_trait::{EncodeIntoBuffer, TryDecodeFrom};
+use multi_trait::{EncodeIntoBuffer, Null as _, TryDecodeFrom};
 use multi_util::Varbytes;
 use multi_vlad::Vlad;
 use std::collections::BTreeMap;
@@ -128,6 +128,10 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
         ops.push(op);
         ptr = rest;
     }
+    // the typed ingest: the keys rule of the staged operations holds
+    // the op values to the key store rules at the decode, where the
+    // entry carries the operations alone
+    crate::serde::check_keys_ingest(&ops)?;
     // decode the number of lock bindings and the bindings, in
     // ascending path order
     let (num_locks, rest) = u64::try_decode_from(ptr)?;
@@ -201,6 +205,24 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
         }
         proofs.insert(name, proof_bytes);
         ptr = rest;
+    }
+    // the typed ingest: the proof that a signature check consumes is a
+    // multisig. The genesis entry runs the entry proof through the
+    // signature check of its genesis lock, so the value at the entry
+    // name decodes as a multisig. Every other entry keeps the proof
+    // form the op that reads it consumes: a raw preimage proof, a
+    // sealed decapsulation proof, and the MPCitH forms stay untyped,
+    // because the ops that read them consume those forms, and a
+    // non-genesis entry proof rejects at the replay's signature check.
+    if seqno == SeqNo::FIRST
+        && prev.is_null()
+        && let Some(entry_proof) = proofs.get(&ProofName::entry())
+        && crate::serde::decode_proof_multisig(entry_proof).is_err()
+    {
+        return Err(EntryError::ProofNotMultisig {
+            name: crate::entry::ENTRY_PROOF_NAME.to_owned(),
+        }
+        .into());
     }
     // digest the complete consumed span into the entry address, so
     // the staged entry seals to the address of its own wire

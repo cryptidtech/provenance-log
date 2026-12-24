@@ -235,6 +235,29 @@ impl Value {
     pub(crate) fn frame(&self) -> Vec<u8> {
         value_frame(self)
     }
+
+    /// the multikey of the value, when the value carries one
+    ///
+    /// The typed accessor of [the keys rule
+    /// ingest](crate::serde): the value a publication carries under
+    /// `/keys/` is the data value whose payload one multiformats
+    /// multikey frame carries, so the caller that reads a published key
+    /// names the accessor. The nil value and the string value carry no
+    /// key, so the accessor reports none for them, like the keys rule
+    /// reads every value outside the data form as no published key.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`ValueError::NotMultikey`] when the payload of the data
+    /// value decodes to no multikey.
+    pub fn as_multikey(&self) -> Result<Option<multi_key::Multikey>, Error> {
+        match self {
+            Self::Nil | Self::Str(_) => Ok(None),
+            Self::Data(bytes) => crate::serde::decode_multikey(bytes)
+                .map(Some)
+                .map_err(|_| ValueError::NotMultikey.into()),
+        }
+    }
 }
 
 impl EncodeIntoBuffer for Value {
@@ -271,5 +294,52 @@ impl fmt::Debug for Value {
             Self::Str(s) => write!(f, "{:?} - \"{}\"", id, s),
             Self::Data(b) => write!(f, "{:?} - {:x?}", id, b.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Value, ValueError};
+    use crate::Error;
+    use multi_codec::Codec;
+
+    /// one fixed ML-DSA signature key, over the seed byte
+    fn ml_dsa_key_of(seed: u8) -> multi_key::Multikey {
+        multi_key::Builder::new(Codec::MlDsa65Priv)
+            .with_key_bytes(&[seed; 32])
+            .try_build()
+            .expect("the ML-DSA key mints")
+    }
+
+    #[test]
+    fn test_as_multikey_reports_the_data_frames_alone() {
+        // the data value whose payload one multikey frame carries
+        // decodes to the frame's own key
+        let frame = Vec::<u8>::from(&ml_dsa_key_of(0x21));
+        let published = Value::Data(frame.clone());
+        let decoded = published
+            .as_multikey()
+            .expect("the published key frame decodes")
+            .expect("the key carries");
+        assert_eq!(Vec::<u8>::from(&decoded), frame);
+        // the nil value and the string value carry no key
+        assert_eq!(Value::Nil.as_multikey().expect("the nil carries"), None);
+        assert_eq!(
+            Value::Str("a note".to_owned())
+                .as_multikey()
+                .expect("the string carries"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_as_multikey_rejects_the_foreign_payload() {
+        let why = Value::Data(Vec::from([0xde, 0xad]))
+            .as_multikey()
+            .expect_err("the foreign payload rejects");
+        assert!(
+            matches!(why, Error::Value(ValueError::NotMultikey)),
+            "the foreign payload rejects: {why:?}"
+        );
     }
 }

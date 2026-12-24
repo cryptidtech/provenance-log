@@ -13,6 +13,8 @@
 
 pub mod multiformats;
 
+use multi_util::CodecInfo as _;
+
 #[cfg(feature = "serde")]
 mod de;
 
@@ -87,4 +89,121 @@ pub(crate) fn decode_multibase<E: serde::de::Error>(encoded: &str) -> Result<Vec
 /// Reports the key error of the frame decode.
 pub(crate) fn decode_multikey(bytes: &[u8]) -> Result<multi_key::Multikey, multi_key::Error> {
     multi_key::Multikey::try_from(bytes)
+}
+
+/// the decoded multisig of one proof value that a signature check consumes
+///
+/// The typed ingest holds the proof values that a signature check
+/// consumes to the `Multisig` form, and the decode mirrors [the provider
+/// decode](crate::provider::signature::decode_multisig) byte for byte:
+/// the multisig decodes completely, its framing carries no trailing
+/// bytes, and the decoded object re-encodes to exactly the input bytes.
+/// The ingest carries the same checks, because the serde forms assemble
+/// ahead of every provider run, and the rule of the ingest and the rule
+/// of the provider stay one rule.
+///
+/// # Errors
+///
+/// Reports the framing rejection of the decode: the sigil frame, the
+/// trailing octets, and the non-canonical re-encoding.
+pub(crate) fn decode_proof_multisig(bytes: &[u8]) -> Result<multi_sig::Multisig, multi_sig::Error> {
+    let (ms, rest) = <multi_sig::Multisig as multi_trait::TryDecodeFrom>::try_decode_from(bytes)?;
+    if !rest.is_empty() {
+        return Err(multi_util::Error::TrailingData {
+            consumed: bytes.len() - rest.len(),
+            remaining: rest.len(),
+        }
+        .into());
+    }
+    if Vec::<u8>::from(&ms) != bytes {
+        return Err(multi_util::Error::custom(
+            "the multisig framing carries the non-canonical encoding",
+        )
+        .into());
+    }
+    Ok(ms)
+}
+
+/// the keys-rule ingest of the staged operations, governing-free
+///
+/// The typed ingest of [the keys rule](crate::proposal::check_keys_rule)
+/// holds the op value rules at the decode, where the entry carries the
+/// staged operations alone: an update whose value decodes as a
+/// `Multikey` puts the key under the `/keys/` prefix, an update under
+/// the prefix carries one public `Multikey` value whose codec names a
+/// signing key, and a delete under the prefix rejects. The rule stays
+/// governing-free: the governance of the publication rides the keys
+/// rule of the build and the verify, which the decode does not repeat.
+/// The prefix, codec name, and frame checks mirror the rule byte for
+/// byte, so the ingest and the rule stay one rule.
+///
+/// # Errors
+///
+/// Reports the delete rejection, the non-multikey rejection, the
+/// private-key rejection, the non-signing-key rejection, and the
+/// outside-prefix rejection: the [`ProposalError`] variants
+/// [`KeysPathDelete`](crate::error::ProposalError::KeysPathDelete),
+/// [`KeysPathNotMultikey`](crate::error::ProposalError::KeysPathNotMultikey),
+/// [`KeysPathPrivateKey`](crate::error::ProposalError::KeysPathPrivateKey),
+/// [`KeysPathNotSigningKey`](crate::error::ProposalError::KeysPathNotSigningKey),
+/// and
+/// [`MultikeyOutsideKeysPath`](crate::error::ProposalError::MultikeyOutsideKeysPath).
+pub(crate) fn check_keys_ingest(ops: &[crate::Op]) -> Result<(), crate::Error> {
+    for op in ops {
+        let (path, value) = match op {
+            crate::Op::Update(path, value) => (path, value),
+            // a delete under /keys/ rejects on the rule: the key store
+            // carries publications alone
+            crate::Op::Delete(path) => {
+                if path.as_str().starts_with("/keys/") {
+                    return Err(crate::error::ProposalError::KeysPathDelete {
+                        path: path.to_string(),
+                    }
+                    .into());
+                }
+                continue;
+            }
+        };
+        let crate::Value::Data(blob) = value else {
+            if path.as_str().starts_with("/keys/") {
+                return Err(crate::error::ProposalError::KeysPathNotMultikey {
+                    path: path.to_string(),
+                }
+                .into());
+            }
+            continue;
+        };
+        let Ok(key) = decode_multikey(blob.as_slice()) else {
+            if path.as_str().starts_with("/keys/") {
+                return Err(crate::error::ProposalError::KeysPathNotMultikey {
+                    path: path.to_string(),
+                }
+                .into());
+            }
+            continue;
+        };
+        if path.as_str().starts_with("/keys/") {
+            if key.codec().as_str().contains("priv") {
+                return Err(crate::error::ProposalError::KeysPathPrivateKey {
+                    path: path.to_string(),
+                }
+                .into());
+            }
+            if crate::provider::signing_codec_for_public_key(key.codec()).is_none() {
+                return Err(crate::error::ProposalError::KeysPathNotSigningKey {
+                    path: path.to_string(),
+                    codec: key.codec(),
+                }
+                .into());
+            }
+        } else {
+            // any multikey value, private or public, sits under /keys/,
+            // where the keys rule governs it
+            return Err(crate::error::ProposalError::MultikeyOutsideKeysPath {
+                path: path.to_string(),
+            }
+            .into());
+        }
+    }
+    Ok(())
 }
