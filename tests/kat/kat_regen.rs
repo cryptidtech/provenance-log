@@ -7,9 +7,9 @@
 //! on any constant the current code computes differently, and the run
 //! reads the pinned values, so the formatter may rewrap the long
 //! constant lines in place. A run with `PLOG_KAT_REGEN=1` rewrites each
-//! moved span body its own mode and feature set binds, so a deliberate
-//! change is one command plus a reviewed diff, and the spans of the
-//! other modes stay untouched.
+//! moved span body its own feature set binds, so a deliberate change is
+//! one command plus a reviewed diff, and the spans of the other sets
+//! stay untouched.
 
 #[path = "signature.rs"]
 mod signature;
@@ -20,15 +20,22 @@ mod scheme_suite;
 #[path = "transcript.rs"]
 mod transcript;
 
-#[cfg(feature = "compat")]
+#[cfg(all(feature = "compat", not(feature = "pqc")))]
 #[path = "xeddsa_kat.rs"]
 mod xeddsa_kat;
 
 /// the known-answer files of the suite, with their recomputed constants
 ///
-/// The regeneration never runs over the `pqc` profile: the pins hold
-/// the plain and `fips` build's values, and the `pqc` build recomputes
-/// its own lists, whose names the pins do not bound.
+/// The `pqc` builds pin their own names over the transcript suite
+/// alone: the codec lists re-pair under the profile, so the rebuilt
+/// constants of the codec suites would rewrite the plain and `fips`
+/// pins, whose builds the profile leaves untouched. The plain builds
+/// recompute every suite.
+#[cfg(feature = "pqc")]
+fn files() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
+    Vec::from([("tests/kat/transcript.rs", transcript::auto_constants())])
+}
+
 #[cfg(not(feature = "pqc"))]
 fn files() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
     #[allow(unused_mut)]
@@ -43,7 +50,6 @@ fn files() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
 }
 
 /// the body bytes of one marker span, and the bytes after the span end
-#[cfg(not(feature = "pqc"))]
 fn span<'a>(source: &'a str, name: &str) -> (&'a str, &'a str) {
     let begin = format!("// >>> begin auto constant {name}");
     let end = format!("// <<< end auto constant {name}");
@@ -62,7 +68,6 @@ fn span<'a>(source: &'a str, name: &str) -> (&'a str, &'a str) {
 /// The span body holds one `const` binding whose string literal is the
 /// pinned hex form, and the reader accepts the one-line and the wrapped
 /// layout of the formatter alike, so the comparison carries the value.
-#[cfg(not(feature = "pqc"))]
 fn pinned_value(span_body: &str, name: &str) -> String {
     let open = span_body
         .find('"')
@@ -78,7 +83,6 @@ fn pinned_value(span_body: &str, name: &str) -> String {
 /// The span body is the one constant the markers bracket, so the
 /// rewrite touches only its own span and every other byte of the file
 /// stays in place.
-#[cfg(not(feature = "pqc"))]
 fn rewrite(source: &str, name: &str, value: &str) -> String {
     let (span_body, rest) = span(source, name);
     let prefix_len = source.len() - span_body.len() - rest.len();
@@ -92,7 +96,6 @@ fn rewrite(source: &str, name: &str, value: &str) -> String {
 }
 
 #[test]
-#[cfg(not(feature = "pqc"))]
 fn regenerate() {
     let regen = std::env::var("PLOG_KAT_REGEN").is_ok_and(|value| value == "1");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

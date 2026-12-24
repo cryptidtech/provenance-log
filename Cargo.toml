@@ -1,6 +1,6 @@
 [package]
 name = "provenance-log"
-version = "8.0.0"
+version = "9.0.0"
 edition = "2024"
 rust-version = "1.99"
 authors = ["Dave Grantham <dwg@linuxprogrammer.org>"]
@@ -12,10 +12,10 @@ categories = ["cryptography", "data-structures"]
 license = "Apache-2.0"
 
 [features]
-# The default build carries the standard library, the serde traits, and
-# the multiformats wire form, the only wire form of this crate: the
-# serde traits always compile the multiformats bytes.
-default = ["std", "serde", "multiformats"]
+# The default build carries the standard library, the serde traits, the
+# multiformats wire form — the only wire form of this crate: the serde
+# traits always compile the multiformats bytes — and the `pqc` profile.
+default = ["std", "serde", "multiformats", "pqc"]
 # The FIPS-mode build. multi-sponge carries no fips feature and its sha3
 # and blake2 transcript features are additive, so a fips build cannot
 # switch them off: the interpreter of the log rejects every transcript
@@ -24,13 +24,16 @@ default = ["std", "serde", "multiformats"]
 # between modes, so proofs verify only in the mode they were built in.
 fips = ["multi-hash/fips"]
 # Six classic signature codecs additionally authorized for both protocol
-# purposes. Post-quantum remains the default set in every build.
+# purposes. Post-quantum remains the default set in every build. The
+# feature has no effect while the `pqc` profile is on: the compat codec
+# rows leave every provider list under the profile.
 compat = []
 # The MPC-in-the-head check through the multi-mpcith engine. The
 # MPC-in-the-head family stays optional, so the default build carries no
 # circuit engine.
 mpcith = ["dep:multi-mpcith"]
-# The post-quantum build profile. Every crate of the log runtime
+# The post-quantum build profile. The default build carries it. Every
+# crate of the log runtime
 # forwards to the `pqc` features of the multi-* stack: the multi-hash
 # XOF lengths, the multi-key and multi-sig codec views, and the
 # multi-cid, multi-vlad, multi-sponge, and multi-mpcith rows stay in the

@@ -5,6 +5,88 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [9.0.0] - 2026-12-23
+
+The verifier-only genesis release. The log reads wire version 8
+alone, the genesis lock carries the verifier-only container, and the
+combined commit of the VLAD checks against the ephemeral key of the
+canonical container through the native VLAD check. The gate rules
+evaluate in verification as well as in append, the `/keys/` path
+binds the signing-key, delete, and MPC-in-the-head decode rules, the
+rotation of the primary key joins the recovery rule, the ingest
+types every proof and key it decodes, the `pqc` profile rides the
+default build of this crate, and the multi-key split takes the
+caller's RNG.
+
+### Added
+
+- **The verifier-only VLAD.** The genesis lock builds the
+  verifier-only container of the genesis ceremony: its values are the
+  ephemeral public key, the `/proofs/entry` and `/entry` references,
+  the entry, and the sign message, and its table holds no prover
+  value. The prover twin of the ceremony stays crate-private, and the
+  published lock carries the verifier transcript alone.
+- **The native VLAD check.** The log verification reads the container
+  bytes out of the VLAD and checks the combined commit against the
+  ephemeral public key of the canonical container: every build
+  verifies the genesis VLAD over the public codec view the published
+  log carries.
+- **The standing root lock.** The genesis model loses its own root
+  container rule: the genesis lock container carries no root of its
+  own, and the root lock of the genesis entry is the standing
+  entry-authorization lock whose check the genesis proof carries.
+- **Wire version 8.** `Version::CURRENT` is 8, and 9.0.0 reads wire
+  version 8 alone.
+- **The gate rules in verification.** The key, binding-list, and
+  collection-grant rules that `append` checked evaluate at every
+  verification pass: the validate, the append replay, and the fork
+  candidates run their gate rules ahead of the container runs.
+- **The `/keys/` signing-key rule.** A `/keys/` publication whose
+  value decodes to a codec outside the signing-key set rejects, and
+  the rule runs ahead of the publication check, so the standing key
+  path never carries a non-signing key.
+- **The `/keys/` delete rule.** A `Delete` op whose path sits under
+  `/keys/` rejects: the standing key publications of a log never
+  delete.
+- **The MPC-in-the-head decode rule.** A `/keys/` lock whose value
+  carries the MPC-in-the-head check instructions fails the decode
+  outside the `mpcith` feature: a log never decodes a check key its
+  build cannot serve.
+- **The primary rotation rule.** A primary-authorized entry owes the
+  rotation it carries. When the committed `/keys/primary` is the
+  ceremony-suite key the entry replaces, the entry must publish its
+  successor under `/keys/primary`; a primary of another tier owes no
+  publication, and the genesis entry, whose authorization predates
+  the committed key, owes nothing.
+- **The typed ingest.** The ingest types every value its rules bind:
+  the op-following proof of the Multisig family carries its candidate
+  keys typed, the `/keys/` publication decodes its value as a
+  `Multikey`, the `LockAddress` rides the `Multihash` form, and a
+  fork `Candidate` carries its declared key typed.
+
+### Changed
+
+- **Breaking — the `pqc` default.** The default build of this crate
+  carries the post-quantum profile: the default `cargo test` and the
+  crates.io default build the `pqc` codec views over the 64-octet
+  digest forms. The `compat` feature has no effect while the profile
+  is on, and the classic build (`--no-default-features --features
+  std,serde,multiformats`) keeps the classic rows. A log built over
+  one profile never verifies the proofs of a log built over the
+  other: build every append-side and verify-side component over the
+  same set.
+- **The caller RNG of the split.** The threshold split runs
+  `split_with_rng` over the RNG the caller hands it, and the genesis
+  ceremony threads its randomness the same way, so a seeding call
+  site reproduces the bytes of its ceremony.
+
+### Removed
+
+- **The read of wire version 7.** 9.0.0 reads only wire version 8,
+  and the version-7 encode and decode paths leave. A version-7 log
+  does not verify in 9.0.0, and it needs a new genesis: recreate the
+  log from a fresh genesis ceremony, because no migration ships.
+
 ## [8.0.0] - 2026-12-23
 
 The post-quantum hardening release. The log reads wire version 7
