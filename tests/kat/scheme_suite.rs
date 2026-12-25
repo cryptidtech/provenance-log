@@ -32,8 +32,7 @@ const XEDDSA_CODE: &str = "13636402";
 
 #[cfg(not(feature = "pqc"))]
 // >>> begin auto constant kem_codes
-const KEM_CODES: &str =
-    "4620,4621,4660,4663,4661,4664,4662,4668,4639,4647,4648,4649,4650,4656,4657,4675,4676";
+const KEM_CODES: &str = "4620,4621,4660,4663,4661,4664,4662,4668,4639,4647,4648,4649,4650,4682,4683,4684,4656,4657,4675,4676";
 // <<< end auto constant kem_codes
 
 /// the comma-separated codec numbers of one codec list
@@ -158,9 +157,9 @@ fn the_kem_list_gates_the_encapsulation_alone() {
     // the registration count of the build's KEM list, which the profile
     // rebuilds without the four X25519 hybrid rows
     #[cfg(not(feature = "pqc"))]
-    const KEM_COUNT: usize = 17;
+    const KEM_COUNT: usize = 20;
     #[cfg(feature = "pqc")]
-    const KEM_COUNT: usize = 13;
+    const KEM_COUNT: usize = 16;
     assert_eq!(
         list("kem").len(),
         KEM_COUNT,

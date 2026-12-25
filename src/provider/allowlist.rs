@@ -144,7 +144,7 @@ pub const XEDDSA_SIGNATURE_CODECS: [Codec; 0] = [];
 /// profile leaves the list without the four X25519 hybrid rows, whose
 /// seals mix a classic key share into the encapsulation.
 #[cfg(not(feature = "pqc"))]
-pub const KEM_CODECS: [Codec; 17] = [
+pub const KEM_CODECS: [Codec; 20] = [
     Codec::Mlkem768Pub,
     Codec::Mlkem1024Pub,
     Codec::FrodoKem640AesPub,
@@ -158,6 +158,9 @@ pub const KEM_CODECS: [Codec; 17] = [
     Codec::Sntrup953Pub,
     Codec::Sntrup1013Pub,
     Codec::Sntrup1277Pub,
+    Codec::Hqc128Pub,
+    Codec::Hqc192Pub,
+    Codec::Hqc256Pub,
     Codec::X25519Sntrup761Pub,
     Codec::X25519Mlkem768Pub,
     Codec::X25519Frodokem640AesPub,
@@ -167,7 +170,7 @@ pub const KEM_CODECS: [Codec; 17] = [
 /// the KEM public-key codecs of the `pqc` build: the pure
 /// post-quantum KEM rows, in registry row order
 #[cfg(feature = "pqc")]
-pub const KEM_CODECS: [Codec; 13] = [
+pub const KEM_CODECS: [Codec; 16] = [
     Codec::Mlkem768Pub,
     Codec::Mlkem1024Pub,
     Codec::FrodoKem640AesPub,
@@ -181,6 +184,9 @@ pub const KEM_CODECS: [Codec; 13] = [
     Codec::Sntrup953Pub,
     Codec::Sntrup1013Pub,
     Codec::Sntrup1277Pub,
+    Codec::Hqc128Pub,
+    Codec::Hqc192Pub,
+    Codec::Hqc256Pub,
 ];
 
 /// the codec allowlist of the event-authorization purpose in this build
@@ -374,6 +380,31 @@ mod tests {
     fn test_unknown_codecs_fail_closed() {
         assert!(!authorize(Purpose::EventAuthorization, Codec::Identity));
         assert!(!is_kem_codec(Codec::Identity));
+    }
+
+    /// the HQC public keys are post-quantum, so they pair with a KEM
+    /// suite in every build, the `pqc` profile included
+    #[test]
+    fn test_hqc_codecs_are_kem_codecs_in_every_build() {
+        for codec in [Codec::Hqc128Pub, Codec::Hqc192Pub, Codec::Hqc256Pub] {
+            assert!(is_kem_codec(codec), "{codec} must pair with a KEM suite");
+            assert!(!authorize(Purpose::EventAuthorization, codec));
+            assert!(!authorize(Purpose::KeyPublication, codec));
+        }
+    }
+
+    /// every KEM codec pairs with a gate-pending KEM suite of the
+    /// registry, and the list follows registry row order
+    #[test]
+    fn test_kem_codecs_follow_the_registry_kem_rows() {
+        use super::super::registry::{SCHEME_SUITES, SuiteStatus};
+        let rows: Vec<Codec> = SCHEME_SUITES
+            .iter()
+            .filter(|row| row.status == SuiteStatus::GatePending)
+            .map(|row| row.key_codec)
+            .filter(|codec| KEM_CODECS.contains(codec))
+            .collect();
+        assert_eq!(rows, KEM_CODECS.to_vec());
     }
 }
 

@@ -124,6 +124,7 @@ multi-key = { version = "7.0", default-features = false, features = [
     "curve25519",
     "fn-dsa",
     "frodokem",
+    "hqc",
     "lamport",
     "mayo",
     "ml-dsa",

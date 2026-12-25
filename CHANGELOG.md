@@ -33,6 +33,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   under a `pqc` verifier, the default build: it rejects with
   `KemPathNotKemKey`. Build every writer and verifier of one log over
   the same profile, as the `pqc` default already asks.
+- HQC public keys pass the encapsulation gate. `KEM_CODECS` carries `Hqc128Pub` 0x124a, `Hqc192Pub` 0x124b, and `Hqc256Pub` 0x124c after the sntrup rows in every build, the `pqc` profile included, since HQC is post-quantum: 20 codecs in the standard build and 16 under `pqc`. `encapsulate` seals to an HQC recipient through the multi-key HQC view, and `is_kem_codec` reports them as KEM codecs.
+- Three gate-pending KEM suites in the scheme-suite registry, `hqc-128-vg-v1`, `hqc-192-vg-v1`, and `hqc-256-vg-v1`, after the sntrup rows, so every `KEM_CODECS` entry still pairs with a registered KEM suite in registry row order. Like the sntrup rows they carry no proof system and fail closed (`CAP_UNSET`). `SCHEME_SUITES` grows from 58 to 61 rows.
+
 
 ### Changed
 
@@ -50,6 +53,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **One value rule.** The keys rule of the gate and the typed ingest of
   the wire run one shared value rule over the staged operations, where
   the ingest mirrored the rule by hand.
+- multi-key builds with its `hqc` feature, which multi-key 6.1.0 added and
+  7.0.0 carries, so the HQC view backs the gate in every build.
+
+### Tests
+
+- An HQC-128/192/256 encapsulate round trip through the provider: the sealed output opens to the plaintext under the held key and fails against a foreign plaintext.
+- `KEM_CODECS` admits the three HQC codecs in every build and follows the gate-pending KEM rows of the registry in order.
+- The `scheme_suite` known-answer pins of the KEM list move to the 20-codec list (regenerated with `PLOG_KAT_REGEN=1`), and the KEM counts move to 20 and 16.
+
 
 ## [12.0.0] - 2026-12-30
 
