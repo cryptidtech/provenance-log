@@ -275,7 +275,7 @@ impl<C> RunCore<'_, C> {
                 return Some(self.entry.encode_without_proof(Some(&ProofName::entry())));
             }
             "/version" => return Some(self.entry.version().as_u64().encode_into()),
-            "/vlad" => return Some(self.entry.vlad_bytes()),
+            "/vlad" => return Some(self.entry.vlad().encode_into()),
             "/prev" => return Some(self.entry.prev().encode_into()),
             "/lipmaa" => return Some(self.entry.lipmaa().encode_into()),
             "/seqno" => return Some(self.entry.seqno().as_u64().encode_into()),

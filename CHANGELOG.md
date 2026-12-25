@@ -5,6 +5,103 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### 10.0.0 — the compact identity
+
+The identity release. A VLAD is the genesis lock beside the 64-octet
+digest of its one-time identity commit, every entry names its log
+through the 69-octet VLAD address, and the commit — a Lamport²
+signature of ~98 KiB under the `pqc` profile — rides the genesis entry
+alone. Wire version 9 carries the form, and 10.0.0 reads wire version
+9 alone.
+
+Why. Under 9.0.0 the VLAD was the whole combined commit, 98,534 octets
+over the default build, and every entry embedded it: a log's smallest
+entry weighed 98.5 KiB and a genesis entry 394 KiB, over size-capped
+transports (64 KiB peer ids and DHT records, excerpts, document-proof
+manifests) that an identifier has to fit. The identifier only has to
+be random and bind the validation function. The digest of the commit
+keeps both — it commits to the lock the signature embeds and to the
+signature bytes — and the lock stays readable in the VLAD so a verifier
+mounts the first lock without the commit in hand. The commit material
+is needed where genesis verifies and nowhere else, so the genesis entry
+carries it at the `vlad` proof name, under the entry proof like every
+other proof. Measured over the default build: the VLAD moves from
+98,534 to 218 octets, a primary-rotation entry from 295,843 to
+197,378, the genesis entry stays at 394 KiB (the commit moved from the
+identity field into the proofs map), and the one-entry log from
+492,951 to 394,710.
+
+What still holds. The VLAD binds to the genesis lock and the ephemeral
+key: the gate rebuilds the VLAD from the commit the genesis entry
+carries under the address digest codec of the build, holds the entry's
+VLAD address to it (`VladAddressMismatch` otherwise — a genesis cannot
+graft onto another VLAD), binds the commit to the VLAD through
+multi-vlad (`check_commit`: the commit embeds the lock and hashes to
+the digest), and verifies the commit signature under the ephemeral key
+the canonical lock carries. Every entry of a log carries the same VLAD
+address, which the entry address digests with every other field, and
+the verification pass holds every entry to the log's address. Fork
+resolution and the one-time-key ledger are unchanged.
+
+### Added
+
+- **The VLAD address.** `entry::vlad_address(&Vlad)` is one CID
+  version one over the VLAD codec whose multihash is the 64-octet
+  address digest of the canonical VLAD bytes, and
+  `Log::vlad_address()` is the same over the log's VLAD. `Entry::vlad()`
+  returns the address an entry carries, and `entry::ADDRESS_DIGEST_CODEC`
+  names the digest codec of the build (BLAKE3 at 64 octets, SHA2-512
+  under `fips`), which the entry address, the VLAD address, and the
+  VLAD commit digest share.
+- **The `vlad` proof name.** `ProofName::vlad()` names the identity
+  commit of the VLAD, which the genesis entry alone carries.
+  `Entry::vlad_commit()` reads it typed, `Builder::with_vlad_commit`
+  stages it, and the exact-proofs rule requires it on a genesis entry
+  and rejects it elsewhere. The decode types the value as a multisig
+  on a genesis entry and rejects the name on a non-genesis entry
+  (`EntryError::UnexpectedVladCommit`).
+- **`Builder::with_vlad_address(&Cid)`.** The build path of a caller
+  that holds the VLAD address alone, such as an appender that never
+  held the VLAD. `Builder::with_vlad(&Vlad)` stays and computes the
+  address, and holds a staged commit to the staged VLAD before any run.
+- **`wire::vlad_builder()`.** The multi-vlad builder over the address
+  digest codec of the build: every VLAD of a log mints through it, or
+  through the genesis ceremony, which uses it.
+- `EntryError::MissingVladCommit`, `EntryError::UnexpectedVladCommit`,
+  `EntryError::InvalidVladLinkVersion`,
+  `EntryError::InvalidVladLinkTargetCodec`,
+  `EntryError::InvalidVladLinkDigest`, `ProposalError::MissingVladCommit`,
+  `ProposalError::VladCommitInvalid { why }`, and
+  `ProposalError::VladAddressMismatch`.
+- The `identity` integration suite, and the genesis and entry unit
+  tests of the graft, the missing commit, the foreign commit, the
+  garbled commit, the non-genesis `vlad` proof, and the address form.
+
+### Changed
+
+- **Breaking — wire version 9.** `Version::CURRENT` is 9. The identity
+  field of an entry carries the VLAD address CID in place of the VLAD,
+  and the genesis entry carries the identity commit at the `vlad`
+  proof name. The log wire keeps its shape over the compact VLAD of
+  multi-vlad 0.11. A version-8 log does not verify in 10.0.0, and it
+  needs a new genesis: recreate the log from a fresh genesis ceremony,
+  because no migration ships.
+- **Breaking — `Entry::vlad_bytes()` leaves** for `Entry::vlad()`, the
+  address, and `Entry::vlad_commit()`, the commit. The `/vlad` reserved
+  name of the lock interpreter resolves to the canonical CID bytes of
+  the VLAD address.
+- **Breaking — multi-vlad 0.11.** The `Vlad` of the log is the
+  two-field form (the container message and the commit digest), the
+  builder returns `Minted { vlad, commit }`, and the genesis build
+  stages the commit through `Builder::with_vlad_commit`. The `Genesis`
+  set keeps its `vlad` field; the commit rides `genesis_entry` at the
+  `vlad` proof name.
+- The readable serde form of an entry carries the VLAD address as the
+  readable CID struct at the `vlad` field.
+- The known-answer pins of the transcript suite move with the wire.
+
 ## [9.0.0] - 2026-12-23
 
 The verifier-only genesis release. The log reads wire version 8

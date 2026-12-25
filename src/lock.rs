@@ -154,6 +154,9 @@ pub fn binding_path_reserved(path: &Key) -> bool {
 /// name is a count with no leading zero:
 ///
 /// - `entry`: the run of the binding at `/` over the entry.
+/// - `vlad`: the combined identity commit of the VLAD, which the genesis
+///   entry alone carries: the one-time signature whose digest the VLAD
+///   names, over the genesis lock the VLAD carries.
 /// - `op/<i>/lock/<j>`: the run of binding `j` of the previous binding
 ///   list for op `i`. The run of the binding at `/keys` checks the
 ///   possession of the key the op publishes.
@@ -172,6 +175,13 @@ impl ProofName {
     #[must_use]
     pub fn entry() -> Self {
         Self(String::from("entry"))
+    }
+
+    /// the name of the identity commit of the VLAD, which the genesis
+    /// entry alone carries
+    #[must_use]
+    pub fn vlad() -> Self {
+        Self(String::from("vlad"))
     }
 
     /// the name of the run of previous binding `j` for op `i`
@@ -250,6 +260,7 @@ impl ProofName {
         let segments: Vec<&str> = form.split('/').collect();
         match segments.as_slice() {
             ["entry"] => Ok(Self::entry()),
+            ["vlad"] => Ok(Self::vlad()),
             ["op", op, "lock", binding] => {
                 Ok(Self::op_lock(index_of(op, form)?, index_of(binding, form)?))
             }

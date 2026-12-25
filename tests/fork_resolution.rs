@@ -34,7 +34,7 @@ use multi_key::Multikey;
 #[cfg(not(feature = "pqc"))]
 use multi_trait::Null as _;
 #[cfg(not(feature = "pqc"))]
-use multi_vlad::{Builder as VladBuilder, Vlad};
+use multi_vlad::{Minted, Vlad};
 #[cfg(not(feature = "pqc"))]
 use provenance_log::Key;
 #[cfg(not(feature = "pqc"))]
@@ -157,7 +157,7 @@ fn leaf_site() -> LeafSite {
     // signs the commit and its leaf one signs the genesis proof
     let genesis_lock = provenance_log::transcripts::genesis_lock(&identity_public)
         .expect("the leaf site genesis lock builds");
-    let (vlad, leaf_one) = VladBuilder::default()
+    let (Minted { vlad, commit }, leaf_one) = provenance_log::wire::vlad_builder()
         .with_signing_key(&identity)
         .with_message(&provenance_log::wire::vlad_message_bytes(&genesis_lock))
         .try_build_advance()
@@ -195,6 +195,7 @@ fn leaf_site() -> LeafSite {
     };
     let genesis_entry = provenance_log::entry::Builder::new()
         .with_vlad(&vlad)
+        .with_vlad_commit(&commit)
         .with_seqno(&provenance_log::types::SeqNo::FIRST)
         .with_ops(&ops)
         .try_build(&Kvp::new(), &proposed, &provider, &input)

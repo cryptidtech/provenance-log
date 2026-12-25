@@ -34,7 +34,7 @@ use common::{
 };
 use multi_key::Multikey;
 use multi_sig::Multisig;
-use multi_vlad::{Builder as VladBuilder, Vlad};
+use multi_vlad::{Minted, Vlad};
 use provenance_log::entry::BuildInputs;
 use provenance_log::error::{Error, LogError};
 use provenance_log::key::Key;
@@ -121,7 +121,7 @@ impl RecoverySite {
         let identity_public = public_bytes(&identity);
         let genesis_lock = provenance_log::transcripts::genesis_lock(&identity_public)
             .expect("the fixture genesis lock builds");
-        let (vlad, identity_leaf) = VladBuilder::default()
+        let (Minted { vlad, commit }, identity_leaf) = provenance_log::wire::vlad_builder()
             .with_signing_key(&identity)
             .with_message(&provenance_log::wire::vlad_message_bytes(&genesis_lock))
             .try_build_advance()
@@ -168,6 +168,7 @@ impl RecoverySite {
         };
         let genesis_entry = provenance_log::entry::Builder::new()
             .with_vlad(&vlad)
+            .with_vlad_commit(&commit)
             .with_seqno(&provenance_log::types::SeqNo::FIRST)
             .with_ops(&ops)
             .try_build(&Kvp::new(), &proposed, &provider, &input)

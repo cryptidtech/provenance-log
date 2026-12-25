@@ -59,7 +59,7 @@ use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
 use multi_sig::{Builder as MultisigBuilder, Multisig, ViewBuilder as MultisigViewBuilder};
 use multi_trait::Null as _;
 use multi_util::CodecInfo;
-use multi_vlad::{Builder as VladBuilder, Vlad};
+use multi_vlad::{Minted, Vlad};
 use rand_core::CryptoRng;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -291,17 +291,20 @@ where
     )?;
 
     // the VLAD: leaf 0 signs the canonical lock bytes combined, so
-    // the combined commit embeds the genesis lock it carries. The
+    // the combined commit embeds the genesis lock it carries, and the
+    // VLAD carries the lock and the address digest of the commit. The
+    // commit rides the genesis entry at the vlad proof name. The
     // advanced ephemeral state returns for leaf 1, and after that last
     // signature the state drops with the ceremony scope and nothing of
     // the pair is ever persisted.
-    let (vlad, leaf_one) = step(
+    let (Minted { vlad, commit }, leaf_one) = step(
         "identity commit",
-        VladBuilder::default()
+        crate::wire::vlad_builder()
             .with_signing_key(&ephemeral)
             .with_message(&crate::wire::vlad_message_bytes(&genesis_lock))
             .try_build_advance(),
     )?;
+    let vlad_address = step("identity commit", crate::entry::vlad_address(&vlad))?;
 
     // the entry ops the ceremony fixes: the two ops that publish the
     // public keys of the standing keys
@@ -338,7 +341,7 @@ where
     // publish every name it writes
     let staging = crate::entry::Entry::staged(
         crate::types::Version::CURRENT,
-        vlad.clone(),
+        vlad_address,
         Cid::null(),
         Cid::null(),
         SeqNo::FIRST,
@@ -384,6 +387,7 @@ where
     };
     let genesis_entry = EntryBuilder::new()
         .with_vlad(&vlad)
+        .with_vlad_commit(&commit)
         .with_seqno(&SeqNo::FIRST)
         .with_ops(&ops)
         .try_build(&Kvp::new(), &proposed, &provider, &input)
@@ -887,6 +891,7 @@ mod tests {
     use multi_sig::Multisig;
     use multi_trait::Null as _;
     use multi_util::CodecInfo;
+    use multi_vlad::Vlad;
 
     /// one ceremony run, fresh material per call
     fn ceremony() -> Result<Genesis, Error> {
@@ -979,7 +984,13 @@ mod tests {
                 .is_some(),
             "the recovery publication proof rides at op/1/lock/1"
         );
-        assert_eq!(genesis.genesis_entry.proofs().count(), 3);
+        // the two publication proofs, the entry proof, and the identity
+        // commit of the VLAD
+        assert_eq!(genesis.genesis_entry.proofs().count(), 4);
+        assert!(
+            genesis.genesis_entry.proof(&ProofName::vlad()).is_some(),
+            "the identity commit rides at the vlad name"
+        );
 
         // the one-entry log verifies through the replay
         let items: Vec<_> = genesis.log.verify().collect();
@@ -1052,12 +1063,17 @@ mod tests {
     fn test_a_tampered_genesis_detached_proof_rejects() {
         let genesis = ceremony().expect("the ceremony runs");
 
-        // the tampered entry: the VLAD multisig bytes as the entry proof,
-        // resealed over the same body so the address matches the wire
-        let vlad_bytes = genesis.genesis_entry.vlad_bytes();
+        // the tampered entry: the identity commit bytes as the entry
+        // proof, resealed over the same body so the address matches the
+        // wire
+        let vlad_bytes = genesis
+            .genesis_entry
+            .proof(&ProofName::vlad())
+            .expect("the genesis entry carries the identity commit")
+            .to_vec();
         let mut tampered = Entry::staged(
             Version::CURRENT,
-            genesis.vlad.clone(),
+            genesis.genesis_entry.vlad().clone(),
             Cid::null(),
             Cid::null(),
             SeqNo::FIRST,
@@ -1083,6 +1099,198 @@ mod tests {
         assert!(
             matches!(rejected.into_iter().next(), Some(Err(_))),
             "the leaf-pair genesis run rejects"
+        );
+    }
+
+    /// the genesis entry of one ceremony, re-staged over another identity
+    /// field and another proof map, resealed over its own wire
+    fn restaged_genesis(
+        genesis: &Genesis,
+        vlad: Cid,
+        proofs: impl Fn(&ProofName, &[u8]) -> Option<Vec<u8>>,
+    ) -> Entry {
+        let mut restaged = Entry::staged(
+            Version::CURRENT,
+            vlad,
+            Cid::null(),
+            Cid::null(),
+            SeqNo::FIRST,
+            genesis.genesis_entry.ops().to_vec(),
+            genesis.genesis_entry.locks().to_vec(),
+        );
+        for (name, bytes) in genesis.genesis_entry.proofs() {
+            if let Some(replacement) = proofs(name, bytes) {
+                restaged.insert_proof(name.clone(), replacement);
+            }
+        }
+        restaged.seal().expect("the restaged entry seals")
+    }
+
+    /// the first rejection of the one-entry log over `vlad` and `entry`
+    fn first_rejection(vlad: &Vlad, entry: &Entry) -> Error {
+        let log = crate::log::Builder::new()
+            .with_vlad(vlad)
+            .append_entry(entry)
+            .try_build()
+            .expect("the log builds");
+        let mut items = log.verify();
+        let rejected = items
+            .next()
+            .expect("the one-entry log reports one item")
+            .expect_err("the genesis rejects");
+        assert!(items.next().is_none(), "the pass ends on the rejection");
+        rejected
+    }
+
+    /// the VLAD of a ceremony is small, every entry carries its address,
+    /// and the genesis entry carries the commit the address resolves
+    /// through
+    #[test]
+    fn test_the_vlad_is_small_and_the_genesis_carries_its_commit() {
+        let genesis = ceremony().expect("the ceremony runs");
+        let vlad_bytes = Vec::<u8>::from(&genesis.vlad);
+        assert!(
+            vlad_bytes.len() < 1024,
+            "the VLAD is a few hundred octets: {}",
+            vlad_bytes.len()
+        );
+        // the identity field is the address of the VLAD, in the address
+        // form over the vlad codec
+        let address = crate::entry::vlad_address(&genesis.vlad).expect("the VLAD digests");
+        assert_eq!(genesis.genesis_entry.vlad(), &address);
+        assert_eq!(
+            genesis.log.vlad_address().expect("the log digests"),
+            address
+        );
+        assert_eq!(address.target_codec, multi_codec::Codec::Vlad);
+        assert_eq!(
+            address.hash.as_ref().len(),
+            crate::entry::ENTRY_ADDRESS_DIGEST_LEN
+        );
+        // the commit the genesis entry carries binds to the VLAD, and
+        // rebuilds the same VLAD under the address digest codec
+        let commit = genesis
+            .genesis_entry
+            .vlad_commit()
+            .expect("the commit decodes")
+            .expect("the genesis entry carries the commit");
+        genesis
+            .vlad
+            .check_commit(&commit)
+            .expect("the commit binds to the VLAD");
+        assert_eq!(
+            Vlad::from_commit(&commit, crate::entry::ADDRESS_DIGEST_CODEC)
+                .expect("the commit mints the VLAD"),
+            genesis.vlad
+        );
+        assert!(
+            Vec::<u8>::from(&commit).len() > 64 * 1024,
+            "the Lamport commit rides the genesis entry, not the identifier"
+        );
+    }
+
+    /// a genesis entry grafted onto another VLAD rejects
+    ///
+    /// The identity field of the genesis entry names another ceremony's
+    /// VLAD while the commit mints this one: the gate rebuilds the VLAD
+    /// from the commit and holds the address to it, and the log-level
+    /// identity check rejects the graft the other way round.
+    #[test]
+    fn test_a_genesis_grafted_onto_another_vlad_rejects() {
+        let genesis = ceremony().expect("the ceremony runs");
+        let other = ceremony().expect("the other ceremony runs");
+        let other_address = crate::entry::vlad_address(&other.vlad).expect("the VLAD digests");
+        let grafted = restaged_genesis(&genesis, other_address, |_, bytes| Some(bytes.to_vec()));
+        // the log of the other VLAD carries the grafted entry's address,
+        // and the gate rejects the commit that names this VLAD
+        let rejected = first_rejection(&other.vlad, &grafted);
+        assert!(
+            matches!(
+                rejected,
+                Error::Proposal(crate::error::ProposalError::VladAddressMismatch)
+            ),
+            "the grafted genesis rejects at the address: {rejected:?}"
+        );
+        // the log of this VLAD rejects the grafted entry's identity
+        // before any gate runs
+        let rejected = first_rejection(&genesis.vlad, &grafted);
+        assert!(
+            matches!(rejected, Error::Log(crate::error::LogError::VerifyFailed { ref msg, .. }) if msg.contains("VLAD")),
+            "the grafted genesis rejects its identity: {rejected:?}"
+        );
+    }
+
+    /// a genesis entry without its identity commit rejects
+    #[test]
+    fn test_a_genesis_without_its_commit_rejects() {
+        let genesis = ceremony().expect("the ceremony runs");
+        let stripped = restaged_genesis(
+            &genesis,
+            genesis.genesis_entry.vlad().clone(),
+            |name, bytes| (name != &ProofName::vlad()).then(|| bytes.to_vec()),
+        );
+        let rejected = first_rejection(&genesis.vlad, &stripped);
+        assert!(
+            matches!(
+                rejected,
+                Error::Proposal(crate::error::ProposalError::MissingVladCommit)
+            ),
+            "the commit-less genesis rejects: {rejected:?}"
+        );
+    }
+
+    /// a genesis entry whose commit is another ceremony's rejects
+    ///
+    /// The foreign commit mints the other VLAD, so the address of the
+    /// entry names no VLAD the commit mints.
+    #[test]
+    fn test_a_genesis_with_a_foreign_commit_rejects() {
+        let genesis = ceremony().expect("the ceremony runs");
+        let other = ceremony().expect("the other ceremony runs");
+        let foreign_commit = other
+            .genesis_entry
+            .proof(&ProofName::vlad())
+            .expect("the other genesis carries its commit")
+            .to_vec();
+        let swapped = restaged_genesis(
+            &genesis,
+            genesis.genesis_entry.vlad().clone(),
+            |name, bytes| {
+                Some(if name == &ProofName::vlad() {
+                    foreign_commit.clone()
+                } else {
+                    bytes.to_vec()
+                })
+            },
+        );
+        let rejected = first_rejection(&genesis.vlad, &swapped);
+        assert!(
+            matches!(
+                rejected,
+                Error::Proposal(crate::error::ProposalError::VladAddressMismatch)
+            ),
+            "the foreign commit rejects: {rejected:?}"
+        );
+        // a commit whose bytes are not a multisig rejects at the typed
+        // read, before any VLAD rebuilds
+        let garbled = restaged_genesis(
+            &genesis,
+            genesis.genesis_entry.vlad().clone(),
+            |name, bytes| {
+                Some(if name == &ProofName::vlad() {
+                    vec![0xaa, 0xbb, 0xcc]
+                } else {
+                    bytes.to_vec()
+                })
+            },
+        );
+        let rejected = first_rejection(&genesis.vlad, &garbled);
+        assert!(
+            matches!(
+                rejected,
+                Error::Entry(crate::error::EntryError::ProofNotMultisig { ref name }) if name == "vlad"
+            ),
+            "the garbled commit rejects: {rejected:?}"
         );
     }
 

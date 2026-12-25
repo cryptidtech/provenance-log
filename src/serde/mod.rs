@@ -124,6 +124,49 @@ pub(crate) fn decode_proof_multisig(bytes: &[u8]) -> Result<multi_sig::Multisig,
     Ok(ms)
 }
 
+/// the typed ingest of the genesis proofs, shared by the wire and the
+/// readable decode
+///
+/// The genesis entry runs its entry proof through the signature check of
+/// its genesis lock, so the value at the `entry` name decodes as a
+/// multisig, and it carries the identity commit of the VLAD at the
+/// `vlad` name, the combined multisig the VLAD names, so that value
+/// decodes as a multisig too. The commit rides the genesis entry alone:
+/// a non-genesis entry that carries the `vlad` name rejects at the
+/// decode, ahead of the exact-proofs rule that would reject it at the
+/// gate. `proof` reads one named proof of the entry under decode.
+///
+/// # Errors
+///
+/// Reports [`EntryError::ProofNotMultisig`](crate::error::EntryError::ProofNotMultisig)
+/// for a genesis value at either name that decodes to no multisig, and
+/// [`EntryError::UnexpectedVladCommit`](crate::error::EntryError::UnexpectedVladCommit)
+/// for a non-genesis entry that carries the `vlad` name.
+pub(crate) fn check_genesis_proofs<'a, F>(genesis: bool, proof: F) -> Result<(), crate::Error>
+where
+    F: Fn(&crate::lock::ProofName) -> Option<&'a [u8]>,
+{
+    use crate::error::EntryError;
+    use crate::lock::ProofName;
+    if !genesis {
+        if proof(&ProofName::vlad()).is_some() {
+            return Err(EntryError::UnexpectedVladCommit.into());
+        }
+        return Ok(());
+    }
+    for name in [ProofName::entry(), ProofName::vlad()] {
+        if let Some(bytes) = proof(&name)
+            && decode_proof_multisig(bytes).is_err()
+        {
+            return Err(EntryError::ProofNotMultisig {
+                name: name.as_str().to_owned(),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// the keys-rule ingest of the staged operations, governing-free
 ///
 /// The typed ingest of [the keys rule](crate::proposal::check_keys_rule)

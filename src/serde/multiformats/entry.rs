@@ -5,8 +5,8 @@
 //! One multiformats entry
 //! is the varuint of the
 //! [the provenance-log-entry codec](multi_codec::Codec::ProvenanceLogEntry)
-//! code, then the version, the VLAD, the previous link CID, the
-//! lipmaa link CID, the sequence number, the operations, the lock
+//! code, then the version, the VLAD address CID, the previous link CID,
+//! the lipmaa link CID, the sequence number, the operations, the lock
 //! bindings, and the proofs, one varuint count at a time. The framing
 //! code of this module is the wire the known-answer vectors pin, and it
 //! moves here out of the core type file untouched.
@@ -22,7 +22,6 @@ use multi_cid::Cid;
 use multi_codec::Codec;
 use multi_trait::{EncodeIntoBuffer, Null as _, TryDecodeFrom};
 use multi_util::Varbytes;
-use multi_vlad::Vlad;
 use std::collections::BTreeMap;
 
 /// the complete canonical wire of the entry: the body fields, and then
@@ -66,7 +65,7 @@ pub fn encode_body_into(entry: &Entry, out: &mut Vec<u8>) {
     u64::from(crate::entry::SIGIL).encode_into_buffer(out);
     // add in the version
     entry.version.as_u64().encode_into_buffer(out);
-    // add in the vlad
+    // add in the vlad address, the canonical CID encoding
     entry.vlad.encode_into_buffer(out);
     // add in the prev link, the canonical CID encoding
     entry.prev.encode_into_buffer(out);
@@ -107,8 +106,9 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     if !version.is_supported() {
         return Err(EntryError::InvalidVersion(version_raw as usize).into());
     }
-    // decode the vlad
-    let (vlad, ptr) = Vlad::try_decode_from(ptr)?;
+    // decode the vlad address and validate its form
+    let (vlad, ptr) = Cid::try_decode_from(ptr)?;
+    crate::entry::check_vlad_link(&vlad)?;
     // decode the links and validate their form
     let (prev, ptr) = Cid::try_decode_from(ptr)?;
     crate::entry::check_link(&prev)?;
@@ -209,21 +209,17 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     // the typed ingest: the proof that a signature check consumes is a
     // multisig. The genesis entry runs the entry proof through the
     // signature check of its genesis lock, so the value at the entry
-    // name decodes as a multisig. Every other entry keeps the proof
-    // form the op that reads it consumes: a raw preimage proof, a
-    // sealed decapsulation proof, and the MPCitH forms stay untyped,
-    // because the ops that read them consume those forms, and a
-    // non-genesis entry proof rejects at the replay's signature check.
-    if seqno == SeqNo::FIRST
-        && prev.is_null()
-        && let Some(entry_proof) = proofs.get(&ProofName::entry())
-        && crate::serde::decode_proof_multisig(entry_proof).is_err()
-    {
-        return Err(EntryError::ProofNotMultisig {
-            name: crate::entry::ENTRY_PROOF_NAME.to_owned(),
-        }
-        .into());
-    }
+    // name decodes as a multisig, and the identity commit at the vlad
+    // name is the combined multisig the VLAD names. Every other entry
+    // keeps the proof form the op that reads it consumes: a raw
+    // preimage proof, a sealed decapsulation proof, and the MPCitH
+    // forms stay untyped, because the ops that read them consume those
+    // forms, and a non-genesis entry proof rejects at the replay's
+    // signature check. The identity commit rides the genesis entry
+    // alone, so a non-genesis entry that carries the vlad name rejects.
+    crate::serde::check_genesis_proofs(seqno == SeqNo::FIRST && prev.is_null(), |name| {
+        proofs.get(name).map(Vec::as_slice)
+    })?;
     // digest the complete consumed span into the entry address, so
     // the staged entry seals to the address of its own wire
     let mut entry = Entry::staged(version, vlad, prev, lipmaa, seqno, ops, locks);

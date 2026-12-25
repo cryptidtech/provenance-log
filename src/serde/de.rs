@@ -125,7 +125,7 @@ fn proofs_from_readable<E: Error>(
 /// Reports the serde error of every entry rule of the wire.
 fn entry_from_readable<E: Error>(
     version: u64,
-    vlad: Vlad,
+    vlad: Cid,
     prev: &Cid,
     lipmaa: &Cid,
     seqno: u64,
@@ -143,8 +143,10 @@ fn entry_from_readable<E: Error>(
             MAX_PROOFS_PER_ENTRY,
         )));
     }
-    // the readable form carries the same link rule the wire carries:
-    // every link is the null CID or the entry address form
+    // the readable form carries the same link rules the wire carries:
+    // the identity field is one VLAD address, and every link is the
+    // null CID or the entry address form
+    crate::entry::check_vlad_link(&vlad).map_err(|e| E::custom(e.to_string()))?;
     crate::entry::check_link(prev).map_err(|e| E::custom(e.to_string()))?;
     crate::entry::check_link(lipmaa).map_err(|e| E::custom(e.to_string()))?;
     if ops.len() > MAX_OPS_PER_ENTRY {
@@ -172,20 +174,20 @@ fn entry_from_readable<E: Error>(
     // the typed ingest: the proof that a signature check consumes is a
     // multisig. The readable form keeps the same typed decode the wire
     // keeps: the genesis entry runs the entry proof through the
-    // signature check of its genesis lock, so the value at the entry
-    // name decodes as a multisig, and every other proof value keeps the
-    // form the op that reads it consumes.
-    if SeqNo::new(seqno) == SeqNo::FIRST
-        && prev.is_null()
-        && let Some((_, entry_proof)) = named_proofs
-            .iter()
-            .find(|(name, _)| name == &ProofName::entry())
-        && super::decode_proof_multisig(entry_proof).is_err()
-    {
-        return Err(E::custom(EntryError::ProofNotMultisig {
-            name: crate::entry::ENTRY_PROOF_NAME.to_owned(),
-        }));
-    }
+    // signature check of its genesis lock and carries the identity
+    // commit of the VLAD at the vlad name, so both values decode as
+    // multisigs, the vlad name rides the genesis entry alone, and every
+    // other proof value keeps the form the op that reads it consumes.
+    super::check_genesis_proofs(
+        SeqNo::new(seqno) == SeqNo::FIRST && prev.is_null(),
+        |name| {
+            named_proofs
+                .iter()
+                .find(|(carried, _)| carried == name)
+                .map(|(_, bytes)| bytes.as_slice())
+        },
+    )
+    .map_err(|e| E::custom(e.to_string()))?;
     let mut entry = Entry::staged(
         version,
         vlad,
@@ -403,7 +405,7 @@ impl<'de> Visitor<'de> for EntryVisitor {
         V: MapAccess<'de>,
     {
         let mut version: Option<u64> = None;
-        let mut vlad: Option<Vlad> = None;
+        let mut vlad: Option<Cid> = None;
         let mut prev: Option<Cid> = None;
         let mut lipmaa: Option<Cid> = None;
         let mut seqno: Option<u64> = None;

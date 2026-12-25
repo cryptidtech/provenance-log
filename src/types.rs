@@ -92,9 +92,10 @@ impl fmt::Display for SeqNo {
 /// Entry/Log version newtype for type safety
 ///
 /// A `Version` tracks the format version of entries and logs to enable future
-/// upgrades. The current (and only supported) version is 8; entries carry
-/// the name-value store, the full binding list, the proof-name keys, and the
-/// CID-form links, and version 7 and earlier reject at decode.
+/// upgrades. The current (and only supported) version is 9; entries carry
+/// the name-value store, the full binding list, the proof-name keys, the
+/// CID-form links, and the VLAD address in place of the VLAD, and version
+/// 8 and earlier reject at decode.
 ///
 /// # Thread Safety
 ///
@@ -106,12 +107,12 @@ impl fmt::Display for SeqNo {
 /// use provenance_log::Version;
 ///
 /// let current = Version::CURRENT;
-/// assert_eq!(current.as_u64(), 8);
+/// assert_eq!(current.as_u64(), 9);
 /// assert!(current.is_supported());
 ///
 /// // Check if a version is supported
-/// let version_7 = Version::new(7);
-/// assert!(!version_7.is_supported());
+/// let version_8 = Version::new(8);
+/// assert!(!version_8.is_supported());
 ///
 /// let future_version = Version::new(99);
 /// assert!(!future_version.is_supported());
@@ -125,9 +126,11 @@ impl Version {
     /// The current wire carries the name-value store with the full
     /// binding list of the log: the locks section of an entry names every
     /// binding of the log after the entry, the proofs section keys on
-    /// the proof-name set, the links carry CIDs, and version 7 and
-    /// earlier entries reject at decode.
-    pub const CURRENT: Self = Self(8);
+    /// the proof-name set, the links carry CIDs, the identity field
+    /// carries the VLAD address CID in place of the VLAD, the genesis
+    /// entry carries the identity commit at the `vlad` proof name, and
+    /// version 8 and earlier entries reject at decode.
+    pub const CURRENT: Self = Self(9);
 
     /// Create a new version
     pub const fn new(value: u64) -> Self {

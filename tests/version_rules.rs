@@ -28,12 +28,12 @@ fn build_stage(version: u64) -> Builder {
 
 #[test]
 fn the_version_constants_hold_one_supported_version() {
-    assert_eq!(Version::CURRENT.as_u64(), 8, "the current version is eight");
+    assert_eq!(Version::CURRENT.as_u64(), 9, "the current version is nine");
     assert!(
         Version::CURRENT.is_supported(),
         "the current version supports",
     );
-    for rejected in [0_u64, 1, 2, 3, 4, 5, 6, 7, u64::from(u32::MAX)] {
+    for rejected in [0_u64, 1, 2, 3, 4, 5, 6, 7, 8, u64::from(u32::MAX)] {
         assert!(
             !Version::new(rejected).is_supported(),
             "the version {rejected} does not support",
@@ -47,7 +47,7 @@ fn the_wire_rejects_a_patched_entry_version() {
     // the entry wire format is varuint(sigil), varuint(version), so the
     // patch is the third byte
     let wire = site.log.entries[&site.log.foot].encode_canonical();
-    for version in [1_u64, 2, 3, 4, 7, 255] {
+    for version in [1_u64, 2, 3, 4, 7, 8, 255] {
         let mut patched = wire.clone();
         let encoded = version.encode_into();
         for (at, byte) in encoded.into_iter().enumerate() {

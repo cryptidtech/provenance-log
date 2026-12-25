@@ -30,14 +30,19 @@ source. The suite of every ceremony key is
    ephemeral public key.
 4. Mint the VLAD: leaf 0 of the binding pair signs the genesis lock's
    canonical bytes as one combined commit, so the combined signature
-   embeds the lock it carries. The VLAD is that byte form, and the
-   genesis lock's bytes are `vlad.message()`. The advanced leaf-1 state
-   stays for the genesis proof.
-5. Stage the genesis entry body: the VLAD, the sequence number zero and
-   the null links, the root binding that carries the genesis lock, and
-   the two update ops that publish the public keys at `/keys/primary`
-   and `/keys/recovery`, whose values are the published public-key wire
-   forms.
+   embeds the lock it carries. The VLAD is the genesis lock's bytes —
+   `vlad.message()` — beside the 64-octet address digest of the commit,
+   a few hundred octets in all; the commit itself, a one-time Lamport
+   signature of ~98 KiB, rides the genesis entry at the `vlad` proof
+   name. The advanced leaf-1 state stays for the genesis proof.
+5. Stage the genesis entry body: the VLAD address (the CID of the
+   canonical VLAD bytes, the identity field every entry of the log
+   carries), the sequence number zero and the null links, the root
+   binding that carries the standing entry-authorization lock, and the
+   two update ops that publish the public keys at `/keys/primary` and
+   `/keys/recovery`, whose values are the published public-key wire
+   forms. The identity commit joins the proofs map first, so every
+   proof of the entry commits to it.
 6. Build the entry through the build order. The possession proof of
    each published key runs first: the challenge the body and the op
    index derive signs with leaf 0 of that key, and the proof rides at
@@ -83,10 +88,15 @@ leaf.
 The genesis entry evaluates through the two roles of the container
 model. The genesis lock is the entry-authorization lock of the first
 entry, and its run evaluates as a verifier over an empty stack with a
-fresh sponge and a check count of zero. The run resolves the VLAD's
-embedded combined signature first, then the detached genesis proof at
-`/proofs/entry` over the same traced challenge, and the run reports its
-check count when both checks pass. Each published key's possession
+fresh sponge and a check count of zero. Before the run, the gate
+rebuilds the VLAD from the identity commit at `/proofs/vlad` under the
+address digest codec of the build and holds the entry's VLAD address to
+it, so a genesis grafted onto another VLAD rejects, then binds the
+commit to the VLAD (the commit embeds the lock and hashes to the
+digest) and verifies the commit signature under the ephemeral key the
+lock carries. The run then checks the detached genesis proof at
+`/proofs/entry` over the traced challenge, and reports its check count
+when the check passes. Each published key's possession
 proof then runs its own check: the verifier derives the same
 possession challenge the body and the op index derive, decodes the
 public-key wire form the op publishes, and checks the proof against

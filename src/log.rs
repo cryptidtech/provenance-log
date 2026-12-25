@@ -290,8 +290,9 @@ struct VerifyIter<'a, F> {
     /// the governing binding list, the locks list of the last validated
     /// entry, which the runs of the next entry read
     governing: Vec<LockBinding>,
-    /// the canonical VLAD bytes every entry of the pass identifies
-    vlad_bytes: Vec<u8>,
+    /// the VLAD address every entry of the pass identifies, or none when
+    /// the VLAD of the log digests to no address, which fails every entry
+    vlad_address: Option<Cid>,
     /// the committed record the appended entry seeds from in addition
     committed_seed: Option<OneTimePairs>,
     /// the position of the appended entry in the pass
@@ -331,8 +332,8 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         entry: &'a Entry,
     ) -> Result<ReportedEntry, crate::Error> {
         // the log identity: every entry of the pass identifies the log's
-        // own VLAD, in the canonical byte form of the VLAD
-        if entry.vlad_bytes() != self.vlad_bytes {
+        // own VLAD, through the VLAD address
+        if Some(entry.vlad()) != self.vlad_address.as_ref() {
             return Err(LogError::VerifyFailed {
                 msg: "the entry does not identify the VLAD of the log".to_string(),
                 seqno: Some(entry.seqno().as_u64()),
@@ -1287,13 +1288,13 @@ struct ForkRun {
 /// candidate.
 fn validate_fork_candidate(
     entry: &Entry,
-    vlad_bytes: &[u8],
+    vlad_address: &Cid,
     fork: &ForkState,
     entries: &[(Cid, &Entry)],
 ) -> Result<ForkRun, crate::Error> {
-    // the log identity: the candidate identifies the log's own VLAD, in
-    // the canonical byte form of the VLAD
-    if entry.vlad_bytes() != vlad_bytes {
+    // the log identity: the candidate identifies the log's own VLAD,
+    // through the VLAD address
+    if entry.vlad() != vlad_address {
         return Err(LogError::VerifyFailed {
             msg: "the entry does not identify the VLAD of the log".to_string(),
             seqno: Some(entry.seqno().as_u64()),
@@ -1418,6 +1419,9 @@ fn build_pass<'a, F: ProviderFactory>(
     factory: F,
 ) -> VerifyIter<'a, F> {
     let entries = pass_entries(log);
+    // the identity every entry of the pass must carry: a VLAD that digests
+    // to no address fails every entry of the pass
+    let vlad_address = log.vlad_address().ok();
     let appended = appended.and_then(|appended| {
         entries
             .iter()
@@ -1430,7 +1434,7 @@ fn build_pass<'a, F: ProviderFactory>(
         previous_link: Cid::null(),
         state: Kvp::new(),
         governing: Vec::new(),
-        vlad_bytes: log.vlad.encode_into(),
+        vlad_address,
         committed_seed: committed_seed.cloned(),
         appended,
         record: OneTimePairs::new(),
@@ -1439,6 +1443,17 @@ fn build_pass<'a, F: ProviderFactory>(
 }
 
 impl Log {
+    /// the VLAD address of the log: the identity field every entry of the
+    /// log carries
+    ///
+    /// # Errors
+    ///
+    /// Reports the digest and CID rejections of
+    /// [`vlad_address`](crate::entry::vlad_address).
+    pub fn vlad_address(&self) -> Result<Cid, crate::Error> {
+        crate::entry::vlad_address(&self.vlad)
+    }
+
     /// get an iterator over the entries in sequence number order
     pub fn iter(&self) -> impl Iterator<Item = &Entry> {
         let mut entries: Vec<&Entry> = self.entries.values().collect();
@@ -1616,14 +1631,14 @@ impl Log {
         // the state, the record, and the chain fields the fork position
         // fixes
         let fork = fork_state(self, first.seqno().as_u64())?;
-        let vlad_bytes = self.vlad.encode_into();
+        let vlad_address = self.vlad_address()?;
         let entries = pass_entries(self);
 
         // the verified candidates, in call order, each over its own
         // provider, and each with the seed of the fork position
         let mut verified: Vec<(usize, ForkRun)> = Vec::new();
         for (index, candidate) in candidates.iter().enumerate() {
-            if let Ok(run) = validate_fork_candidate(candidate, &vlad_bytes, &fork, &entries) {
+            if let Ok(run) = validate_fork_candidate(candidate, &vlad_address, &fork, &entries) {
                 verified.push((index, run));
             }
         }
@@ -1701,7 +1716,7 @@ impl Log {
         let seqno = entry.seqno().as_u64();
         let replacement = {
             let fork = fork_state(self, seqno)?;
-            let vlad_bytes = self.vlad.encode_into();
+            let vlad_address = self.vlad_address()?;
             let entries = pass_entries(self);
             // the position names an entry of the log, or nothing takes
             // its place
@@ -1711,8 +1726,8 @@ impl Log {
             };
             // the log's own entry carries the same rules, and its
             // replay failure is the replay failure of the log itself
-            let own = validate_fork_candidate(own_entry, &vlad_bytes, &fork, &entries)?;
-            let competitor = match validate_fork_candidate(entry, &vlad_bytes, &fork, &entries) {
+            let own = validate_fork_candidate(own_entry, &vlad_address, &fork, &entries)?;
+            let competitor = match validate_fork_candidate(entry, &vlad_address, &fork, &entries) {
                 Ok(run) => run,
                 // a candidate that does not verify leaves the list,
                 // and with no candidate to compare the log remains the
@@ -1960,7 +1975,6 @@ mod tests {
         use multi_key::ViewBuilder;
         use multi_proof::{Builder as ContainerBuilder, PublicValue, Reference};
         use multi_transcript::ValueIndex;
-        use multi_vlad::Builder as VladBuilder;
 
         let reference = |name: &str| {
             PublicValue::Reference(
@@ -2068,11 +2082,12 @@ mod tests {
         .expect("the list is canonical");
 
         // the vlad of the drive, whose message is the root lock
-        let vlad = VladBuilder::default()
+        let vlad = crate::wire::vlad_builder()
             .with_signing_key(&primary)
             .with_message(&crate::wire::vlad_message_bytes(governing[0].lock()))
             .try_build()
-            .expect("the VLAD builds");
+            .expect("the VLAD builds")
+            .vlad;
 
         // the entry: two Str ops under the delegate binding, whose runs
         // the build proves with the delegate signer handle at index 1

@@ -26,7 +26,7 @@ use multi_proof::{Builder as ContainerBuilder, PublicValue};
 use multi_sig::Multisig;
 use multi_trait::Null as _;
 use multi_transcript::ValueIndex;
-use multi_vlad::{Builder as VladBuilder, Vlad};
+use multi_vlad::{Minted, Vlad};
 use provenance_log::engine::LockInstruction;
 use provenance_log::entry::BuildInputs;
 use provenance_log::error::Error as PlogError;
@@ -514,7 +514,7 @@ impl Site {
         // stateful key
         let genesis_container = provenance_log::transcripts::genesis_lock(&ephemeral_public)
             .expect("the fixture genesis lock builds");
-        let (vlad, leaf_one) = VladBuilder::default()
+        let (Minted { vlad, commit }, leaf_one) = provenance_log::wire::vlad_builder()
             .with_signing_key(&ephemeral)
             .with_message(&provenance_log::wire::vlad_message_bytes(
                 &genesis_container,
@@ -562,6 +562,7 @@ impl Site {
         };
         let genesis_entry = provenance_log::entry::Builder::new()
             .with_vlad(&vlad)
+            .with_vlad_commit(&commit)
             .with_seqno(&SeqNo::FIRST)
             .with_ops(&ops)
             .try_build(&Kvp::new(), &proposed, &provider, &input)
