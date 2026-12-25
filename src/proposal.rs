@@ -1322,10 +1322,11 @@ mod tests {
             ),
             "the X25519 key rejects: {error:?}"
         );
-        // one non-multikey update under /kem/ rejects, as a string and
-        // as bytes that decode to no multikey
+        // one non-multikey update under /kem/ rejects, as a string, as
+        // nil, and as bytes that decode to no multikey
         for value in [
             Value::Str(String::from("note")),
+            Value::Nil,
             Value::Data(Vec::from([0xde, 0xad])),
         ] {
             let not_a_key = vec![Op::Update(

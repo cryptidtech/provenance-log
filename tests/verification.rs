@@ -2008,6 +2008,167 @@ fn a_kem_publication_under_the_kem_tree_appends_and_verifies() {
     }
 }
 
+/// a delete under /kem/ rides the rule: the log retires an encryption
+/// key, the append replays and verifies the delete, and the committed
+/// state drops the key
+#[test]
+fn a_delete_under_the_kem_tree_appends_and_verifies() {
+    let mut site = Site::new();
+    let kem = multi_key::Builder::new_from_random_bytes(Codec::Mlkem768Priv, &mut rand_010::rng())
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the KEM key mints");
+    let kem_public = public_bytes(&kem);
+    let path: Key = "/kem/encryption".try_into().expect("the path parses");
+    let bindings = standing_bindings(&site);
+    let _published = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &kem_public)],
+        bindings,
+        Vec::new(),
+    );
+    assert_eq!(
+        site.committed.get_value(&path),
+        Some(&Value::Data(kem_public))
+    );
+    let bindings = standing_bindings(&site);
+    let retired = append_site_entry(
+        &mut site,
+        &[delete_op("/kem/encryption")],
+        bindings,
+        Vec::new(),
+    );
+    assert_eq!(
+        retired.proof_names().count(),
+        1,
+        "the delete rides the entry proof alone"
+    );
+    assert_eq!(
+        site.committed.get_value(&path),
+        None,
+        "the committed state drops the key"
+    );
+    for item in site.log.verify() {
+        item.expect("the log with the retired KEM key verifies");
+    }
+}
+
+/// a signature lock bound at the branch /kem/ governs the tree like any
+/// folder binding: the KEM publication and the delete under /kem/ each
+/// run the binding, a foreign signer of the run rejects at replay, and
+/// the standing key-publication duty of /keys stays out of the tree
+#[test]
+fn a_signature_lock_bound_at_the_kem_tree_governs_its_updates_and_deletes() {
+    let mut site = Site::new();
+    let secondary = ml_dsa_key_of(43);
+    let secondary_public = public_bytes(&secondary);
+    let kem = multi_key::Builder::new_from_random_bytes(Codec::Mlkem768Priv, &mut rand_010::rng())
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the KEM key mints");
+    let kem_public = public_bytes(&kem);
+    let kem_path = Key::try_from("/kem/").expect("the path parses");
+    let kem_binding =
+        LockBinding::new(kem_path, folder_lock(&secondary_public)).expect("the binding builds");
+    // the install entry binds the signature lock at /kem/ beside the
+    // standing bindings
+    let standing = standing_bindings(&site);
+    let _installed = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[],
+        &custom_inputs(
+            &site.signer,
+            Vec::from([
+                standing[0].clone(),
+                standing[1].clone(),
+                kem_binding.clone(),
+            ]),
+            standing.clone(),
+            Vec::new(),
+            BTreeMap::new(),
+        ),
+        &mut site.signer,
+    );
+    site.signer.add_key(secondary);
+    // the governing list is the canonical order the install landed: the
+    // /kem/ branch sorts ahead of /keys/, so its seat is position one
+    let governing = LockBinding::canonical(Vec::from([
+        standing[0].clone(),
+        standing[1].clone(),
+        kem_binding,
+    ]))
+    .expect("the governing list canonicalizes");
+    let kem_at = governing
+        .iter()
+        .position(|binding| binding.path().as_str() == "/kem/")
+        .expect("the /kem/ binding sits in the list");
+    let kem_run = format!("op/0/lock/{kem_at}");
+    // the KEM publication under /kem/ runs the binding at its seat, and
+    // no run of the standing /keys binding
+    let _published = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[data_op("/kem/encryption", &kem_public)],
+        &seat_inputs(&site.signer, &governing, kem_at, secondary_public.clone()),
+        &mut site.signer,
+    );
+    assert_eq!(
+        last_reported_runs(&site.log),
+        Vec::from([kem_run.clone()]),
+        "the /kem/ binding covers the publication",
+    );
+    // the delete under /kem/ runs the binding the same way
+    let _retired = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[delete_op("/kem/encryption")],
+        &seat_inputs(&site.signer, &governing, kem_at, secondary_public),
+        &mut site.signer,
+    );
+    assert_eq!(
+        last_reported_runs(&site.log),
+        Vec::from([kem_run]),
+        "the /kem/ binding covers the delete",
+    );
+    // a foreign signer of the /kem/ run rejects at replay
+    let before = site.log.entries.len();
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[data_op("/kem/encryption", &kem_public)],
+        &seat_inputs(&site.signer, &governing, kem_at, site.signer.public()),
+        &mut site.signer,
+    );
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the foreign signer of the /kem/ run rejects at replay: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}
+
+/// the build inputs of one entry over one standing governing list, whose
+/// binding at `seat` signs with `signer`
+fn seat_inputs(
+    site_signer: &Signer,
+    governing: &[LockBinding],
+    seat: usize,
+    signer: Vec<u8>,
+) -> BuildInputs {
+    custom_inputs(
+        site_signer,
+        governing.to_vec(),
+        governing.to_vec(),
+        Vec::new(),
+        BTreeMap::from([(seat, signer)]),
+    )
+}
+
 /// the KEM rule follows the KEM list of the active profile: the X25519
 /// hybrid keys append under /kem/ in the builds without the `pqc`
 /// profile, and reject at the entry build under the profile

@@ -113,8 +113,16 @@ and a key value anywhere else rejects:
   every build, and the X25519 hybrids outside the `pqc` profile. The
   write rides the bindings that cover its path like any op and owes no
   possession proof, so an embedder keeps its encryption key in the log
-  beside its signing keys. A private key, a signing key, a plain X25519
-  key, or a KEM codec the active profile leaves out rejects.
+  beside its signing keys, and a site that wants its own gate on the
+  tree binds a signature lock at `/kem/`. A delete under `/kem/` is
+  allowed and retires an encryption key. A private key, a signing key,
+  a plain X25519 key, a non-`Multikey` value, or a KEM codec the active
+  profile leaves out rejects, at the gate and at the decode of the wire.
+
+The KEM list follows the build profile, and the decode runs the rule, so
+a log whose `/kem/` tree carries an X25519 hybrid key written by a
+classic build does not decode under a `pqc` verifier (the default build).
+Build every writer and verifier of one log over the same profile.
 
 ## Pass details and fork resolution
 

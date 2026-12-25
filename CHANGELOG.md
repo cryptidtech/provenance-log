@@ -20,13 +20,30 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   value, or a KEM codec the active profile leaves out rejects at the
   gate and at the typed ingest of the wire, with the new
   `ProposalError::KemPathNotMultikey`, `KemPathPrivateKey`, and
-  `KemPathNotKemKey` variants. The `/keys/` rules are unchanged, the
-  key-return rule keeps reading the `/keys/` tree alone, and the wire
-  version stays at 9: the tree adds no wire form, and no log a 12.0.0
-  verifier accepted carried a `Multikey` under `/kem/`.
+  `KemPathNotKemKey` variants. A delete under `/kem/` passes the rule,
+  so a log retires an encryption key; no possession proof binds the
+  tree, which is why the `/keys/` delete rule does not carry over. The
+  `/keys/` rules are unchanged, the key-return rule keeps reading the
+  `/keys/` tree alone, and the wire version stays at 9: the tree adds
+  no wire form, and no log a 12.0.0 verifier accepted carried a
+  `Multikey` under `/kem/`.
+- **Cross-profile readability of `/kem/`.** The KEM list differs per
+  profile, and the ingest runs the rule at the decode, so an entry that
+  publishes an X25519 hybrid key from a classic build does not decode
+  under a `pqc` verifier, the default build: it rejects with
+  `KemPathNotKemKey`. Build every writer and verifier of one log over
+  the same profile, as the `pqc` default already asks.
 
 ### Changed
 
+- **`/kem/` is reserved.** 12.0.0 and every release before it accepted
+  any non-`Multikey` value under `/kem/`, because the prefix carried no
+  rule. A 12.0.0 log that
+  used `/kem/` for plain data (a string, a nil, or bytes that decode to
+  no `Multikey`) no longer decodes: the typed ingest rejects it with
+  `KemPathNotMultikey`. The prefix is reserved from this release on,
+  and the break ships as a minor because 12.0.0 released on 2026-12-30
+  with no known log under the prefix.
 - **The outside-tree rejection.** `ProposalError::MultikeyOutsideKeysPath`
   now names both reserved trees in its message: a `Multikey` value
   outside `/keys/` and `/kem/` rejects as before.
