@@ -85,7 +85,7 @@ fn wires() -> (String, String) {
     (hex(&Vec::from(&key)), hex(&public_bytes(&key)))
 }
 
-/// the XEdDSA signature wire of one challenge over one key
+/// the `XEdDSA` signature wire of one challenge over one key
 ///
 /// The sign view of the suite's engine signs the detached challenge,
 /// whose wire the check consult of the provider reads.
@@ -121,7 +121,7 @@ fn the_provider_checks_the_xeddsa_wire_and_closes_the_sign_route() {
     let key = key();
     let public = public_bytes(&key);
     let signature = signed_wire(&key);
-    let provider = PlogProvider::new(Purpose::KeyPublication, Vec::from([key.clone()]));
+    let provider = PlogProvider::new(Purpose::KeyPublication, Vec::from([key]));
     // the sign consult of an X25519 key rejects closed: the secret-sign
     // row of the suite is out of the consult map, and the XEdDSA
     // consult of the provider rides the verify side alone

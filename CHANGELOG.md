@@ -117,6 +117,47 @@ Publish order. multi-vlad 0.11 publishes first; 10.0.0 then takes
   readable CID struct at the `vlad` field.
 - The known-answer pins of the transcript suite move with the wire.
 
+### Added — the `/kem/` key tree
+
+- **The `/kem/` KEM key tree.** A log publishes its encryption keys
+  under the reserved `/kem/` prefix: an update under `/kem/` carries one
+  public `Multikey` whose codec sits in the KEM list of the build, the
+  same list the provider's encapsulation gate seals to, so the pure
+  post-quantum KEM rows publish in every build and the X25519 hybrid
+  rows publish outside the `pqc` profile alone. The write rides the
+  bindings that cover its path like any op and owes no possession run.
+  A private key, a signing key, a plain X25519 key, a non-`Multikey`
+  value, or a KEM codec the active profile leaves out rejects at the
+  gate and at the typed ingest of the wire, with the new
+  `ProposalError::KemPathNotMultikey`, `KemPathPrivateKey`, and
+  `KemPathNotKemKey` variants. A delete under `/kem/` passes the rule,
+  so a log retires an encryption key; no possession proof binds the
+  tree, which is why the `/keys/` delete rule does not carry over. The
+  `/keys/` rules are unchanged, and the tree adds no wire form of its
+  own: it rides wire version 9 with the compact identity, and no log a
+  9.0.0 verifier accepted carried a `Multikey` under `/kem/`.
+- **Cross-profile readability of `/kem/`.** The KEM list differs per
+  profile, and the ingest runs the rule at the decode, so an entry that
+  publishes an X25519 hybrid key from a classic build does not decode
+  under a `pqc` verifier, the default build: it rejects with
+  `KemPathNotKemKey`. Build every writer and verifier of one log over
+  the same profile, as the `pqc` default of 9.0.0 already asks.
+
+### Changed — the `/kem/` key tree
+
+- **`/kem/` is reserved.** 9.0.0 accepted any non-`Multikey` value
+  under `/kem/`, because the prefix carried no rule. A 9.0.0 log that
+  used `/kem/` for plain data (a string, a nil, or bytes that decode to
+  no `Multikey`) no longer decodes: the typed ingest rejects it with
+  `KemPathNotMultikey`. The prefix is reserved from this release on,
+  and the break rides the 10.0.0 major.
+- **The outside-tree rejection.** `ProposalError::MultikeyOutsideKeysPath`
+  now names both reserved trees in its message: a `Multikey` value
+  outside `/keys/` and `/kem/` rejects as before.
+- **One value rule.** The keys rule of the gate and the typed ingest of
+  the wire run one shared value rule over the staged operations, where
+  the ingest mirrored the rule by hand.
+
 ## [9.0.0] - 2026-12-23
 
 The verifier-only genesis release. The log reads wire version 8

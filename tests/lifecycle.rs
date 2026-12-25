@@ -1189,7 +1189,7 @@ fn the_foreign_key_value_rejects_at_the_readable_decode() {
             .contains("carries a value that is no public multikey"),
         "the garbage publication rejects: {why}",
     );
-    // the key frame at a path outside /keys/ rejects the same way
+    // the key frame at a path outside the key trees rejects the same way
     let mut json = serde_json::to_value(&entry).expect("the publication entry serializes");
     let ops = json
         .get_mut("ops")
@@ -1201,7 +1201,8 @@ fn the_foreign_key_value_rejects_at_the_readable_decode() {
         serde_json::Value::String(String::from("/notes/note"));
     let why = serde_json::from_value::<Entry>(json).expect_err("the outside publication rejects");
     assert!(
-        why.to_string().contains("sits outside the /keys/ prefix"),
+        why.to_string()
+            .contains("sits outside the /keys/ and /kem/ prefixes"),
         "the outside publication rejects: {why}",
     );
     // a delete under /keys/ rejects the same way

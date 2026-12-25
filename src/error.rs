@@ -773,16 +773,18 @@ pub enum ProposalError {
         name: String,
     },
 
-    /// A `Multikey` value sits outside the `/keys/` prefix
+    /// A `Multikey` value sits outside the `/keys/` and `/kem/` prefixes
     ///
-    /// The keys rule holds every published key to the `/keys/` prefix: an
-    /// update whose value decodes as a `Multikey` must put the key under
-    /// `/keys/`, and a key value anywhere else rejects.
+    /// The keys rule holds every published key to the two reserved
+    /// trees: an update whose value decodes as a `Multikey` must put a
+    /// signing key under `/keys/` or a KEM public key under `/kem/`,
+    /// and a key value anywhere else rejects.
     ///
-    /// **Recovery**: put the key at a path under `/keys/`.
-    #[error("the multikey value at {path:?} sits outside the /keys/ prefix")]
+    /// **Recovery**: put a signing key at a path under `/keys/`, and a
+    /// KEM public key at a path under `/kem/`.
+    #[error("the multikey value at {path:?} sits outside the /keys/ and /kem/ prefixes")]
     MultikeyOutsideKeysPath {
-        /// the path of the key outside `/keys/`
+        /// the path of the key outside the reserved trees
         path: String,
     },
 
@@ -866,6 +868,52 @@ pub enum ProposalError {
     /// **Recovery**: carry the standing key-publication lock at `/keys`.
     #[error("the binding at /keys is not the standing key-publication lock")]
     KeysBindingNotStanding,
+
+    /// An update under `/kem/` carries a value that is no public
+    /// `Multikey`
+    ///
+    /// The KEM rule holds every update under `/kem/` to a public KEM
+    /// `Multikey` value: a string, a binary value that decodes to no
+    /// `Multikey`, and a nil value all reject on the rule.
+    ///
+    /// **Recovery**: encode the published KEM key as one public
+    /// `Multikey`.
+    #[error("the update on {path:?} under /kem/ carries a value that is no public multikey")]
+    KemPathNotMultikey {
+        /// the path of the non-key update
+        path: String,
+    },
+
+    /// A `Multikey` under `/kem/` carries private key material
+    ///
+    /// The KEM rule holds the tree to public keys alone: a `Multikey`
+    /// whose codec names a private key codec rejects on the rule.
+    ///
+    /// **Recovery**: publish the public key of the pair, and keep the
+    /// private key in the provider.
+    #[error("the multikey at {path:?} under /kem/ carries private key material")]
+    KemPathPrivateKey {
+        /// the path of the private key
+        path: String,
+    },
+
+    /// A key publication under `/kem/` names no KEM key of this build
+    ///
+    /// The KEM rule holds every published key under `/kem/` to the KEM
+    /// public-key codecs the build's encapsulation gate seals to: a
+    /// signing key, a plain X25519 key, and a KEM codec the active
+    /// profile leaves out of its list, the X25519 hybrid rows under the
+    /// `pqc` profile included, all reject on the rule.
+    ///
+    /// **Recovery**: publish a KEM public key whose codec the build's
+    /// KEM list carries, and put a signing key under `/keys/`.
+    #[error("the multikey {codec} at {path:?} names no KEM key of this build")]
+    KemPathNotKemKey {
+        /// the path of the non-KEM key
+        path: String,
+        /// the codec of the published key
+        codec: multi_codec::Codec,
+    },
 }
 
 /// Errors of the genesis ceremony
