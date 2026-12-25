@@ -26,7 +26,7 @@ use multi_proof::{Builder as ContainerBuilder, PublicValue};
 use multi_sig::Multisig;
 use multi_trait::Null as _;
 use multi_transcript::ValueIndex;
-use multi_vlad::{Builder as VladBuilder, Vlad};
+use multi_vlad::{Minted, Vlad};
 use provenance_log::engine::LockInstruction;
 use provenance_log::entry::BuildInputs;
 use provenance_log::error::Error as PlogError;
@@ -514,7 +514,7 @@ impl Site {
         // stateful key
         let genesis_container = provenance_log::transcripts::genesis_lock(&ephemeral_public)
             .expect("the fixture genesis lock builds");
-        let (vlad, leaf_one) = VladBuilder::default()
+        let (Minted { vlad, commit }, leaf_one) = provenance_log::wire::vlad_builder()
             .with_signing_key(&ephemeral)
             .with_message(&provenance_log::wire::vlad_message_bytes(
                 &genesis_container,
@@ -562,6 +562,7 @@ impl Site {
         };
         let genesis_entry = provenance_log::entry::Builder::new()
             .with_vlad(&vlad)
+            .with_vlad_commit(&commit)
             .with_seqno(&SeqNo::FIRST)
             .with_ops(&ops)
             .try_build(&Kvp::new(), &proposed, &provider, &input)
@@ -1110,19 +1111,6 @@ impl CryptoProvider for NullProvider {
     }
 }
 
-/// the VLAD of the store-only fixtures: one real VLAD of the build's
-/// genesis suite over a fixed container body, because multi-vlad 0.11
-/// decodes the null sentinel no more
-#[must_use]
-pub fn fixture_vlad() -> Vlad {
-    VladBuilder::default()
-        .with_signing_key(&merkle_lamport_vlad_key())
-        .with_message(&multi_vlad::container(b"store-only fixture"))
-        .try_build_advance()
-        .expect("the fixture VLAD builds")
-        .0
-}
-
 /// builds one store-only entry over the null provider
 ///
 /// The store-only suites exercise the pair store's bookkeeping alone, so
@@ -1158,7 +1146,7 @@ pub fn kv_entry(ops: &[Op]) -> Entry {
         genesis: false,
     };
     provenance_log::entry::Builder::new()
-        .with_vlad(&fixture_vlad())
+        .with_vlad(&Vlad::default())
         .with_seqno(&SeqNo::FIRST)
         .with_ops(ops)
         .try_build(&committed, &proposed, &provider, &inputs)
@@ -1195,7 +1183,7 @@ pub fn raw_entry(ops: &[Op]) -> Entry {
         genesis: false,
     };
     provenance_log::entry::Builder::new()
-        .with_vlad(&fixture_vlad())
+        .with_vlad(&Vlad::default())
         .with_seqno(&SeqNo::FIRST)
         .with_ops(ops)
         .try_build(&committed, &committed, &provider, &inputs)

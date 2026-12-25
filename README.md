@@ -27,6 +27,7 @@ historical entries.
 - Virtual key-value store: entries contain operations that modify a virtual key-value store, and the entry's bindings list carries the lock each operation's position answers to.
 - Delegation support: fine-grained authority delegation through bindings added to, removed from, or replaced in the entry's bindings list, each gated over the governing list the entry before it landed.
 - Forking support: multiple logs can share history via VLAD identifiers.
+- Compact identity: a VLAD is the genesis lock beside the 64-octet digest of its one-time identity commit, a few hundred octets in all, and every entry names its log through the 69-octet VLAD address. The commit itself rides the genesis entry alone.
 
 ## Install
 
@@ -63,9 +64,10 @@ The `genesis` module carries the canonical genesis ceremony. One call to
 `provenance_log::genesis::run(threshold, share_count, rng)` mints the
 canonical genesis as one construction: the two-leaf standing keys of the
 `lamport-merkle-blake3-256-v1` suite, the ephemeral two-leaf binding pair, the
-VLAD whose combined commit signs the genesis lock, the t-of-n recovery share
-set, and the genesis entry the log's own replay validates before anything
-returns. An aborted ceremony publishes nothing, and the published `Genesis`
+VLAD whose combined commit signs the genesis lock (the VLAD carries the lock
+and the digest of the commit; the commit rides the genesis entry at the `vlad`
+proof name), the t-of-n recovery share set, and the genesis entry the log's
+own replay validates before anything returns. An aborted ceremony publishes nothing, and the published `Genesis`
 set returns as one unit — the log, the VLAD, the genesis entry, the advanced
 primary key, and the recovery shares. Each standing key spends leaf 0 on its
 own possession proof, so the returned key states carry the leaves their

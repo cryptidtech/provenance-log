@@ -29,7 +29,7 @@ use multi_key::{Builder as KeyBuilder, Multikey, ViewBuilder};
 use multi_proof::{Builder as ContainerBuilder, PublicValue, Reference};
 use multi_trait::Null as _;
 use multi_transcript::ValueIndex;
-use multi_vlad::Builder as VladBuilder;
+use multi_vlad::Minted;
 use multi_vlad::Vlad;
 use provenance_log::entry::BuildInputs;
 use provenance_log::key::Key;
@@ -156,7 +156,7 @@ fn site_genesis() -> Site {
 
     // the site VLAD: the combined commit over the standing lock's bytes,
     // so the genesis entry's root binding is the lock the VLAD carries
-    let vlad = VladBuilder::default()
+    let Minted { vlad, commit } = provenance_log::wire::vlad_builder()
         .with_signing_key(&primary)
         .with_message(&provenance_log::wire::vlad_message_bytes(&root_lock))
         .try_build()
@@ -191,6 +191,7 @@ fn site_genesis() -> Site {
     );
     let genesis_entry = entry::Builder::new()
         .with_vlad(&vlad)
+        .with_vlad_commit(&commit)
         .with_seqno(&SeqNo::FIRST)
         .with_ops(&ops)
         .try_build(&Kvp::new(), &proposed, &provider, &inputs)

@@ -33,3 +33,17 @@ pub fn container_wire(container: &Multiproof) -> Vec<u8> {
 pub fn vlad_message_bytes(container: &Multiproof) -> Vec<u8> {
     container.encode()
 }
+
+/// the VLAD builder of the log: the multi-vlad builder over the address
+/// digest codec of the build
+///
+/// The verification rebuilds the VLAD of a log from the identity commit
+/// the genesis entry carries, under [the address digest
+/// codec](crate::entry::ADDRESS_DIGEST_CODEC) of the build, so a VLAD
+/// minted under another commit digest codec names no log this build
+/// verifies. Every VLAD of a log mints through this builder, or through
+/// the genesis ceremony, which uses it.
+#[must_use]
+pub fn vlad_builder() -> multi_vlad::Builder {
+    multi_vlad::Builder::default().with_commit_codec(crate::entry::ADDRESS_DIGEST_CODEC)
+}

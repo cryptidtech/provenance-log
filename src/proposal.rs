@@ -60,7 +60,6 @@ use crate::proof::{Multiproof, Purpose};
 use crate::value::Value;
 use multi_codec::Codec;
 use multi_proof::PublicValue;
-use multi_trait::TryDecodeFrom;
 use multi_util::CodecInfo;
 use multi_vlad::Vlad;
 use std::collections::BTreeSet;
@@ -528,9 +527,10 @@ pub(crate) fn check_gate_rules(
 /// the exact-proofs rule of rule 9
 ///
 /// `Entry.proofs` holds exactly the proof names the decision rule
-/// requires: the `entry` run, and the op and binding runs of the
+/// requires: the `entry` run, the op and binding runs of the
 /// governing bindings, whose publication runs prove the possession of
-/// every key the entry writes through the binding at `/keys`.
+/// every key the entry writes through the binding at `/keys`, and the
+/// `vlad` identity commit of a genesis entry.
 ///
 /// # Errors
 ///
@@ -548,6 +548,10 @@ pub(crate) fn check_exact_proofs(
         required.insert(run.name);
     }
     required.insert(ProofName::entry());
+    // the identity commit of the VLAD rides the genesis entry alone
+    if entry.is_genesis() {
+        required.insert(ProofName::vlad());
+    }
     for name in entry.proof_names() {
         if !required.contains(name) {
             return Err(ProposalError::ExtraProof {
@@ -575,35 +579,45 @@ pub(crate) fn check_exact_proofs(
 /// governing list, or over the binding list the genesis entry stages.
 ///
 /// The genesis branch holds the genesis model before any run resolves:
-/// the VLAD carries the verifier-only container, a container with a
-/// prover transcript rejects, the ephemeral slot key of the table
+/// the entry carries the identity commit of the VLAD at the `vlad`
+/// proof name, the commit mints one VLAD under the address digest codec
+/// of the build, the VLAD address of the entry is the address of that
+/// VLAD, the VLAD carries the verifier-only container, a container with
+/// a prover transcript rejects, the ephemeral slot key of the table
 /// decodes and passes [`crate::genesis::genesis_ephemeral_key_gate`],
-/// the container rebuilds from the slot byte-for-byte, and the VLAD
+/// the container rebuilds from the slot byte-for-byte, and the commit
 /// signature verifies under the slot key.
 ///
 /// # Errors
 ///
-/// Reports the VLAD decode failures of a genesis entry, the genesis
+/// Reports the commit rejections of a genesis entry, the genesis
 /// model rejections of [`ProposalError`], and
 /// [`LogError::VerifyFailed`] for a governing list that carries no
 /// binding at the root for a normal entry.
 ///
 pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<Runs, crate::Error> {
     let authorization = if entry.is_genesis() {
-        let vlad_wire = entry.vlad_bytes();
-        let (vlad, tail) =
-            Vlad::try_decode_from(vlad_wire.as_slice()).map_err(|why| LogError::VerifyFailed {
-                msg: format!("the genesis entry carries no decodable VLAD: {why}"),
-                seqno: Some(entry.seqno().as_u64()),
-                entry_link: Some(entry.address().clone()),
+        // the identity commit: the combined one-time signature the
+        // genesis entry carries at the vlad name, whose digest the VLAD
+        // names. The VLAD rebuilds from the commit alone, under the
+        // address digest codec of the build, so the entry carries every
+        // byte its identity verifies through
+        let commit = entry
+            .vlad_commit()?
+            .ok_or(ProposalError::MissingVladCommit)?;
+        let vlad =
+            Vlad::from_commit(&commit, crate::entry::ADDRESS_DIGEST_CODEC).map_err(|why| {
+                ProposalError::VladCommitInvalid {
+                    why: why.to_string(),
+                }
             })?;
-        if !tail.is_empty() {
-            return Err(LogError::VerifyFailed {
-                msg: "the genesis entry carries bytes after its VLAD".to_string(),
-                seqno: Some(entry.seqno().as_u64()),
-                entry_link: Some(entry.address().clone()),
-            }
-            .into());
+        // the identity field of the entry is the address of the VLAD the
+        // commit mints: a log of another build profile names itself
+        // first, and then a genesis entry grafted onto another identity
+        // rejects here
+        crate::entry::check_build_profile(entry.vlad())?;
+        if crate::entry::vlad_address(&vlad)? != *entry.vlad() {
+            return Err(ProposalError::VladAddressMismatch.into());
         }
         let genesis =
             Multiproof::try_from(vlad.message()).map_err(|why| LogError::VerifyFailed {
@@ -632,32 +646,16 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
             return Err(ProposalError::GenesisLockNotCanonical.into());
         }
         // the VLAD commitment: the combined signature embeds the
-        // container bytes as its message, and the slot public key
-        // verifies the signature through the multi-key verify view, the
-        // same pairing the provider's combined-signature check runs. The
-        // slot is public evidence of the ceremony, so the check runs on
-        // the public form: a multi-vlad `verify` call needs the spent
-        // private codec and a published log carries only the public
-        // bytes.
-        let commitment = vlad.multisig();
-        if commitment.message.as_slice() != vlad.message() {
-            return Err(ProposalError::VladSignatureInvalid {
-                why: "the combined signature does not carry the container bytes it commits"
-                    .to_string(),
-            }
-            .into());
-        }
-        let view = multi_key::ViewBuilder::new(&ephemeral)
-            .verify()
-            .build()
+        // container bytes as its message and hashes to the digest the
+        // VLAD carries — the multi-vlad binding — and the slot public key
+        // verifies the signature. The slot is public evidence of the
+        // ceremony, so the check runs on the public form: multi-vlad's
+        // verify takes the public key, pins the commit's codec to the
+        // key's signature row, and reads the depth off the commit.
+        vlad.verify(&commit, &ephemeral)
             .map_err(|why| ProposalError::VladSignatureInvalid {
                 why: why.to_string(),
             })?;
-        multi_key::VerifyView::verify(&*view, commitment, Some(&commitment.message)).map_err(
-            |why| ProposalError::VladSignatureInvalid {
-                why: why.to_string(),
-            },
-        )?;
         RunAuthority::Genesis(genesis)
     } else {
         let root = Key::default();

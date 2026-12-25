@@ -26,7 +26,7 @@ mod common;
 /// genesis link CIDs, whose readable form rides the `cid` struct. The
 /// entry proof carries the fixed multisig frame the null provider
 /// signs, whose readable form is one base58btc string.
-const EXPECTED_ENTRY_JSON: &str = r##"{"version":8,"vlad":{"multisig":{"codec":"identity","message":"f00","attributes":[]}},"prev":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"lipmaa":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"seqno":0,"ops":[{"Update":{"path":"/one","value":{"Str":"one"}}}],"locks":[{"path":"/","container":{"purpose":"event-authorization","family":"signature","public_values":[{"bytes":"zL"},{"reference":"/proofs/entry"},{"bytes":"zCSjSaz4"},{"reference":"/entry"},{"bytes":"z3BKX6hjk68ubGCCo6"},{"reference":"/keys/recovery"},{"reference":"/keys/primary"},{"reference":"signer"}],"verifier":"zBWG8w7iLK824QZdWfDLE6xT1AJq","prover":"z8fNdhVVgxKqRiK83"}}],"proofs":{"entry":"z2HVrfCHw7nz4PiwxxM1E45sgib9UY58NW6E"}}"##;
+const EXPECTED_ENTRY_JSON: &str = r##"{"version":9,"vlad":VLAD_ADDRESS,"prev":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"lipmaa":{"version":1,"encoding":"identity","hash":{"codec":"identity","hash":"f00"}},"seqno":0,"ops":[{"Update":{"path":"/one","value":{"Str":"one"}}}],"locks":[{"path":"/","container":{"purpose":"event-authorization","family":"signature","public_values":[{"bytes":"zL"},{"reference":"/proofs/entry"},{"bytes":"zCSjSaz4"},{"reference":"/entry"},{"bytes":"z3BKX6hjk68ubGCCo6"},{"reference":"/keys/recovery"},{"reference":"/keys/primary"},{"reference":"signer"}],"verifier":"zBWG8w7iLK824QZdWfDLE6xT1AJq","prover":"z8fNdhVVgxKqRiK83"}}],"proofs":{"entry":"z2HVrfCHw7nz4PiwxxM1E45sgib9UY58NW6E"}}"##;
 
 #[test]
 fn test_the_value_round_trips_json() {
@@ -93,34 +93,23 @@ fn test_the_entry_round_trips_json() {
 
 /// the readable JSON vector of one store-only entry
 ///
-/// The vector pins the readable form: the version, the VLAD, the
-/// CID-form links, the sequence number, the ops, the bindings, and
+/// The vector pins the readable form: the version, the VLAD address,
+/// the CID-form links, the sequence number, the ops, the bindings, and
 /// the proofs. The links of the genesis fixture are the null CID,
 /// whose readable form is one `cid` struct of the version codec, the
-/// target encoding, and the hash.
+/// target encoding, and the hash. The VLAD address digests under the
+/// address codec of the build, so the vector names it through the
+/// readable CID of the fixture's own address.
 #[test]
 fn test_the_readable_entry_pins_the_json_vector() {
     let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
     let text = serde_json::to_string(&entry).expect("the entry serializes");
-    // the fixture VLAD mints fresh per call, so the vector pins every
-    // field beside it and holds the vlad field to the multisig struct
-    let mut actual: serde_json::Value = serde_json::from_str(&text).expect("the text parses");
-    let mut expected: serde_json::Value =
-        serde_json::from_str(EXPECTED_ENTRY_JSON).expect("the vector parses");
-    let vlad = actual
-        .as_object_mut()
-        .expect("the entry is an object")
-        .remove("vlad")
-        .expect("the entry carries the vlad");
+    let address = serde_json::to_string(entry.vlad()).expect("the address serializes");
     assert!(
-        vlad.get("multisig").is_some(),
-        "the vlad is the multisig struct"
+        address.starts_with(r##"{"version":1,"encoding":"vlad","hash":{"codec":"##),
+        "the VLAD address is one cid struct over the vlad codec: {address}"
     );
-    expected
-        .as_object_mut()
-        .expect("the vector is an object")
-        .remove("vlad");
-    assert_eq!(actual, expected);
+    assert_eq!(text, EXPECTED_ENTRY_JSON.replace("VLAD_ADDRESS", &address));
 }
 
 /// the readable entry rejects an invalid proof name

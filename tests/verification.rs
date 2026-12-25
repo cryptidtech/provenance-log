@@ -505,8 +505,8 @@ fn the_genesis_entry_carries_exactly_its_published_proofs() {
     let names: Vec<&str> = genesis.proof_names().map(ProofName::as_str).collect();
     assert_eq!(
         names,
-        vec!["entry", "op/0/lock/1", "op/1/lock/1"],
-        "the publication proofs of the published keys ride their run names",
+        vec!["entry", "op/0/lock/1", "op/1/lock/1", "vlad"],
+        "the publication proofs of the published keys ride their run names, beside the identity commit",
     );
     // the root binding of the genesis entry is the genesis lock the VLAD
     // carries as its message: the compare the gate holds a genesis

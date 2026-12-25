@@ -443,7 +443,6 @@ mod tests {
     use multi_cid::Cid;
     use multi_trait::Null as _;
     use multi_util::{Varbytes, Varuint};
-    use multi_vlad::Vlad;
     use std::collections::BTreeMap;
 
     /// the key of one name path
@@ -493,7 +492,7 @@ mod tests {
     fn entry_with_ops(ops: &[Op]) -> Entry {
         Entry {
             version: Version::CURRENT,
-            vlad: Vlad::default(),
+            vlad: Cid::null(),
             prev: Cid::null(),
             lipmaa: Cid::null(),
             seqno: SeqNo::FIRST,

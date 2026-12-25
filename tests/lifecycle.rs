@@ -28,7 +28,7 @@ use multi_codec::Codec;
 use multi_key::{Builder as MultikeyBuilder, Multikey};
 use multi_proof::PublicValue;
 use multi_trait::{EncodeInto as _, TryDecodeFrom as _};
-use multi_vlad::Builder as VladBuilder;
+use multi_vlad::Minted;
 use provenance_log::engine::LockInstruction;
 use provenance_log::entry::{BuildInputs, Builder as EntryBuilder};
 use provenance_log::error::{EntryError, Error as PlogError, LogError, ProposalError};
@@ -157,7 +157,7 @@ fn tampered_log_with_bindings(
     ring: Vec<Multikey>,
     bindings: Vec<LockBinding>,
 ) -> Log {
-    let (vlad, _leaf) = VladBuilder::default()
+    let (Minted { vlad, commit }, _leaf) = provenance_log::wire::vlad_builder()
         .with_signing_key(commit_key)
         .with_message(&vlad_message_bytes(container))
         .try_build_advance()
@@ -187,6 +187,7 @@ fn tampered_log_with_bindings(
     };
     let entry = EntryBuilder::new()
         .with_vlad(&vlad)
+        .with_vlad_commit(&commit)
         .with_seqno(&SeqNo::FIRST)
         .with_ops(&ops)
         .try_build(&Kvp::new(), &proposed, &builder, &inputs)

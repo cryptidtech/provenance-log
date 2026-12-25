@@ -51,6 +51,10 @@
 //!   consumed thread through the verification, and the site persists the
 //!   positions the admission grew
 //! - **Forking Support**: Multiple logs can share history via VLAD identifiers
+//! - **Compact Identity**: Every entry names its log through the 69-octet
+//!   VLAD address, and the VLAD itself is the genesis lock beside the
+//!   digest of its one-time identity commit; the commit rides the genesis
+//!   entry alone, at the `vlad` proof name
 //!
 //! ## The Verification of an Entry
 //!

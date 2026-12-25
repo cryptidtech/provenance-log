@@ -157,7 +157,7 @@ multi-sponge = { version = "0.8", default-features = false, features = [
 multi-transcript = { version = "0.7", default-features = false }
 multi-trait = { version = "2.0", default-features = false }
 multi-util = { version = "4", default-features = false }
-multi-vlad = { version = "0.11", default-features = false }
+multi-vlad = { version = "0.12", default-features = false, git = "https://github.com/cryptidtech/multi-vlad.git", rev = "bc985d73715ac4ee34b2e5bb1e9ac073bac5a5cc" }
 multi-mpcith = { version = "0.6", optional = true, default-features = false }
 serde = { version = "1.0", default-features = false, features = [
     "alloc",
@@ -230,6 +230,11 @@ required-features = ["multiformats"]
 [[test]]
 name = "kvp_operations"
 path = "tests/kvp_operations.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "identity"
+path = "tests/identity.rs"
 required-features = ["multiformats"]
 
 [[test]]

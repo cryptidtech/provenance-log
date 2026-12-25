@@ -35,7 +35,7 @@ use common::{
     merkle_lamport_vlad_key, ml_dsa_key_of, next_seqno, public_bytes, value_op,
 };
 use multi_key::Multikey;
-use multi_vlad::{Builder as VladBuilder, Vlad};
+use multi_vlad::{Minted, Vlad};
 use provenance_log::Entry;
 use provenance_log::entry::{BuildInputs, Builder as EntryBuilder};
 use provenance_log::error::{Error as PlogError, LogError, ProposalError};
@@ -98,7 +98,7 @@ fn genesis_attempt(
     container: &Multiproof,
 ) -> Result<Log, PlogError> {
     let ephemeral_public = public_bytes(ephemeral);
-    let (vlad, leaf_one) = VladBuilder::default()
+    let (Minted { vlad, commit }, leaf_one) = provenance_log::wire::vlad_builder()
         .with_signing_key(ephemeral)
         .with_message(&wire::vlad_message_bytes(container))
         .try_build_advance()
@@ -133,6 +133,7 @@ fn genesis_attempt(
     };
     let genesis_entry = EntryBuilder::new()
         .with_vlad(&vlad)
+        .with_vlad_commit(&commit)
         .with_seqno(&provenance_log::types::SeqNo::FIRST)
         .with_ops(&ops)
         .try_build(&Kvp::new(), &proposed, &build_provider, &input)

@@ -105,11 +105,55 @@ pub enum EntryError {
     #[error("Invalid provenance entry version {0}")]
     InvalidVersion(usize),
 
-    /// VLAD identifier not provided to builder
+    /// VLAD identifier not provided to builder, or the null VLAD address
+    /// on the wire
     ///
-    /// **Recovery**: Call `builder.with_vlad(&vlad)` before building.
+    /// **Recovery**: Call `builder.with_vlad(&vlad)` or
+    /// `builder.with_vlad_address(&address)` before building.
     #[error("missing vlad")]
     MissingVlad,
+    /// A genesis build staged no identity commit of the VLAD
+    ///
+    /// The genesis entry carries the combined one-time signature whose
+    /// digest the VLAD names at the `vlad` proof name, so the
+    /// verification rebuilds the VLAD from it.
+    ///
+    /// **Recovery**: Call `builder.with_vlad_commit(&commit)` with the
+    /// commit the VLAD build minted.
+    #[error("the genesis build staged no identity commit of the VLAD")]
+    MissingVladCommit,
+    /// A non-genesis build staged an identity commit of the VLAD
+    ///
+    /// The genesis entry alone carries the commit: every later entry
+    /// names the log through the VLAD address, and the exact-proofs rule
+    /// rejects the `vlad` name outside the genesis entry.
+    ///
+    /// **Recovery**: stage the commit on the genesis build alone.
+    #[error("a non-genesis build staged an identity commit of the VLAD")]
+    UnexpectedVladCommit,
+    /// A genesis build staged the VLAD address, not the VLAD
+    ///
+    /// The genesis build binds the staged commit to the staged VLAD
+    /// before any run, so it needs the VLAD itself. The address path is
+    /// the non-genesis path: an appender names its log through the
+    /// address the log's entries carry.
+    ///
+    /// **Recovery**: call `builder.with_vlad(&vlad)` on the genesis
+    /// build.
+    #[error("a genesis build staged the VLAD address, not the VLAD")]
+    GenesisNeedsVlad,
+    /// The version codec of the VLAD address is not the CID version one
+    ///
+    /// The identity field of an entry carries CID version one over the
+    /// VLAD codec: every other version codec rejects at decode.
+    #[error("the vlad address carries the CID version codec {0:?}, not the version one")]
+    InvalidVladLinkVersion(multi_codec::Codec),
+    /// The target codec of the VLAD address is not the VLAD codec
+    #[error("the vlad address targets the codec {0:?}, not the vlad codec")]
+    InvalidVladLinkTargetCodec(multi_codec::Codec),
+    /// The digest of the VLAD address is not the 64-octet address digest
+    #[error("the vlad address digest carries {0} octets, not the 64-octet address digest")]
+    InvalidVladLinkDigest(usize),
     /// The version codec of an entry link is not the CID version one
     ///
     /// The links of an entry carry CID version one, or the null CID of a
@@ -623,9 +667,71 @@ pub enum ProposalError {
     #[error("the container the VLAD carries is not the canonical genesis lock")]
     GenesisLockNotCanonical,
 
+    /// The genesis entry carries no identity commit of the VLAD
+    ///
+    /// The genesis entry carries the combined one-time signature whose
+    /// digest the VLAD names at the `vlad` proof name, and the gate
+    /// rebuilds the VLAD from it. An entry without the commit names no
+    /// VLAD the gate can verify.
+    ///
+    /// **Recovery**: stage the commit of the VLAD build on the genesis
+    /// entry through `Builder::with_vlad_commit`.
+    #[error("the genesis entry carries no identity commit of the VLAD")]
+    MissingVladCommit,
+
+    /// The identity commit of the genesis entry mints no VLAD
+    ///
+    /// The gate rebuilds the VLAD from the commit the genesis entry
+    /// carries: the commit must be combined, its message must carry the
+    /// container form, and its digest must carry the 64-octet address
+    /// form. A commit the multi-vlad rules reject names no VLAD.
+    ///
+    /// **Recovery**: carry the commit the VLAD build minted.
+    #[error("the identity commit of the genesis entry mints no VLAD: {why}")]
+    VladCommitInvalid {
+        /// the multi-vlad rejection text of the commit
+        why: String,
+    },
+
+    /// The VLAD address of the genesis entry is not the address of the
+    /// VLAD its commit mints
+    ///
+    /// The gate holds the identity field of the genesis entry to the
+    /// address of the VLAD it rebuilds from the commit, so a genesis
+    /// entry whose address names another VLAD rejects: a log cannot
+    /// graft its genesis onto another identity.
+    ///
+    /// **Recovery**: build the genesis entry over the VLAD its commit
+    /// mints.
+    #[error(
+        "the VLAD address of the genesis entry is not the address of the VLAD its commit mints"
+    )]
+    VladAddressMismatch,
+
+    /// The VLAD address of an entry digests under another build's codec
+    ///
+    /// The identifiers of a log are build-scoped: the VLAD address, the
+    /// entry address, and the VLAD commit digest all ride the address
+    /// digest codec of the build (BLAKE3 at 64 octets, SHA2-512 under
+    /// `fips`), so a log built over one profile carries addresses this
+    /// build cannot recompute. The check names the profile mismatch
+    /// before the address compare, so a `fips` log under the default
+    /// build reads as a profile mismatch, not as a grafted genesis.
+    ///
+    /// **Recovery**: verify the log over the build that minted it.
+    #[error(
+        "the VLAD address digests under {carried}, not the {expected} of this build: the log was built over another profile"
+    )]
+    BuildProfileMismatch {
+        /// the digest codec the VLAD address of the entry carries
+        carried: multi_codec::Codec,
+        /// the address digest codec of this build
+        expected: multi_codec::Codec,
+    },
+
     /// The VLAD signature of a published genesis log does not verify
     ///
-    /// The gate verifies the VLAD signature under the decoded slot key,
+    /// The gate verifies the identity commit under the decoded slot key,
     /// so a commitment the ephemeral identity key carries not rejects.
     ///
     /// **Recovery**: commit the VLAD over the container with the

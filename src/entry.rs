@@ -3,9 +3,19 @@
 //! The entry of a provenance log
 //!
 //! An entry is one authenticated state change of the log. The fields sit
-//! in the wire in one order: the version, the VLAD, the previous link, the
-//! lipmaa link, the sequence number, the operations, the lock bindings,
-//! and the proofs.
+//! in the wire in one order: the version, the VLAD address, the previous
+//! link, the lipmaa link, the sequence number, the operations, the lock
+//! bindings, and the proofs.
+//!
+//! The VLAD address is the CID of the canonical bytes of the VLAD of the
+//! log, in the form [`vlad_address`](crate::entry::vlad_address) computes: one CID version one whose
+//! target codec is the VLAD codec and whose multihash is the 64-octet
+//! address digest. Every entry of a log carries the same address, so an
+//! entry names its log in 69 octets whatever the VLAD weighs. The genesis
+//! entry carries the identity commit of the VLAD — the one-time signature
+//! whose digest the VLAD names — at the `vlad` proof name, and the
+//! verification rebuilds the VLAD from that commit and holds the address
+//! to it.
 //!
 //! The lock bindings are the full binding set of the log after the entry,
 //! in ascending path order, with one binding per path. The binding at the
@@ -36,7 +46,7 @@
 //! entry-authorization prover run over the entry that carries every
 //! other proof.
 
-use crate::error::{EntryError, Error};
+use crate::error::{EntryError, Error, ProposalError};
 use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY, MAX_PROOFS_PER_ENTRY};
 use crate::lock::{LockBinding, ProofName};
 use crate::op::Op;
@@ -52,6 +62,7 @@ use multi_cid::Cid;
 use multi_codec::Codec;
 use multi_hash::{Builder as MultihashBuilder, Multihash};
 use multi_proof::{Context, CryptoProvider, Stack};
+use multi_sig::Multisig;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, Null as _, TryDecodeFrom};
 use multi_util::{BaseEncoded, CodecInfo, EncodingInfo, Varbytes};
 use multi_vlad::Vlad;
@@ -69,6 +80,10 @@ pub const ENTRY_ADDRESS_DIGEST_LEN: usize = 64;
 /// the proof name of the entry-authorization proof
 pub const ENTRY_PROOF_NAME: &str = "entry";
 
+/// the proof name of the identity commit of the VLAD, which the genesis
+/// entry alone carries
+pub const VLAD_PROOF_NAME: &str = "vlad";
+
 /// An Entry holds one authenticated state change of a provenance log
 ///
 /// The operations apply to the name-value store. The lock bindings are
@@ -83,8 +98,9 @@ pub const ENTRY_PROOF_NAME: &str = "entry";
 pub struct Entry {
     /// the entry wire version
     pub(crate) version: Version,
-    /// long lived address for this provenance log
-    pub(crate) vlad: Vlad,
+    /// the address of the long lived address of this provenance log: the
+    /// CID of the canonical VLAD bytes
+    pub(crate) vlad: Cid,
     /// the CID of the previous entry address
     pub(crate) prev: Cid,
     /// lipmaa link provides O(log n) traversal between entries, in the
@@ -240,7 +256,25 @@ pub(crate) fn wire_len(count: u64, cap: usize) -> Result<usize, usize> {
     Ok(len)
 }
 
-/// the entry address digest of canonical entry bytes
+/// the hash codec of the address digests and of the VLAD commit digest
+///
+/// BLAKE3 at the 64-octet output under the default build, and SHA2-512
+/// under the `fips` build. The entry address, the VLAD address, and the
+/// commit digest the VLAD of a log carries all ride this codec, so a log
+/// built under one build verifies under the same build alone.
+#[cfg(feature = "fips")]
+pub const ADDRESS_DIGEST_CODEC: Codec = Codec::Sha2512;
+
+/// the hash codec of the address digests and of the VLAD commit digest
+///
+/// BLAKE3 at the 64-octet output under the default build, and SHA2-512
+/// under the `fips` build. The entry address, the VLAD address, and the
+/// commit digest the VLAD of a log carries all ride this codec, so a log
+/// built under one build verifies under the same build alone.
+#[cfg(not(feature = "fips"))]
+pub const ADDRESS_DIGEST_CODEC: Codec = Codec::Blake3;
+
+/// the 64-octet address digest of one canonical byte string
 ///
 /// The digest is the 64-octet blake3 output under the default build and
 /// the SHA2-512 digest under the `fips` build, so the address multihash
@@ -250,20 +284,100 @@ pub(crate) fn wire_len(count: u64, cap: usize) -> Result<usize, usize> {
 /// # Errors
 ///
 /// Returns the multihash rejection of the builder.
-pub(crate) fn entry_address(canonical: &[u8]) -> Result<Multihash, multi_hash::Error> {
-    #[cfg(feature = "fips")]
-    {
-        let mut builder = MultihashBuilder::new(Codec::Sha2512)?;
-        builder.update(canonical);
-        builder.try_build()
-    }
-    #[cfg(not(feature = "fips"))]
-    {
-        let mut builder = MultihashBuilder::new(Codec::Blake3)?;
-        builder.update(canonical);
+pub(crate) fn address_digest(canonical: &[u8]) -> Result<Multihash, multi_hash::Error> {
+    let mut builder = MultihashBuilder::new(ADDRESS_DIGEST_CODEC)?;
+    builder.update(canonical);
+    if ADDRESS_DIGEST_CODEC == Codec::Blake3 {
         builder.output_len(ENTRY_ADDRESS_DIGEST_LEN);
-        builder.try_build()
     }
+    builder.try_build()
+}
+
+/// the entry address digest of canonical entry bytes
+///
+/// # Errors
+///
+/// Returns the multihash rejection of the builder.
+pub(crate) fn entry_address(canonical: &[u8]) -> Result<Multihash, multi_hash::Error> {
+    address_digest(canonical)
+}
+
+/// the VLAD address of one VLAD: the identity field every entry of the
+/// log carries
+///
+/// The address is one CID version one whose target codec is the VLAD
+/// codec and whose multihash is the 64-octet [address digest](ADDRESS_DIGEST_CODEC)
+/// of the canonical multiformats bytes of the VLAD. The form is the
+/// entry-address form over the VLAD codec, so the address weighs 70
+/// octets whatever the VLAD weighs.
+///
+/// # Errors
+///
+/// Returns the multihash rejection of the digest, and the CID rejection
+/// of the address form.
+pub fn vlad_address(vlad: &Vlad) -> Result<Cid, Error> {
+    let digest = address_digest(&vlad.encode_into())?;
+    multi_cid::cid::Builder::new(Codec::Cidv1)
+        .with_target_codec(Codec::Vlad)
+        .with_hash(&digest)
+        .try_build()
+        .map_err(Error::from)
+}
+
+/// the build profile of one VLAD address: its digest codec is the
+/// address digest codec of this build
+///
+/// The identifiers of a log are build-scoped: the VLAD address, the
+/// entry address, and the VLAD commit digest all ride
+/// [`ADDRESS_DIGEST_CODEC`], so a log built over another profile carries
+/// addresses this build cannot recompute. The verification names the
+/// profile mismatch before any address compare, so a `fips` log under
+/// the default build reads as a profile mismatch, not as a grafted
+/// genesis or a foreign entry.
+///
+/// # Errors
+///
+/// Returns [`ProposalError::BuildProfileMismatch`] with the carried and
+/// the expected codec.
+pub(crate) fn check_build_profile(address: &Cid) -> Result<(), ProposalError> {
+    let carried = address.hash.codec();
+    if carried != ADDRESS_DIGEST_CODEC {
+        return Err(ProposalError::BuildProfileMismatch {
+            carried,
+            expected: ADDRESS_DIGEST_CODEC,
+        });
+    }
+    Ok(())
+}
+
+/// the VLAD address form, or a rejection
+///
+/// The identity field of an entry is one CID whose version codec is the
+/// version one, whose target codec is the VLAD codec, and whose digest
+/// carries [`ENTRY_ADDRESS_DIGEST_LEN`] octets. The null CID rejects: an
+/// entry always names its log.
+///
+/// # Errors
+///
+/// Returns [`EntryError::MissingVlad`] for the null CID, and
+/// [`EntryError::InvalidVladLinkVersion`],
+/// [`EntryError::InvalidVladLinkTargetCodec`], or
+/// [`EntryError::InvalidVladLinkDigest`] for the CID field the check
+/// rejects.
+pub(crate) fn check_vlad_link(cid: &Cid) -> Result<(), EntryError> {
+    if cid.is_null() {
+        return Err(EntryError::MissingVlad);
+    }
+    if cid.codec() != Codec::Cidv1 {
+        return Err(EntryError::InvalidVladLinkVersion(cid.codec()));
+    }
+    if cid.target_codec != Codec::Vlad {
+        return Err(EntryError::InvalidVladLinkTargetCodec(cid.target_codec));
+    }
+    if cid.hash.as_ref().len() != ENTRY_ADDRESS_DIGEST_LEN {
+        return Err(EntryError::InvalidVladLinkDigest(cid.hash.as_ref().len()));
+    }
+    Ok(())
 }
 
 /// the entry CID of one entry-address multihash
@@ -369,10 +483,30 @@ impl Entry {
         self.seqno
     }
 
-    /// the canonical byte form of the VLAD of the log
+    /// the VLAD address of the log: the CID of the canonical VLAD bytes
+    ///
+    /// Every entry of a log carries the address [`vlad_address`]
+    /// computes over the log's VLAD. The genesis entry carries the
+    /// identity commit the address resolves through at the `vlad` proof
+    /// name, so a verifier rebuilds the VLAD from the commit and holds
+    /// the address to it.
     #[must_use]
-    pub fn vlad_bytes(&self) -> Vec<u8> {
-        self.vlad.encode_into()
+    pub const fn vlad(&self) -> &Cid {
+        &self.vlad
+    }
+
+    /// the identity commit of the VLAD, when the entry carries one
+    ///
+    /// The genesis entry alone carries the commit, at the `vlad` proof
+    /// name: the combined one-time signature over the genesis lock
+    /// whose digest the VLAD names.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`EntryError::ProofNotMultisig`] when the value at the
+    /// name decodes to no multisig.
+    pub fn vlad_commit(&self) -> Result<Option<Multisig>, Error> {
+        self.proof_multisig(&ProofName::vlad())
     }
 
     /// the CID of the previous link
@@ -438,7 +572,7 @@ impl Entry {
     ///
     /// Reports [`EntryError::ProofNotMultisig`] when the value of the
     /// name decodes to no multisig.
-    pub fn proof_multisig(&self, name: &ProofName) -> Result<Option<multi_sig::Multisig>, Error> {
+    pub fn proof_multisig(&self, name: &ProofName) -> Result<Option<Multisig>, Error> {
         let Some(bytes) = self.proof(name) else {
             return Ok(None);
         };
@@ -474,7 +608,7 @@ impl Entry {
     /// complete.
     pub(crate) fn staged(
         version: Version,
-        vlad: Vlad,
+        vlad: Cid,
         prev: Cid,
         lipmaa: Cid,
         seqno: SeqNo,
@@ -592,11 +726,21 @@ impl fmt::Debug for BuildInputs {
 #[derive(Debug, Default)]
 pub struct Builder {
     version: Option<Version>,
-    vlad: Option<Vlad>,
+    vlad: Option<Identity>,
+    vlad_commit: Option<Vec<u8>>,
     prev: Option<Cid>,
     lipmaa: Option<Cid>,
     seqno: Option<SeqNo>,
     ops: Vec<Op>,
+}
+
+/// the staged identity of one build: the VLAD itself, or its address
+#[derive(Debug)]
+enum Identity {
+    /// the VLAD, whose address the build computes
+    Vlad(Vlad),
+    /// the VLAD address, for a caller that holds the address alone
+    Address(Cid),
 }
 
 impl Builder {
@@ -618,9 +762,39 @@ impl Builder {
     }
 
     /// Set the VLAD of the log
+    ///
+    /// The build computes the [`vlad_address`] of the VLAD, the identity
+    /// field the entry carries, and holds a staged
+    /// [commit](Self::with_vlad_commit) to the VLAD before any run.
     #[must_use]
     pub fn with_vlad(mut self, vlad: &Vlad) -> Self {
-        self.vlad = Some(vlad.clone());
+        self.vlad = Some(Identity::Vlad(vlad.clone()));
+        self
+    }
+
+    /// Set the VLAD address of the log
+    ///
+    /// The path of a caller that holds the address alone: an appended
+    /// entry names its log through the address the log's entries carry,
+    /// so the build needs no VLAD. The build holds the address to the
+    /// [VLAD address form](vlad_address).
+    #[must_use]
+    pub fn with_vlad_address(mut self, address: &Cid) -> Self {
+        self.vlad = Some(Identity::Address(address.clone()));
+        self
+    }
+
+    /// Set the identity commit of the VLAD, for a genesis entry
+    ///
+    /// The genesis entry carries the combined one-time signature whose
+    /// digest the VLAD names at the `vlad` proof name, so the verification
+    /// rebuilds the VLAD from the commit. The build inserts the staged
+    /// commit before any run, so the entry proof commits to it, and
+    /// rejects a genesis build without one and a non-genesis build with
+    /// one.
+    #[must_use]
+    pub fn with_vlad_commit(mut self, commit: &Multisig) -> Self {
+        self.vlad_commit = Some(Vec::from(commit));
         self
     }
 
@@ -682,6 +856,11 @@ impl Builder {
     /// # Errors
     ///
     /// Returns [`EntryError::MissingVlad`] when no VLAD is staged, the
+    /// VLAD address form errors for a staged address outside the form,
+    /// [`EntryError::MissingVladCommit`] for a genesis build without a
+    /// staged commit, [`EntryError::UnexpectedVladCommit`] for a
+    /// non-genesis build with one, the multi-vlad rejection of a staged
+    /// commit the staged VLAD does not name, the
     /// entry cap errors when a staged section exceeds its cap, the
     /// canonical binding list errors, the keys-rule rejections of the
     /// staged operations, and the evaluation errors of the prover runs
@@ -702,7 +881,38 @@ impl Builder {
         if !version.is_supported() {
             return Err(EntryError::InvalidVersion(version.as_u64() as usize).into());
         }
-        let vlad = self.vlad.ok_or(EntryError::MissingVlad)?;
+        // the identity field: the address of the staged VLAD, or the
+        // staged address held to the address form
+        let vlad = match self.vlad.ok_or(EntryError::MissingVlad)? {
+            Identity::Vlad(vlad) => {
+                // a staged commit binds to the staged VLAD before any run
+                if let Some(commit) = self.vlad_commit.as_deref() {
+                    let commit = crate::serde::decode_proof_multisig(commit).map_err(|_| {
+                        EntryError::ProofNotMultisig {
+                            name: VLAD_PROOF_NAME.to_owned(),
+                        }
+                    })?;
+                    vlad.check_commit(&commit)?;
+                }
+                vlad_address(&vlad)?
+            }
+            Identity::Address(address) => {
+                // the address path is the non-genesis path: the genesis
+                // build binds its commit to the VLAD itself
+                if inputs.genesis {
+                    return Err(EntryError::GenesisNeedsVlad.into());
+                }
+                check_vlad_link(&address)?;
+                address
+            }
+        };
+        // the identity commit rides the genesis entry alone
+        if inputs.genesis && self.vlad_commit.is_none() {
+            return Err(EntryError::MissingVladCommit.into());
+        }
+        if !inputs.genesis && self.vlad_commit.is_some() {
+            return Err(EntryError::UnexpectedVladCommit.into());
+        }
         let seqno = self.seqno.unwrap_or(SeqNo::FIRST);
         let prev = self.prev.unwrap_or_else(Cid::null);
         let lipmaa = self.lipmaa.unwrap_or_else(Cid::null);
@@ -727,9 +937,10 @@ impl Builder {
         };
         proposal::check_keys_rule(&ops, governing)?;
         // the schedule the build runs, and the proof cap over its runs:
-        // one proof per required run, plus the entry authorization
+        // one proof per required run, plus the entry authorization, plus
+        // the identity commit of a genesis entry
         let runs = proposal::required_runs(&ops, governing, &bindings);
-        let required = runs.len().checked_add(1);
+        let required = runs.len().checked_add(1 + usize::from(inputs.genesis));
         match required {
             Some(count) if count > MAX_PROOFS_PER_ENTRY => {
                 return Err(EntryError::TooManyProofs(count, MAX_PROOFS_PER_ENTRY).into());
@@ -749,6 +960,17 @@ impl Builder {
             ops.clone(),
             bindings.clone(),
         );
+        // the identity commit of a genesis entry rides at the vlad name
+        // before any run, so every proof of the entry commits to it
+        if let Some(commit) = self.vlad_commit {
+            if crate::serde::decode_proof_multisig(&commit).is_err() {
+                return Err(EntryError::ProofNotMultisig {
+                    name: VLAD_PROOF_NAME.to_owned(),
+                }
+                .into());
+            }
+            staged.insert_proof(ProofName::vlad(), commit);
+        }
         // every run starts from the empty stack the run owns: the
         // interpreter replaces the caller stack with an empty one
         let mut stack = Stack::new();
@@ -874,7 +1096,7 @@ mod tests {
     use super::wire_count;
     use super::{
         BuildInputs, Builder, ENTRY_ADDRESS_DIGEST_LEN, ENTRY_PROOF_NAME, Entry, canonical_address,
-        check_link,
+        check_link, check_vlad_link,
     };
     use crate::error::ProposalError;
     use multi_key::Multikey;
@@ -887,13 +1109,49 @@ mod tests {
     /// whose fixed message and signature bytes keep the entries of the
     /// tests byte-deterministic.
     #[must_use]
-    fn null_multisig_frame() -> Vec<u8> {
-        let fixed = multi_sig::Builder::new(Codec::EddsaMsig)
+    fn null_multisig() -> multi_sig::Multisig {
+        multi_sig::Builder::new(Codec::EddsaMsig)
             .with_message_bytes(b"null provider")
             .with_signature_bytes(&[0xaa, 0xbb])
             .try_build()
-            .expect("the fixed multisig frame builds");
-        Vec::from(&fixed)
+            .expect("the fixed multisig frame builds")
+    }
+
+    /// the canonical bytes of [`null_multisig`]
+    #[must_use]
+    fn null_multisig_frame() -> Vec<u8> {
+        Vec::from(&null_multisig())
+    }
+
+    /// the VLAD address the tests stage: the address of the null VLAD
+    ///
+    /// The address form holds in every build, and the tests that build
+    /// over the null provider bind no commit to it.
+    #[must_use]
+    fn test_vlad_address() -> Cid {
+        super::vlad_address(&Vlad::default()).expect("the null VLAD digests")
+    }
+
+    /// one minted identity of the build's suite: a fresh depth-one
+    /// merkle-Lamport key signs a test container through the log's VLAD
+    /// builder, so the VLAD and its commit bind under every profile
+    #[must_use]
+    fn test_identity() -> multi_vlad::Minted {
+        #[cfg(feature = "fips")]
+        let codec = Codec::LamportMerkleSha2512Priv;
+        #[cfg(not(feature = "fips"))]
+        let codec = Codec::LamportMerkleBlake3512Priv;
+        let key =
+            multi_key::Builder::new_from_random_bytes_with_depth(codec, 1, &mut rand_010::rng())
+                .expect("the identity key stages")
+                .try_build()
+                .expect("the identity key mints");
+        crate::wire::vlad_builder()
+            .with_signing_key(&key)
+            .with_message(&multi_vlad::container(b"test identity"))
+            .try_build_advance()
+            .expect("the identity mints")
+            .0
     }
     use crate::error::{EntryError, Error};
     use crate::key::Key;
@@ -1087,8 +1345,8 @@ mod tests {
         // the sigil and the version
         u64::from(Codec::ProvenanceLogEntry).encode_into_buffer(&mut out);
         version.encode_into_buffer(&mut out);
-        // the vlad and the null links
-        out.extend(Vlad::default().encode_into());
+        // the vlad address and the null links
+        out.extend(test_vlad_address().encode_into());
         let null: Vec<u8> = Cid::null().encode_into();
         out.extend_from_slice(&null);
         out.extend_from_slice(&null);
@@ -1217,7 +1475,7 @@ mod tests {
         // one staged entry builds its proofs in one insert order...
         let mut entry = Entry::staged(
             Version::CURRENT,
-            Vlad::default(),
+            test_vlad_address(),
             Cid::null(),
             Cid::null(),
             SeqNo::FIRST,
@@ -1231,7 +1489,7 @@ mod tests {
         // ...and its double builds them in the reverse order
         let mut double = Entry::staged(
             Version::CURRENT,
-            Vlad::default(),
+            test_vlad_address(),
             Cid::null(),
             Cid::null(),
             SeqNo::FIRST,
@@ -1285,7 +1543,7 @@ mod tests {
         let lock = test_lock();
         // one descent, which the ascending order rejects
         let wire = hand_wire(
-            8,
+            Version::CURRENT.as_u64(),
             &[("/keys/b", lock.clone()), ("/keys/a", lock.clone())],
             &[],
         );
@@ -1296,7 +1554,7 @@ mod tests {
         );
         // one repeated path, which the same order check rejects
         let wire = hand_wire(
-            8,
+            Version::CURRENT.as_u64(),
             &[("/keys/a", lock.clone()), ("/keys/a", lock.clone())],
             &[],
         );
@@ -1312,7 +1570,7 @@ mod tests {
     fn test_reserved_binding_path_rejects() {
         let lock = test_lock();
         for path in ["/version/one", "/ctx/one", "/ops/0"] {
-            let wire = hand_wire(8, &[(path, lock.clone())], &[]);
+            let wire = hand_wire(Version::CURRENT.as_u64(), &[(path, lock.clone())], &[]);
             let why = Entry::try_from(&wire[..]).expect_err("the reserved path rejects");
             let Error::Entry(EntryError::ReservedBindingPath { path: reserved }) = why else {
                 panic!("the reserved path rejects with its own error: {why:?}");
@@ -1327,35 +1585,55 @@ mod tests {
     fn test_proof_name_forms_and_ranges_reject() {
         let lock = test_lock();
         // a leading zero names no form
-        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("bind/01/lock/0", b"")]);
+        let wire = hand_wire(
+            Version::CURRENT.as_u64(),
+            &[("/keys/", lock.clone())],
+            &[("bind/01/lock/0", b"")],
+        );
         let why = Entry::try_from(&wire[..]).expect_err("the leading zero rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the leading zero rejects: {why:?}"
         );
         // an unknown form rejects
-        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("keys/primary", b"")]);
+        let wire = hand_wire(
+            Version::CURRENT.as_u64(),
+            &[("/keys/", lock.clone())],
+            &[("keys/primary", b"")],
+        );
         let why = Entry::try_from(&wire[..]).expect_err("the unknown form rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the unknown form rejects: {why:?}"
         );
         // the retired possession form names no form
-        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("op/7/possession", b"")]);
+        let wire = hand_wire(
+            Version::CURRENT.as_u64(),
+            &[("/keys/", lock.clone())],
+            &[("op/7/possession", b"")],
+        );
         let why = Entry::try_from(&wire[..]).expect_err("the retired form rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the retired form rejects: {why:?}"
         );
         // a lock run of an op outside the entry rejects
-        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("op/7/lock/0", b"")]);
+        let wire = hand_wire(
+            Version::CURRENT.as_u64(),
+            &[("/keys/", lock.clone())],
+            &[("op/7/lock/0", b"")],
+        );
         let why = Entry::try_from(&wire[..]).expect_err("the op index rejects");
         let Error::Entry(EntryError::ProofIndexOutOfRange { name }) = why else {
             panic!("the op index rejects with its own error: {why:?}");
         };
         assert_eq!(name, "op/7/lock/0");
         // a bind index outside the bindings rejects
-        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("bind/1/lock/0", b"")]);
+        let wire = hand_wire(
+            Version::CURRENT.as_u64(),
+            &[("/keys/", lock.clone())],
+            &[("bind/1/lock/0", b"")],
+        );
         let why = Entry::try_from(&wire[..]).expect_err("the bind index rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::ProofIndexOutOfRange { .. })),
@@ -1370,7 +1648,7 @@ mod tests {
         let lock = test_lock();
         // one descent: entry names sort before the bind names
         let wire = hand_wire(
-            8,
+            Version::CURRENT.as_u64(),
             &[("/keys/", lock.clone())],
             &[
                 (ProofName::entry().as_str(), b""),
@@ -1384,7 +1662,7 @@ mod tests {
         );
         // one repeated name rejects on the same order rule
         let wire = hand_wire(
-            8,
+            Version::CURRENT.as_u64(),
             &[("/keys/", lock.clone())],
             &[
                 (ProofName::entry().as_str(), b""),
@@ -1395,6 +1673,202 @@ mod tests {
         assert!(
             matches!(why, Error::Entry(EntryError::UnorderedProofs)),
             "the repeated name rejects: {why:?}"
+        );
+    }
+
+    /// the VLAD address form: one CID version one over the vlad codec
+    /// with the 64-octet digest, and every other CID rejects on the field
+    /// it fails
+    #[test]
+    fn test_vlad_address_form() {
+        let address = test_vlad_address();
+        assert_eq!(address.codec(), Codec::Cidv1);
+        assert_eq!(address.target_codec, Codec::Vlad);
+        assert_eq!(address.hash.as_ref().len(), ENTRY_ADDRESS_DIGEST_LEN);
+        assert!(check_vlad_link(&address).is_ok());
+        // the address digests the canonical VLAD bytes under the address
+        // digest codec
+        let digest =
+            super::address_digest(&Vlad::default().encode_into()).expect("the null VLAD digests");
+        assert_eq!(address.hash, digest);
+        // the null CID names no log
+        assert!(matches!(
+            check_vlad_link(&Cid::null()),
+            Err(EntryError::MissingVlad)
+        ));
+        // an entry address is not a VLAD address: the target codec rejects
+        let entry = test_entry(Vec::new()).expect("the build carries the entry proof");
+        assert!(matches!(
+            check_vlad_link(entry.address()),
+            Err(EntryError::InvalidVladLinkTargetCodec(
+                Codec::ProvenanceLogEntry
+            ))
+        ));
+        // a short digest rejects: the 32-octet sha2-256 multihash decodes
+        // from its wire in every build, where the pqc multi-hash builder
+        // serves no 256-bit form
+        let mut short_wire = vec![0x12u8, 0x20];
+        short_wire.extend_from_slice(&[0x55; 32]);
+        let (short_digest, _) = multi_hash::Multihash::try_decode_from(&short_wire)
+            .expect("the short multihash decodes");
+        let short = multi_cid::cid::Builder::new(Codec::Cidv1)
+            .with_target_codec(Codec::Vlad)
+            .with_hash(&short_digest)
+            .try_build()
+            .expect("the short CID builds");
+        assert!(matches!(
+            check_vlad_link(&short),
+            Err(EntryError::InvalidVladLinkDigest(32))
+        ));
+        // the wire rejects an entry whose identity field is the null CID
+        let mut out = Vec::new();
+        u64::from(Codec::ProvenanceLogEntry).encode_into_buffer(&mut out);
+        Version::CURRENT.as_u64().encode_into_buffer(&mut out);
+        out.extend(Cid::null().encode_into());
+        out.extend(Cid::null().encode_into());
+        out.extend(Cid::null().encode_into());
+        SeqNo::FIRST.as_u64().encode_into_buffer(&mut out);
+        for _ in 0..3 {
+            wire_count(0).encode_into_buffer(&mut out);
+        }
+        let why = Entry::try_from(&out[..]).expect_err("the null identity rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::MissingVlad)),
+            "the null identity rejects: {why:?}"
+        );
+    }
+
+    /// the identity commit rides the genesis build alone: a genesis
+    /// build without one rejects, a non-genesis build with one rejects,
+    /// and a staged VLAD holds a staged commit to itself
+    #[test]
+    fn test_build_gates_the_identity_commit() {
+        let inputs = |genesis: bool| BuildInputs {
+            bindings: Vec::new(),
+            governing: Vec::new(),
+            op_signers: Vec::new(),
+            change_signers: std::collections::BTreeMap::new(),
+            authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+            authorization_signer: vec![7u8; 8],
+            entry_proof: Some(null_multisig_frame()),
+            genesis,
+        };
+        let identity = test_identity();
+        // a genesis build without the commit rejects
+        let why = Builder::default()
+            .with_vlad(&identity.vlad)
+            .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &inputs(true))
+            .expect_err("the commit-less genesis build rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::MissingVladCommit)),
+            "the commit-less genesis build rejects: {why:?}"
+        );
+        // a genesis build over the address path rejects: the genesis
+        // build binds its commit to the VLAD itself
+        let why = Builder::default()
+            .with_vlad_address(&test_vlad_address())
+            .with_vlad_commit(&identity.commit)
+            .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &inputs(true))
+            .expect_err("the address path rejects the genesis build");
+        assert!(
+            matches!(why, Error::Entry(EntryError::GenesisNeedsVlad)),
+            "the address path rejects the genesis build: {why:?}"
+        );
+        // a non-genesis build with the commit rejects
+        let why = Builder::default()
+            .with_vlad_address(&test_vlad_address())
+            .with_vlad_commit(&null_multisig())
+            .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &inputs(false))
+            .expect_err("the non-genesis commit rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::UnexpectedVladCommit)),
+            "the non-genesis commit rejects: {why:?}"
+        );
+        // a staged VLAD binds the staged commit: the null VLAD names no
+        // commit, so the multi-vlad rule rejects before any run
+        let why = Builder::default()
+            .with_vlad(&Vlad::default())
+            .with_vlad_commit(&null_multisig())
+            .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &inputs(true))
+            .expect_err("the unbound commit rejects");
+        assert!(
+            matches!(why, Error::Multivlad(_)),
+            "the unbound commit rejects through multi-vlad: {why:?}"
+        );
+        // the genesis build carries the commit at the vlad name, and the
+        // wire and the readable form both round-trip it
+        let built = Builder::default()
+            .with_vlad(&identity.vlad)
+            .with_vlad_commit(&identity.commit)
+            .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &inputs(true))
+            .expect("the genesis build carries the commit");
+        assert_eq!(
+            built.vlad(),
+            &super::vlad_address(&identity.vlad).expect("the VLAD digests")
+        );
+        assert_eq!(
+            built.proof(&ProofName::vlad()),
+            Some(&Vec::from(&identity.commit)[..])
+        );
+        assert_eq!(
+            built.vlad_commit().expect("the commit decodes"),
+            Some(identity.commit.clone())
+        );
+        let decoded = Entry::try_from(&built.encode_canonical()[..]).expect("the wire decodes");
+        assert_eq!(decoded, built);
+        let text = serde_json::to_string(&built).expect("the entry serializes");
+        let decoded: Entry = serde_json::from_str(&text).expect("the readable form decodes");
+        assert_eq!(decoded, built);
+    }
+
+    /// a non-genesis entry that carries the vlad name rejects at the
+    /// decode of the wire and of the readable form
+    #[test]
+    fn test_a_non_genesis_vlad_proof_rejects_at_decode() {
+        let genesis = test_entry(Vec::new()).expect("the build carries the entry proof");
+        let mut later = Entry::staged(
+            Version::CURRENT,
+            test_vlad_address(),
+            genesis.address().clone(),
+            genesis.address().clone(),
+            SeqNo::new(1),
+            Vec::new(),
+            Vec::new(),
+        );
+        later.insert_proof(ProofName::entry(), null_multisig_frame());
+        later.insert_proof(ProofName::vlad(), null_multisig_frame());
+        let later = later.seal().expect("the later entry seals");
+        let why = Entry::try_from(&later.encode_canonical()[..])
+            .expect_err("the non-genesis vlad proof rejects at the wire");
+        assert!(
+            matches!(why, Error::Entry(EntryError::UnexpectedVladCommit)),
+            "the non-genesis vlad proof rejects at the wire: {why:?}"
+        );
+        let text = serde_json::to_string(&later).expect("the entry serializes");
+        let why = serde_json::from_str::<Entry>(&text)
+            .expect_err("the non-genesis vlad proof rejects at the readable form");
+        assert!(
+            why.to_string().contains("identity commit"),
+            "the non-genesis vlad proof rejects at the readable form: {why}"
+        );
+        // the genesis form holds the vlad name to the multisig form
+        let mut garbled = Entry::staged(
+            Version::CURRENT,
+            test_vlad_address(),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::FIRST,
+            Vec::new(),
+            Vec::new(),
+        );
+        garbled.insert_proof(ProofName::entry(), null_multisig_frame());
+        garbled.insert_proof(ProofName::vlad(), vec![0xaa, 0xbb]);
+        let garbled = garbled.seal().expect("the garbled entry seals");
+        let why = Entry::try_from(&garbled.encode_canonical()[..])
+            .expect_err("the garbled commit rejects at the wire");
+        assert!(
+            matches!(why, Error::Entry(EntryError::ProofNotMultisig { ref name }) if name == "vlad"),
+            "the garbled commit rejects at the wire: {why:?}"
         );
     }
 
@@ -1518,8 +1992,10 @@ mod tests {
             entry_proof: Some(vec![0xaa, 0xbb]),
             genesis: true,
         };
+        let identity = test_identity();
         let why = Builder::default()
-            .with_vlad(&Vlad::default())
+            .with_vlad(&identity.vlad)
+            .with_vlad_commit(&identity.commit)
             .with_seqno(&SeqNo::FIRST)
             .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &foreign())
             .expect_err("the foreign entry proof rejects");
@@ -1529,7 +2005,8 @@ mod tests {
         );
         // the multisig entry proof builds
         let built = Builder::default()
-            .with_vlad(&Vlad::default())
+            .with_vlad(&identity.vlad)
+            .with_vlad_commit(&identity.commit)
             .with_seqno(&SeqNo::FIRST)
             .try_build(
                 &Kvp::new(),
