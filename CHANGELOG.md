@@ -14,7 +14,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
-- multi-key builds with its new `hqc` feature, pinned through `[patch.crates-io]` to the git revision of cryptidtech/multi-key#43 until that change is released, so `multi-vlad` resolves the same multi-key build.
+- multi-key builds with its new `hqc` feature, pinned through `[patch.crates-io]` to the git revision of cryptidtech/multi-key#43 until that change is released, so `multi-vlad` resolves the same multi-key build. The patch applies to this crate's own build only: a dependent resolves crates.io multi-key 5.1.0, which has no `hqc` feature. This change therefore lands on master only after multi-key releases the feature (5.2.0); the dependency then becomes `multi-key = "5.2"` and the patch block goes.
 
 ### Tests
 

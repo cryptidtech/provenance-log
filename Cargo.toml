@@ -184,9 +184,13 @@ rand_010 = { package = "rand", version = "0.10" }
 test-log = { version = "0.2", features = ["trace", "color"] }
 
 # multi-key with the HQC view (cryptidtech/multi-key#43) until it is
-# released; the patch keeps multi-vlad on the same multi-key build.
+# released; the patch keeps multi-vlad on the same multi-key build. A
+# patch applies to this crate's own build only: dependents resolve
+# crates.io multi-key 5.1.0, which has no `hqc` feature. This change lands
+# on master only after multi-key releases the feature (5.2.0); the pin
+# then becomes `multi-key = "5.2"` and this block goes.
 [patch.crates-io]
-multi-key = { git = "https://github.com/cryptidtech/multi-key.git", rev = "b8c97c0bf600e314a3a5c9344a3a01a9358a85c4" }
+multi-key = { git = "https://github.com/cryptidtech/multi-key.git", rev = "7b18f37ebe1487c1ae481a4a0c6f9b6a18ae5d01" }
 
 [[test]]
 name = "signature"

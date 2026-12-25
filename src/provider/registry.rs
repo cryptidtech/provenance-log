@@ -27,9 +27,9 @@ use super::signature::is_stateful_codec;
 ///
 /// A suite whose cap its gate has not decided carries this value: the
 /// ML-KEM and FrodoKEM rows carry real caps despite being
-/// [`SuiteStatus::GatePending`], while the sntrup rows and the
-/// X25519-hybrid rows carry this value until their gates set the real
-/// cap.
+/// [`SuiteStatus::GatePending`], while the sntrup rows, the HQC rows,
+/// and the X25519-hybrid rows carry this value until their gates set the
+/// real cap.
 pub const CAP_UNSET: usize = 0;
 
 /// per-suite cap of the post-quantum signature rows
