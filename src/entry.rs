@@ -1433,12 +1433,23 @@ mod tests {
         let address = crate::entry::entry_cid(&multihash_of(ENTRY_ADDRESS_DIGEST_LEN))
             .expect("the address CID builds");
 
-        // one non-CID multihash form decodes as the CIDv0 form, whose
-        // version codec is not the version one
+        // one non-CID multihash form is no CID at all under multi-cid 0.8:
+        // the v0 form admits the sha2-256 dag-pb pair alone, so the
+        // 64-octet address multihash rejects at the family decode before
+        // the link gate reads it, and the one v0 form the family still
+        // decodes rejects at the version gate
         let address_bytes = Vec::<u8>::from(&multihash_of(ENTRY_ADDRESS_DIGEST_LEN));
-        let (cidv0, rest) =
-            Cid::try_decode_from(&address_bytes).expect("the multihash frame decodes");
-        assert!(rest.is_empty(), "the multihash frame ends the wire");
+        assert!(
+            Cid::try_decode_from(&address_bytes).is_err(),
+            "the address multihash frame is no CID"
+        );
+        // the v0 multihash wire: the sha2-256 codec, the 32-octet length,
+        // and the digest, decoded off the wire because the pqc multi-hash
+        // build serves no 32-octet builder
+        let mut v0_bytes = vec![0x12u8, 0x20];
+        v0_bytes.extend_from_slice(&[7u8; 32]);
+        let (cidv0, rest) = Cid::try_decode_from(&v0_bytes).expect("the v0 frame decodes");
+        assert!(rest.is_empty(), "the v0 frame ends the wire");
         assert!(
             matches!(check_link(&cidv0), Err(EntryError::InvalidLinkVersion(_))),
             "the CIDv0 link rejects"

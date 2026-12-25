@@ -21,30 +21,33 @@ use serde::ser::{self, SerializeStruct};
 use std::collections::BTreeMap;
 
 /// the multibase string of one byte string of the readable form
-fn encode_multibase(bytes: &[u8]) -> String {
+///
+/// The base58btc encoder of multi-base 2 reports its failure, and the
+/// readable serializers map the report to the serializer error.
+fn encode_multibase(bytes: &[u8]) -> Result<String, multi_base::Error> {
     encode(Base::Base58Btc, bytes)
 }
 
 /// the readable value of one value
-fn readable_value(value: &Value) -> super::readable::ReadableValue {
-    match value {
+fn readable_value(value: &Value) -> Result<super::readable::ReadableValue, multi_base::Error> {
+    Ok(match value {
         Value::Nil => super::readable::ReadableValue::Nil,
         Value::Str(text) => super::readable::ReadableValue::Str(text.clone()),
-        Value::Data(bytes) => super::readable::ReadableValue::Data(encode_multibase(bytes)),
-    }
+        Value::Data(bytes) => super::readable::ReadableValue::Data(encode_multibase(bytes)?),
+    })
 }
 
 /// the readable op of one op
-fn readable_op(op: &Op) -> super::readable::ReadableOp {
-    match op {
+fn readable_op(op: &Op) -> Result<super::readable::ReadableOp, multi_base::Error> {
+    Ok(match op {
         Op::Update(path, value) => super::readable::ReadableOp::Update {
             path: String::from(path.as_str()),
-            value: readable_value(value),
+            value: readable_value(value)?,
         },
         Op::Delete(path) => super::readable::ReadableOp::Delete {
             path: String::from(path.as_str()),
         },
-    }
+    })
 }
 
 /// the readable binding list of one entry
@@ -88,7 +91,9 @@ impl ser::Serialize for Value {
         S: ser::Serializer,
     {
         if serializer.is_human_readable() {
-            readable_value(self).serialize(serializer)
+            readable_value(self)
+                .map_err(ser::Error::custom)?
+                .serialize(serializer)
         } else {
             let frame = crate::value::value_frame(self);
             serializer.serialize_bytes(frame.as_slice())
@@ -108,7 +113,9 @@ impl ser::Serialize for Op {
         S: ser::Serializer,
     {
         if serializer.is_human_readable() {
-            readable_op(self).serialize(serializer)
+            readable_op(self)
+                .map_err(ser::Error::custom)?
+                .serialize(serializer)
         } else {
             let wire = op_wire_bytes(self);
             serializer.serialize_bytes(wire.as_slice())
@@ -158,10 +165,16 @@ impl ser::Serialize for Entry {
             let proofs: BTreeMap<String, String> = self
                 .proofs()
                 .map(|(name, proof_bytes)| {
-                    (String::from(name.as_str()), encode_multibase(proof_bytes))
+                    Ok((String::from(name.as_str()), encode_multibase(proof_bytes)?))
                 })
-                .collect();
-            let ops: Vec<super::readable::ReadableOp> = self.ops.iter().map(readable_op).collect();
+                .collect::<Result<_, multi_base::Error>>()
+                .map_err(ser::Error::custom)?;
+            let ops: Vec<super::readable::ReadableOp> = self
+                .ops
+                .iter()
+                .map(readable_op)
+                .collect::<Result<_, _>>()
+                .map_err(ser::Error::custom)?;
             let mut ss = serializer.serialize_struct("Entry", 8)?;
             ss.serialize_field("version", &self.version.as_u64())?;
             ss.serialize_field("vlad", &self.vlad)?;

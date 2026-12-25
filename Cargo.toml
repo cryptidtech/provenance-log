@@ -1,6 +1,6 @@
 [package]
 name = "provenance-log"
-version = "9.0.0"
+version = "10.0.0"
 edition = "2024"
 rust-version = "1.99"
 authors = ["Dave Grantham <dwg@linuxprogrammer.org>"]
@@ -109,10 +109,10 @@ std = [
 ]
 
 [dependencies]
-multi-base = { version = "1.1", default-features = false }
-multi-cid = { version = "0.7", default-features = false }
-multi-codec = { version = "4.2", default-features = false }
-multi-hash = { version = "5.1", default-features = false, features = [
+multi-base = { version = "2.0", default-features = false }
+multi-cid = { version = "0.8", default-features = false }
+multi-codec = { version = "5", default-features = false }
+multi-hash = { version = "6", default-features = false, features = [
     "blake2",
     "blake3",
     "md5",
@@ -122,7 +122,7 @@ multi-hash = { version = "5.1", default-features = false, features = [
     "sha3",
     "shake",
 ] }
-multi-key = { version = "5.1", default-features = false, features = [
+multi-key = { version = "6", default-features = false, features = [
     "bcrypt",
     "bls12-381",
     "chacha20",
@@ -143,21 +143,21 @@ multi-key = { version = "5.1", default-features = false, features = [
     "threshold",
     "xmss",
 ] }
-multi-proof = { version = "0.9", default-features = false }
-multi-sig = { version = "4.1", default-features = false, features = [
+multi-proof = { version = "0.10", default-features = false }
+multi-sig = { version = "5", default-features = false, features = [
     "bls12-381",
     "chacha20",
     "lamport",
     "xmss",
 ] }
-multi-sponge = { version = "0.7", default-features = false, features = [
+multi-sponge = { version = "0.8", default-features = false, features = [
     "sha3",
     "blake2",
 ] }
-multi-transcript = { version = "0.6", default-features = false }
-multi-trait = { version = "1.1", default-features = false }
-multi-util = { version = "3.0", default-features = false }
-multi-vlad = { version = "0.10", default-features = false }
+multi-transcript = { version = "0.7", default-features = false }
+multi-trait = { version = "2.0", default-features = false }
+multi-util = { version = "4", default-features = false }
+multi-vlad = { version = "0.11", default-features = false }
 multi-mpcith = { version = "0.6", optional = true, default-features = false }
 serde = { version = "1.0", default-features = false, features = [
     "alloc",
@@ -171,7 +171,7 @@ thiserror = { version = "2.0", default-features = false }
 [dev-dependencies]
 criterion = "0.8"
 hex = "0.4"
-multi-transcript = { version = "0.6", default-features = false, features = ["conformance"] }
+multi-transcript = { version = "0.7", default-features = false, features = ["conformance"] }
 serde_json = "1.0"
 toml = "1.0"
 yaml_serde = "0.10"

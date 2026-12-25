@@ -45,7 +45,7 @@ fn test_the_value_round_trips_json() {
 fn test_the_value_data_member_carries_one_multibase_string() {
     let text = serde_json::to_string(&Value::Data(vec![0x01, 0x02])).expect("the value serializes");
     // the byte string of the data member rides one base58btc string
-    let encoded = encode_multibase(Base::Base58Btc, [0x01, 0x02]);
+    let encoded = encode_multibase(Base::Base58Btc, [0x01, 0x02]).expect("the data encodes");
     assert_eq!(text, format!("{{\"Data\":\"{encoded}\"}}"));
 }
 
@@ -102,7 +102,25 @@ fn test_the_entry_round_trips_json() {
 fn test_the_readable_entry_pins_the_json_vector() {
     let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
     let text = serde_json::to_string(&entry).expect("the entry serializes");
-    assert_eq!(text, EXPECTED_ENTRY_JSON);
+    // the fixture VLAD mints fresh per call, so the vector pins every
+    // field beside it and holds the vlad field to the multisig struct
+    let mut actual: serde_json::Value = serde_json::from_str(&text).expect("the text parses");
+    let mut expected: serde_json::Value =
+        serde_json::from_str(EXPECTED_ENTRY_JSON).expect("the vector parses");
+    let vlad = actual
+        .as_object_mut()
+        .expect("the entry is an object")
+        .remove("vlad")
+        .expect("the entry carries the vlad");
+    assert!(
+        vlad.get("multisig").is_some(),
+        "the vlad is the multisig struct"
+    );
+    expected
+        .as_object_mut()
+        .expect("the vector is an object")
+        .remove("vlad");
+    assert_eq!(actual, expected);
 }
 
 /// the readable entry rejects an invalid proof name

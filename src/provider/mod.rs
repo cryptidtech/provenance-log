@@ -75,7 +75,8 @@ pub use guard::SignStateGuard;
 use multi_hash::Multihash;
 use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
 use multi_proof::provider::{CryptoProvider, MpcithInputs, Verdict};
-use multi_trait::{EncodeInto, TryDecodeFrom};
+use multi_trait::EncodeIntoBuffer as _;
+use multi_trait::TryDecodeFrom;
 use multi_util::{CodecInfo, Varbytes};
 pub(crate) use signature::signing_codec_for_public_key;
 use std::collections::BTreeMap;
@@ -921,10 +922,12 @@ fn encapsulate(
     let (sealed, ephemeral) = view
         .seal(plaintext, SEAL_AEAD_CODEC, &[])
         .map_err(|e| ProviderError::Encapsulation(e.to_string()))?;
-    let mut out = match ephemeral {
-        None => Varbytes::new(Vec::new()).encode_into(),
-        Some(ephemeral) => Varbytes::new(Vec::<u8>::from(ephemeral)).encode_into(),
-    };
+    // the varbytes wire of the ephemeral: the varuint length and the
+    // bytes, empty when the scheme carries none
+    let ephemeral = ephemeral.map_or_else(Vec::new, Vec::<u8>::from);
+    let mut out = Vec::new();
+    ephemeral.len().encode_into_buffer(&mut out);
+    out.extend_from_slice(&ephemeral);
     out.extend_from_slice(&sealed);
     Ok(out)
 }
@@ -1078,7 +1081,10 @@ mod tests {
             );
         }
         // one sha2-512 framing of 16 digest bytes is shorter than the
-        // 64 bytes the codec produces, in either build the test runs
+        // 64 bytes the codec produces, in either build the test runs:
+        // multi-hash 6 rejects the short frame at the digest decode, so
+        // the rejection lands at the codec decode ahead of the provider's
+        // own length rule
         let digest = framed_digest_bytes(multi_codec::Codec::Sha2512, &[0x00u8; 16]);
         let error = PlogProvider::new(Purpose::EventAuthorization, vec![])
             .check_preimage(b"data", &digest)
@@ -1086,13 +1092,14 @@ mod tests {
         assert!(
             matches!(
                 error,
-                ProviderError::DigestLength {
-                    expected: 64,
-                    got: 16,
-                    ..
-                }
+                ProviderError::CodecDecode(_)
+                    | ProviderError::DigestLength {
+                        expected: 64,
+                        got: 16,
+                        ..
+                    }
             ),
-            "expected the digest-length rejection, got {error:?}"
+            "expected the short-digest rejection, got {error:?}"
         );
     }
 

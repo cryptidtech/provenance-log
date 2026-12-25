@@ -1110,11 +1110,24 @@ impl CryptoProvider for NullProvider {
     }
 }
 
+/// the VLAD of the store-only fixtures: one real VLAD of the build's
+/// genesis suite over a fixed container body, because multi-vlad 0.11
+/// decodes the null sentinel no more
+#[must_use]
+pub fn fixture_vlad() -> Vlad {
+    VladBuilder::default()
+        .with_signing_key(&merkle_lamport_vlad_key())
+        .with_message(&multi_vlad::container(b"store-only fixture"))
+        .try_build_advance()
+        .expect("the fixture VLAD builds")
+        .0
+}
+
 /// builds one store-only entry over the null provider
 ///
 /// The store-only suites exercise the pair store's bookkeeping alone, so
 /// the entry carries the fixed multisig proof bytes of the null provider
-/// at the standing entry-authorization lock, over the null VLAD wire.
+/// at the standing entry-authorization lock, over the fixture VLAD.
 ///
 /// # Panics
 ///
@@ -1145,7 +1158,7 @@ pub fn kv_entry(ops: &[Op]) -> Entry {
         genesis: false,
     };
     provenance_log::entry::Builder::new()
-        .with_vlad(&Vlad::default())
+        .with_vlad(&fixture_vlad())
         .with_seqno(&SeqNo::FIRST)
         .with_ops(ops)
         .try_build(&committed, &proposed, &provider, &inputs)
@@ -1182,7 +1195,7 @@ pub fn raw_entry(ops: &[Op]) -> Entry {
         genesis: false,
     };
     provenance_log::entry::Builder::new()
-        .with_vlad(&Vlad::default())
+        .with_vlad(&fixture_vlad())
         .with_seqno(&SeqNo::FIRST)
         .with_ops(ops)
         .try_build(&committed, &committed, &provider, &inputs)

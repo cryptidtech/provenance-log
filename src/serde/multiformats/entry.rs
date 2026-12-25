@@ -107,8 +107,11 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     if !version.is_supported() {
         return Err(EntryError::InvalidVersion(version_raw as usize).into());
     }
-    // decode the vlad
-    let (vlad, ptr) = Vlad::try_decode_from(ptr)?;
+    // decode the vlad: the entry carries the VLAD of its log, and the
+    // log rules hold it to a real identifier; the entry decode keeps the
+    // null sentinel the staged forms carry, which multi-vlad 0.11 moves
+    // behind the allow-null path
+    let (vlad, ptr) = Vlad::try_decode_allow_null(ptr)?;
     // decode the links and validate their form
     let (prev, ptr) = Cid::try_decode_from(ptr)?;
     crate::entry::check_link(&prev)?;

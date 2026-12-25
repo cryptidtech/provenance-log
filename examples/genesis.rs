@@ -48,7 +48,9 @@ fn main() {
     );
     println!(
         "foot: the genesis entry address {}",
-        Base::Base16Lower.encode(foot_bytes)
+        Base::Base16Lower
+            .encode(foot_bytes)
+            .expect("the hex form encodes")
     );
     println!(
         "recovery tier: {} shares of the {}-of-{} split",
