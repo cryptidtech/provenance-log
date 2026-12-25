@@ -612,8 +612,10 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
                 }
             })?;
         // the identity field of the entry is the address of the VLAD the
-        // commit mints: a genesis entry grafted onto another identity
+        // commit mints: a log of another build profile names itself
+        // first, and then a genesis entry grafted onto another identity
         // rejects here
+        crate::entry::check_build_profile(entry.vlad())?;
         if crate::entry::vlad_address(&vlad)? != *entry.vlad() {
             return Err(ProposalError::VladAddressMismatch.into());
         }
@@ -646,27 +648,14 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
         // the VLAD commitment: the combined signature embeds the
         // container bytes as its message and hashes to the digest the
         // VLAD carries — the multi-vlad binding — and the slot public key
-        // verifies the signature through the multi-key verify view, the
-        // same pairing the provider's combined-signature check runs. The
-        // slot is public evidence of the ceremony, so the check runs on
-        // the public form: a multi-vlad `verify` call needs the spent
-        // private codec and a published log carries only the public
-        // bytes.
-        vlad.check_commit(&commit)
+        // verifies the signature. The slot is public evidence of the
+        // ceremony, so the check runs on the public form: multi-vlad's
+        // verify takes the public key, pins the commit's codec to the
+        // key's signature row, and reads the depth off the commit.
+        vlad.verify(&commit, &ephemeral)
             .map_err(|why| ProposalError::VladSignatureInvalid {
                 why: why.to_string(),
             })?;
-        let view = multi_key::ViewBuilder::new(&ephemeral)
-            .verify()
-            .build()
-            .map_err(|why| ProposalError::VladSignatureInvalid {
-                why: why.to_string(),
-            })?;
-        multi_key::VerifyView::verify(&*view, &commit, Some(&commit.message)).map_err(|why| {
-            ProposalError::VladSignatureInvalid {
-                why: why.to_string(),
-            }
-        })?;
         RunAuthority::Genesis(genesis)
     } else {
         let root = Key::default();

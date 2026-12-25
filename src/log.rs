@@ -332,7 +332,9 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         entry: &'a Entry,
     ) -> Result<ReportedEntry, crate::Error> {
         // the log identity: every entry of the pass identifies the log's
-        // own VLAD, through the VLAD address
+        // own VLAD, through the VLAD address, and a log of another build
+        // profile names itself before the compare
+        crate::entry::check_build_profile(entry.vlad())?;
         if Some(entry.vlad()) != self.vlad_address.as_ref() {
             return Err(LogError::VerifyFailed {
                 msg: "the entry does not identify the VLAD of the log".to_string(),
@@ -1293,7 +1295,9 @@ fn validate_fork_candidate(
     entries: &[(Cid, &Entry)],
 ) -> Result<ForkRun, crate::Error> {
     // the log identity: the candidate identifies the log's own VLAD,
-    // through the VLAD address
+    // through the VLAD address, and a candidate of another build profile
+    // names itself before the compare
+    crate::entry::check_build_profile(entry.vlad())?;
     if entry.vlad() != vlad_address {
         return Err(LogError::VerifyFailed {
             msg: "the entry does not identify the VLAD of the log".to_string(),

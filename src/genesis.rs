@@ -1294,6 +1294,58 @@ mod tests {
         );
     }
 
+    /// a genesis entry whose VLAD address digests under another build's
+    /// codec rejects as a profile mismatch, not as a graft
+    ///
+    /// The identifiers of a log are build-scoped: a `fips` log under the
+    /// default build, or a default log under `fips`, names its profile
+    /// before any address compare, at the log-level identity check and
+    /// at the gate alike.
+    #[test]
+    fn test_a_genesis_of_another_build_profile_rejects_as_a_profile_mismatch() {
+        let genesis = ceremony().expect("the ceremony runs");
+        // the other profile's address codec: the one of the two address
+        // digest codecs this build does not ride
+        let other_codec = if crate::entry::ADDRESS_DIGEST_CODEC == multi_codec::Codec::Blake3 {
+            multi_codec::Codec::Sha2512
+        } else {
+            multi_codec::Codec::Blake3
+        };
+        let mut builder = multi_hash::Builder::new(other_codec).expect("the other codec hashes");
+        builder.update(Vec::<u8>::from(&genesis.vlad));
+        if other_codec == multi_codec::Codec::Blake3 {
+            builder.output_len(crate::entry::ENTRY_ADDRESS_DIGEST_LEN);
+        }
+        let foreign_address = multi_cid::cid::Builder::new(multi_codec::Codec::Cidv1)
+            .with_target_codec(multi_codec::Codec::Vlad)
+            .with_hash(&builder.try_build().expect("the other digest builds"))
+            .try_build()
+            .expect("the other-profile address builds");
+        let foreign = restaged_genesis(&genesis, foreign_address, |_, bytes| Some(bytes.to_vec()));
+        // the log-level identity check names the profile first
+        let rejected = first_rejection(&genesis.vlad, &foreign);
+        assert!(
+            matches!(
+                rejected,
+                Error::Proposal(crate::error::ProposalError::BuildProfileMismatch { carried, expected })
+                    if carried == other_codec && expected == crate::entry::ADDRESS_DIGEST_CODEC
+            ),
+            "the other-profile genesis rejects at the pass: {rejected:?}"
+        );
+        // and the gate names it before the address compare
+        let rejected = match crate::proposal::resolve_runs(&foreign, &[]) {
+            Err(rejected) => rejected,
+            Ok(_) => panic!("the other-profile genesis rejects at the gate"),
+        };
+        assert!(
+            matches!(
+                rejected,
+                Error::Proposal(crate::error::ProposalError::BuildProfileMismatch { .. })
+            ),
+            "the other-profile genesis rejects at the gate: {rejected:?}"
+        );
+    }
+
     /// one guardian share signs the challenge and hands the successor
     ///
     /// The share signature rides the ceremony share-signature codec over

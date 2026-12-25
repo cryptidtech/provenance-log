@@ -131,6 +131,17 @@ pub enum EntryError {
     /// **Recovery**: stage the commit on the genesis build alone.
     #[error("a non-genesis build staged an identity commit of the VLAD")]
     UnexpectedVladCommit,
+    /// A genesis build staged the VLAD address, not the VLAD
+    ///
+    /// The genesis build binds the staged commit to the staged VLAD
+    /// before any run, so it needs the VLAD itself. The address path is
+    /// the non-genesis path: an appender names its log through the
+    /// address the log's entries carry.
+    ///
+    /// **Recovery**: call `builder.with_vlad(&vlad)` on the genesis
+    /// build.
+    #[error("a genesis build staged the VLAD address, not the VLAD")]
+    GenesisNeedsVlad,
     /// The version codec of the VLAD address is not the CID version one
     ///
     /// The identity field of an entry carries CID version one over the
@@ -696,6 +707,27 @@ pub enum ProposalError {
         "the VLAD address of the genesis entry is not the address of the VLAD its commit mints"
     )]
     VladAddressMismatch,
+
+    /// The VLAD address of an entry digests under another build's codec
+    ///
+    /// The identifiers of a log are build-scoped: the VLAD address, the
+    /// entry address, and the VLAD commit digest all ride the address
+    /// digest codec of the build (BLAKE3 at 64 octets, SHA2-512 under
+    /// `fips`), so a log built over one profile carries addresses this
+    /// build cannot recompute. The check names the profile mismatch
+    /// before the address compare, so a `fips` log under the default
+    /// build reads as a profile mismatch, not as a grafted genesis.
+    ///
+    /// **Recovery**: verify the log over the build that minted it.
+    #[error(
+        "the VLAD address digests under {carried}, not the {expected} of this build: the log was built over another profile"
+    )]
+    BuildProfileMismatch {
+        /// the digest codec the VLAD address of the entry carries
+        carried: multi_codec::Codec,
+        /// the address digest codec of this build
+        expected: multi_codec::Codec,
+    },
 
     /// The VLAD signature of a published genesis log does not verify
     ///

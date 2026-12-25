@@ -40,10 +40,22 @@ VLAD address to it (`VladAddressMismatch` otherwise — a genesis cannot
 graft onto another VLAD), binds the commit to the VLAD through
 multi-vlad (`check_commit`: the commit embeds the lock and hashes to
 the digest), and verifies the commit signature under the ephemeral key
-the canonical lock carries. Every entry of a log carries the same VLAD
-address, which the entry address digests with every other field, and
-the verification pass holds every entry to the log's address. Fork
-resolution and the one-time-key ledger are unchanged.
+the canonical lock carries (through multi-vlad's `verify` over the
+public key). Every entry of a log carries the same VLAD address, which
+the entry address digests with every other field, and the verification
+pass holds every entry to the log's address. Fork resolution and the
+one-time-key ledger are unchanged.
+
+Identifiers are build-scoped. The VLAD address, the entry address, and
+the VLAD commit digest all ride the address digest codec of the build
+(BLAKE3 at 64 octets by default, SHA2-512 under `fips`), so a log built
+over one profile verifies over that profile alone. A log of the other
+profile rejects with `BuildProfileMismatch { carried, expected }` ahead
+of every address compare, so it reads as a profile mismatch, not as a
+grafted genesis or a foreign entry.
+
+Publish order. multi-vlad 0.11 publishes first; 10.0.0 then takes
+`multi-vlad = "0.11"` in place of the git rev pin this branch carries.
 
 ### Added
 
@@ -70,6 +82,9 @@ resolution and the one-time-key ledger are unchanged.
   digest codec of the build: every VLAD of a log mints through it, or
   through the genesis ceremony, which uses it.
 - `EntryError::MissingVladCommit`, `EntryError::UnexpectedVladCommit`,
+  `EntryError::GenesisNeedsVlad` (the address path is the non-genesis
+  path: a genesis build stages the VLAD and binds its commit to it),
+  `ProposalError::BuildProfileMismatch { carried, expected }`,
   `EntryError::InvalidVladLinkVersion`,
   `EntryError::InvalidVladLinkTargetCodec`,
   `EntryError::InvalidVladLinkDigest`, `ProposalError::MissingVladCommit`,

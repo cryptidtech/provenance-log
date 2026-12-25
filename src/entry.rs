@@ -46,7 +46,7 @@
 //! entry-authorization prover run over the entry that carries every
 //! other proof.
 
-use crate::error::{EntryError, Error};
+use crate::error::{EntryError, Error, ProposalError};
 use crate::limits::{MAX_LOCKS_PER_ENTRY, MAX_OPS_PER_ENTRY, MAX_PROOFS_PER_ENTRY};
 use crate::lock::{LockBinding, ProofName};
 use crate::op::Op;
@@ -322,6 +322,32 @@ pub fn vlad_address(vlad: &Vlad) -> Result<Cid, Error> {
         .with_hash(&digest)
         .try_build()
         .map_err(Error::from)
+}
+
+/// the build profile of one VLAD address: its digest codec is the
+/// address digest codec of this build
+///
+/// The identifiers of a log are build-scoped: the VLAD address, the
+/// entry address, and the VLAD commit digest all ride
+/// [`ADDRESS_DIGEST_CODEC`], so a log built over another profile carries
+/// addresses this build cannot recompute. The verification names the
+/// profile mismatch before any address compare, so a `fips` log under
+/// the default build reads as a profile mismatch, not as a grafted
+/// genesis or a foreign entry.
+///
+/// # Errors
+///
+/// Returns [`ProposalError::BuildProfileMismatch`] with the carried and
+/// the expected codec.
+pub(crate) fn check_build_profile(address: &Cid) -> Result<(), ProposalError> {
+    let carried = address.hash.codec();
+    if carried != ADDRESS_DIGEST_CODEC {
+        return Err(ProposalError::BuildProfileMismatch {
+            carried,
+            expected: ADDRESS_DIGEST_CODEC,
+        });
+    }
+    Ok(())
 }
 
 /// the VLAD address form, or a rejection
@@ -871,6 +897,11 @@ impl Builder {
                 vlad_address(&vlad)?
             }
             Identity::Address(address) => {
+                // the address path is the non-genesis path: the genesis
+                // build binds its commit to the VLAD itself
+                if inputs.genesis {
+                    return Err(EntryError::GenesisNeedsVlad.into());
+                }
                 check_vlad_link(&address)?;
                 address
             }
@@ -1099,6 +1130,28 @@ mod tests {
     #[must_use]
     fn test_vlad_address() -> Cid {
         super::vlad_address(&Vlad::default()).expect("the null VLAD digests")
+    }
+
+    /// one minted identity of the build's suite: a fresh depth-one
+    /// merkle-Lamport key signs a test container through the log's VLAD
+    /// builder, so the VLAD and its commit bind under every profile
+    #[must_use]
+    fn test_identity() -> multi_vlad::Minted {
+        #[cfg(feature = "fips")]
+        let codec = Codec::LamportMerkleSha2512Priv;
+        #[cfg(not(feature = "fips"))]
+        let codec = Codec::LamportMerkleBlake3512Priv;
+        let key =
+            multi_key::Builder::new_from_random_bytes_with_depth(codec, 1, &mut rand_010::rng())
+                .expect("the identity key stages")
+                .try_build()
+                .expect("the identity key mints");
+        crate::wire::vlad_builder()
+            .with_signing_key(&key)
+            .with_message(&multi_vlad::container(b"test identity"))
+            .try_build_advance()
+            .expect("the identity mints")
+            .0
     }
     use crate::error::{EntryError, Error};
     use crate::key::Key;
@@ -1700,14 +1753,26 @@ mod tests {
             entry_proof: Some(null_multisig_frame()),
             genesis,
         };
+        let identity = test_identity();
         // a genesis build without the commit rejects
         let why = Builder::default()
-            .with_vlad_address(&test_vlad_address())
+            .with_vlad(&identity.vlad)
             .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &inputs(true))
             .expect_err("the commit-less genesis build rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::MissingVladCommit)),
             "the commit-less genesis build rejects: {why:?}"
+        );
+        // a genesis build over the address path rejects: the genesis
+        // build binds its commit to the VLAD itself
+        let why = Builder::default()
+            .with_vlad_address(&test_vlad_address())
+            .with_vlad_commit(&identity.commit)
+            .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &inputs(true))
+            .expect_err("the address path rejects the genesis build");
+        assert!(
+            matches!(why, Error::Entry(EntryError::GenesisNeedsVlad)),
+            "the address path rejects the genesis build: {why:?}"
         );
         // a non-genesis build with the commit rejects
         let why = Builder::default()
@@ -1733,17 +1798,21 @@ mod tests {
         // the genesis build carries the commit at the vlad name, and the
         // wire and the readable form both round-trip it
         let built = Builder::default()
-            .with_vlad_address(&test_vlad_address())
-            .with_vlad_commit(&null_multisig())
+            .with_vlad(&identity.vlad)
+            .with_vlad_commit(&identity.commit)
             .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &inputs(true))
             .expect("the genesis build carries the commit");
         assert_eq!(
+            built.vlad(),
+            &super::vlad_address(&identity.vlad).expect("the VLAD digests")
+        );
+        assert_eq!(
             built.proof(&ProofName::vlad()),
-            Some(&null_multisig_frame()[..])
+            Some(&Vec::from(&identity.commit)[..])
         );
         assert_eq!(
             built.vlad_commit().expect("the commit decodes"),
-            Some(null_multisig())
+            Some(identity.commit.clone())
         );
         let decoded = Entry::try_from(&built.encode_canonical()[..]).expect("the wire decodes");
         assert_eq!(decoded, built);
@@ -1912,9 +1981,10 @@ mod tests {
             entry_proof: Some(vec![0xaa, 0xbb]),
             genesis: true,
         };
+        let identity = test_identity();
         let why = Builder::default()
-            .with_vlad_address(&test_vlad_address())
-            .with_vlad_commit(&null_multisig())
+            .with_vlad(&identity.vlad)
+            .with_vlad_commit(&identity.commit)
             .with_seqno(&SeqNo::FIRST)
             .try_build(&Kvp::new(), &Kvp::new(), &NullProvider, &foreign())
             .expect_err("the foreign entry proof rejects");
@@ -1924,8 +1994,8 @@ mod tests {
         );
         // the multisig entry proof builds
         let built = Builder::default()
-            .with_vlad_address(&test_vlad_address())
-            .with_vlad_commit(&null_multisig())
+            .with_vlad(&identity.vlad)
+            .with_vlad_commit(&identity.commit)
             .with_seqno(&SeqNo::FIRST)
             .try_build(
                 &Kvp::new(),
