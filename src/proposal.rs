@@ -32,7 +32,11 @@
 //!    binding at `/keys` over the op, whose challenge the entry body,
 //!    the op index, and the published key derive, and the governing
 //!    list carries a standing `KeyPublication` binding at `/keys` when
-//!    one op publishes a key.
+//!    one op publishes a key. An op that writes a public KEM `Multikey`
+//!    under `/kem/` publishes an encryption key: the write rides the
+//!    covering bindings of its path like any op, and no possession run,
+//!    because the KEM suites prove no possession the build serves. A
+//!    `Multikey` value outside the two trees rejects.
 //! 8. The removal of the binding at `/` rejects, and a replacement
 //!    follows rule 3.
 //! 9. The exact-proofs rule: `Entry.proofs` holds exactly the proof
@@ -155,7 +159,7 @@ pub(crate) fn key_publication(op: &Op) -> Option<&Key> {
     let Op::Update(path, value) = op else {
         return None;
     };
-    if !under_keys_path(path) {
+    if key_tree(path) != Some(KeyTree::Keys) {
         return None;
     }
     let Value::Data(blob) = value else {
@@ -170,17 +174,39 @@ pub(crate) fn key_publication(op: &Op) -> Option<&Key> {
     Some(path)
 }
 
-/// whether one name path sits under the `/keys/` prefix
+/// the reserved key trees of the namespace
 ///
-/// Every path with the prefix counts, so the keys rule and the binding
-/// at the branch `/keys/` govern the same tree, and a write at the
-/// branch name itself stays outside the governed tree. The prefix keeps
-/// every `Multikey` value inside the tree whose publication runs the
-/// possession of the published keys, so a `Multikey` at the branch name
-/// alone can never bypass the possession proof.
+/// Every `Multikey` value of a log sits in one of the two trees: the
+/// signing keys under `/keys/`, whose publication runs the possession
+/// proof of the key, and the KEM public keys under `/kem/`, whose
+/// publication rides the covering bindings of the path alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyTree {
+    /// the `/keys/` tree of the signing keys
+    Keys,
+    /// the `/kem/` tree of the KEM public keys
+    Kem,
+}
+
+/// the reserved key tree one name path sits under, and nothing outside
+/// the two trees
+///
+/// Every path with a tree prefix counts, so the keys rule and a binding
+/// at the branch `/keys/` or `/kem/` govern the same tree, and a write at
+/// the branch name itself stays outside the governed tree. The prefix
+/// keeps every `Multikey` value inside the tree whose rules hold it, so
+/// a `Multikey` at the branch name alone can never bypass the rules of
+/// its tree.
 #[must_use]
-fn under_keys_path(path: &Key) -> bool {
-    path.as_str().starts_with("/keys/")
+fn key_tree(path: &Key) -> Option<KeyTree> {
+    let path = path.as_str();
+    if path.starts_with("/keys/") {
+        Some(KeyTree::Keys)
+    } else if path.starts_with("/kem/") {
+        Some(KeyTree::Kem)
+    } else {
+        None
+    }
 }
 
 /// whether one key codec carries private key material
@@ -193,17 +219,23 @@ fn is_private_codec(codec: Codec) -> bool {
     codec.as_str().contains("priv")
 }
 
-/// the keys rule of the staged operations
+/// the value rules of the key trees over the staged operations,
+/// governing-free
 ///
 /// An update whose value decodes as a `Multikey` must have its path
-/// under `/keys/`, and an update under `/keys/` must carry a public
-/// `Multikey` value whose codec names a signing key, which the
-/// possession run of the publication proves. A delete under `/keys/`
-/// rejects on the rule: the rule binds no delete of the key store.
-/// When one op publishes a key, the governing
-/// list must carry one binding at the branch `/keys/` whose lock is the
-/// standing key-publication lock, so the entry's publication runs prove the
-/// possession of every key the entry publishes.
+/// under `/keys/` or `/kem/`. An update under `/keys/` must carry a
+/// public `Multikey` value whose codec names a signing key, which the
+/// possession run of the publication proves, and a delete under `/keys/`
+/// rejects: the rule binds no delete of the key store. An update under
+/// `/kem/` must carry a public `Multikey` value whose codec sits in the
+/// KEM list of the build, the list the encapsulation gate seals to, so
+/// the tree carries the encryption keys of the log and nothing else; a
+/// delete under `/kem/` rides the rule, because no possession proof
+/// binds the tree.
+///
+/// The rule reads the ops alone: [`check_keys_rule`] adds the governing
+/// duty of a key publication, and the typed ingest of the wire runs
+/// this rule at the decode, so the ingest and the gate stay one rule.
 ///
 /// # Errors
 ///
@@ -212,10 +244,11 @@ fn is_private_codec(codec: Codec) -> bool {
 /// [`ProposalError::KeysPathPrivateKey`],
 /// [`ProposalError::KeysPathNotSigningKey`],
 /// [`ProposalError::KeysPathDelete`],
-/// [`ProposalError::MissingKeysBinding`], and
-/// [`ProposalError::KeysBindingNotStanding`].
+/// [`ProposalError::KemPathNotMultikey`],
+/// [`ProposalError::KemPathPrivateKey`], and
+/// [`ProposalError::KemPathNotKemKey`].
 ///
-pub(crate) fn check_keys_rule(ops: &[Op], governing: &[LockBinding]) -> Result<(), crate::Error> {
+pub(crate) fn check_key_values(ops: &[Op]) -> Result<(), crate::Error> {
     for op in ops {
         let (path, value) = match op {
             Op::Update(path, value) => (path, value),
@@ -223,7 +256,7 @@ pub(crate) fn check_keys_rule(ops: &[Op], governing: &[LockBinding]) -> Result<(
             // carries publications alone, and the possession of one
             // deleted key has no publication the run proves
             Op::Delete(path) => {
-                if under_keys_path(path) {
+                if key_tree(path) == Some(KeyTree::Keys) {
                     return Err(ProposalError::KeysPathDelete {
                         path: path.to_string(),
                     }
@@ -232,50 +265,105 @@ pub(crate) fn check_keys_rule(ops: &[Op], governing: &[LockBinding]) -> Result<(
                 continue;
             }
         };
-        let Value::Data(blob) = value else {
-            if under_keys_path(path) {
+        let tree = key_tree(path);
+        let key = match value {
+            Value::Data(blob) => crate::serde::decode_multikey(blob.as_slice()).ok(),
+            _ => None,
+        };
+        match (tree, key) {
+            // a value outside the trees that is no multikey is no
+            // concern of the rule
+            (None, None) => {}
+            // any multikey value, private or public, sits under /keys/
+            // or /kem/, where the rules of its tree govern it
+            (None, Some(_)) => {
+                return Err(ProposalError::MultikeyOutsideKeysPath {
+                    path: path.to_string(),
+                }
+                .into());
+            }
+            (Some(KeyTree::Keys), None) => {
                 return Err(ProposalError::KeysPathNotMultikey {
                     path: path.to_string(),
                 }
                 .into());
             }
-            continue;
-        };
-        let Ok(key) = crate::serde::decode_multikey(blob.as_slice()) else {
-            if under_keys_path(path) {
-                return Err(ProposalError::KeysPathNotMultikey {
+            (Some(KeyTree::Kem), None) => {
+                return Err(ProposalError::KemPathNotMultikey {
                     path: path.to_string(),
                 }
                 .into());
             }
-            continue;
-        };
-        if under_keys_path(path) {
-            if is_private_codec(key.codec()) {
-                return Err(ProposalError::KeysPathPrivateKey {
-                    path: path.to_string(),
-                }
-                .into());
-            }
-            // every published key is one signing key: the possession run
-            // proves the published key through its signing suite, and a
-            // public codec whose suite names no signing key rejects
-            if crate::provider::signing_codec_for_public_key(key.codec()).is_none() {
-                return Err(ProposalError::KeysPathNotSigningKey {
-                    path: path.to_string(),
-                    codec: key.codec(),
-                }
-                .into());
-            }
-        } else {
-            // any multikey value, private or public, sits under /keys/,
-            // where the keys rule and the binding at /keys govern it
-            return Err(ProposalError::MultikeyOutsideKeysPath {
-                path: path.to_string(),
-            }
-            .into());
+            (Some(KeyTree::Keys), Some(key)) => check_signing_key(path, key.codec())?,
+            (Some(KeyTree::Kem), Some(key)) => check_kem_key(path, key.codec())?,
         }
     }
+    Ok(())
+}
+
+/// the codec rule of one publication under `/keys/`
+///
+/// Every published key is one public signing key: the possession run
+/// proves the published key through its signing suite, and a private
+/// codec or a public codec whose suite names no signing key rejects.
+fn check_signing_key(path: &Key, codec: Codec) -> Result<(), crate::Error> {
+    if is_private_codec(codec) {
+        return Err(ProposalError::KeysPathPrivateKey {
+            path: path.to_string(),
+        }
+        .into());
+    }
+    if crate::provider::signing_codec_for_public_key(codec).is_none() {
+        return Err(ProposalError::KeysPathNotSigningKey {
+            path: path.to_string(),
+            codec,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// the codec rule of one publication under `/kem/`
+///
+/// Every published KEM key is one public key of the KEM list of the
+/// build: a private codec rejects, and a public codec outside the list
+/// rejects, so the tree admits exactly the recipients the encapsulation
+/// gate of the same build seals to.
+fn check_kem_key(path: &Key, codec: Codec) -> Result<(), crate::Error> {
+    if is_private_codec(codec) {
+        return Err(ProposalError::KemPathPrivateKey {
+            path: path.to_string(),
+        }
+        .into());
+    }
+    if !crate::provider::allowlist::is_kem_codec(codec) {
+        return Err(ProposalError::KemPathNotKemKey {
+            path: path.to_string(),
+            codec,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// the keys rule of the staged operations
+///
+/// The rule holds the value rules of [`check_key_values`] over every op,
+/// and, when one op publishes a key under `/keys/`, the governing list
+/// must carry one binding at the branch `/keys/` whose lock is the
+/// standing key-publication lock, so the entry's publication runs prove
+/// the possession of every key the entry publishes. A KEM publication
+/// under `/kem/` owes no binding: its write rides the covering bindings
+/// of its path like any op.
+///
+/// # Errors
+///
+/// Reports the rejections of [`check_key_values`],
+/// [`ProposalError::MissingKeysBinding`], and
+/// [`ProposalError::KeysBindingNotStanding`].
+///
+pub(crate) fn check_keys_rule(ops: &[Op], governing: &[LockBinding]) -> Result<(), crate::Error> {
+    check_key_values(ops)?;
     // one key publication needs the standing key-publication binding at
     // the branch /keys/, whose run proves the possession of the
     // published keys
@@ -1064,6 +1152,187 @@ mod tests {
         // one op that writes no key needs no binding at /keys
         let plain = vec![update("/data")];
         check_keys_rule(&plain, &[]).expect("the plain op needs no /keys binding");
+    }
+
+    /// the KEM rule of the gate admits every KEM public-key codec of the
+    /// build's list under /kem/, needs no binding for the publication,
+    /// and lets a delete under /kem/ through
+    #[test]
+    fn test_the_kem_rule_accepts_the_kem_list_of_the_build() {
+        use super::check_keys_rule;
+        use crate::provider::allowlist::KEM_CODECS;
+        // every codec of the build's KEM list publishes under /kem/, with
+        // no binding at /keys or /kem in the governing list: the
+        // publication owes no possession run
+        for codec in KEM_CODECS {
+            let ops = vec![Op::Update(
+                Key::try_from("/kem/encryption").expect("the path builds"),
+                Value::Data(multikey_bytes(codec)),
+            )];
+            check_keys_rule(&ops, &[])
+                .unwrap_or_else(|why| panic!("the {codec} key under /kem/ passes: {why}"));
+            assert!(
+                key_publication(&ops[0]).is_none(),
+                "the {codec} publication under /kem/ is no /keys/ publication",
+            );
+        }
+        // a delete under /kem/ rides the rule
+        let delete = vec![Op::Delete(
+            Key::try_from("/kem/old").expect("the path builds"),
+        )];
+        check_keys_rule(&delete, &[]).expect("the delete under /kem/ passes");
+    }
+
+    /// the KEM rule of the gate refuses a private key, a signing key, a
+    /// plain X25519 key, a non-multikey value, and a KEM key the
+    /// active profile leaves out of its list
+    #[test]
+    fn test_the_kem_rule_rejects() {
+        use super::check_keys_rule;
+        // one private KEM key under /kem/ rejects
+        let private = vec![Op::Update(
+            Key::try_from("/kem/private").expect("the path builds"),
+            Value::Data(multikey_bytes(multi_codec::Codec::Mlkem768Priv)),
+        )];
+        let error = check_keys_rule(&private, &[]).expect_err("the private KEM key rejects");
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Proposal(ProposalError::KemPathPrivateKey { path })
+                    if path == "/kem/private"
+            ),
+            "the private KEM key rejects: {error:?}"
+        );
+        // one public signing key under /kem/ rejects: the signing keys
+        // sit under /keys/, where their possession run proves them
+        let signing = vec![Op::Update(
+            Key::try_from("/kem/signing").expect("the path builds"),
+            Value::Data(multikey_bytes(multi_codec::Codec::MlDsa65Pub)),
+        )];
+        let error = check_keys_rule(&signing, &[]).expect_err("the signing key rejects");
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Proposal(ProposalError::KemPathNotKemKey { path, codec })
+                    if path == "/kem/signing" && *codec == multi_codec::Codec::MlDsa65Pub
+            ),
+            "the signing key rejects: {error:?}"
+        );
+        // one plain X25519 key under /kem/ rejects: the KEM list of no
+        // build carries the plain Diffie-Hellman codec
+        let x25519 = vec![Op::Update(
+            Key::try_from("/kem/x25519").expect("the path builds"),
+            Value::Data(multikey_bytes(multi_codec::Codec::X25519Pub)),
+        )];
+        let error = check_keys_rule(&x25519, &[]).expect_err("the X25519 key rejects");
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Proposal(ProposalError::KemPathNotKemKey { path, codec })
+                    if path == "/kem/x25519" && *codec == multi_codec::Codec::X25519Pub
+            ),
+            "the X25519 key rejects: {error:?}"
+        );
+        // one non-multikey update under /kem/ rejects, as a string and
+        // as bytes that decode to no multikey
+        for value in [
+            Value::Str(String::from("note")),
+            Value::Data(Vec::from([0xde, 0xad])),
+        ] {
+            let not_a_key = vec![Op::Update(
+                Key::try_from("/kem/note").expect("the path builds"),
+                value,
+            )];
+            let error = check_keys_rule(&not_a_key, &[]).expect_err("the non-key value rejects");
+            assert!(
+                matches!(
+                    &error,
+                    crate::Error::Proposal(ProposalError::KemPathNotMultikey { path })
+                        if path == "/kem/note"
+                ),
+                "the non-key value rejects: {error:?}"
+            );
+        }
+        // one KEM key at the branch name /kem itself sits outside the
+        // tree, like a key at /keys
+        let branch = vec![Op::Update(
+            Key::try_from("/kem").expect("the path builds"),
+            Value::Data(multikey_bytes(multi_codec::Codec::Mlkem768Pub)),
+        )];
+        let error = check_keys_rule(&branch, &[]).expect_err("the branch-name key rejects");
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Proposal(ProposalError::MultikeyOutsideKeysPath { path })
+                    if path == "/kem"
+            ),
+            "the branch-name key rejects: {error:?}"
+        );
+        // the KEM rule leaves the /keys/ rule in place: a KEM key under
+        // /keys/ rejects as before
+        let under_keys = vec![Op::Update(
+            Key::try_from("/keys/kem").expect("the path builds"),
+            Value::Data(multikey_bytes(multi_codec::Codec::Mlkem768Pub)),
+        )];
+        let error =
+            check_keys_rule(&under_keys, &[]).expect_err("the KEM key under /keys/ rejects");
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Proposal(ProposalError::KeysPathNotSigningKey { path, codec })
+                    if path == "/keys/kem" && *codec == multi_codec::Codec::Mlkem768Pub
+            ),
+            "the KEM key under /keys/ rejects: {error:?}"
+        );
+    }
+
+    /// the `pqc` profile leaves the X25519 hybrid rows out of the KEM
+    /// list, so a hybrid publication under /kem/ rejects in the profile
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn test_the_kem_rule_rejects_the_hybrids_under_pqc() {
+        use super::check_keys_rule;
+        for codec in [
+            multi_codec::Codec::X25519Mlkem768Pub,
+            multi_codec::Codec::X25519Sntrup761Pub,
+            multi_codec::Codec::X25519Frodokem640AesPub,
+            multi_codec::Codec::X25519Frodokem640ShakePub,
+        ] {
+            let hybrid = vec![Op::Update(
+                Key::try_from("/kem/hybrid").expect("the path builds"),
+                Value::Data(multikey_bytes(codec)),
+            )];
+            let error = check_keys_rule(&hybrid, &[]).expect_err("the hybrid key rejects");
+            assert!(
+                matches!(
+                    &error,
+                    crate::Error::Proposal(ProposalError::KemPathNotKemKey { path, codec: rejected })
+                        if path == "/kem/hybrid" && *rejected == codec
+                ),
+                "the {codec} hybrid rejects under the pqc profile: {error:?}"
+            );
+        }
+    }
+
+    /// the builds without the `pqc` profile carry the X25519 hybrid rows
+    /// in the KEM list, so a hybrid publication under /kem/ passes
+    #[cfg(not(feature = "pqc"))]
+    #[test]
+    fn test_the_kem_rule_accepts_the_hybrids_without_pqc() {
+        use super::check_keys_rule;
+        for codec in [
+            multi_codec::Codec::X25519Mlkem768Pub,
+            multi_codec::Codec::X25519Sntrup761Pub,
+            multi_codec::Codec::X25519Frodokem640AesPub,
+            multi_codec::Codec::X25519Frodokem640ShakePub,
+        ] {
+            let hybrid = vec![Op::Update(
+                Key::try_from("/kem/hybrid").expect("the path builds"),
+                Value::Data(multikey_bytes(codec)),
+            )];
+            check_keys_rule(&hybrid, &[])
+                .unwrap_or_else(|why| panic!("the {codec} hybrid passes without pqc: {why}"));
+        }
     }
 
     /// the key publication of the gate names one public multikey update

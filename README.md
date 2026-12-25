@@ -80,6 +80,25 @@ leaf-budget cadence, and the ledger and record semantics, and the
 specification's "The Canonical Genesis Construction" section for the
 normative text.
 
+## Key trees
+
+Every `Multikey` value a log carries sits in one of two reserved trees,
+and a key value anywhere else rejects:
+
+- `/keys/`: the signing keys. A publication under `/keys/` carries one
+  public key whose codec names a signing suite of the build, the entry
+  proves its possession through the standing key-publication binding at
+  `/keys`, and no delete lands under the prefix. `/keys/primary` and
+  `/keys/recovery` are the anchors the rotation rules read.
+- `/kem/`: the encryption keys. A publication under `/kem/` carries one
+  public key whose codec sits in the KEM list of the build, the list the
+  provider's encapsulation gate seals to: ML-KEM, FrodoKEM, and sntrup in
+  every build, and the X25519 hybrids outside the `pqc` profile. The
+  write rides the bindings that cover its path like any op and owes no
+  possession proof, so an embedder keeps its encryption key in the log
+  beside its signing keys. A private key, a signing key, a plain X25519
+  key, or a KEM codec the active profile leaves out rejects.
+
 ## Pass details and fork resolution
 
 The pass of an authorization run carries the check count of the run and

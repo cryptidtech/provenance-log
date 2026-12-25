@@ -10,8 +10,9 @@
 //! log, the entry links, the wire version patch, the direct run of a
 //! prover-less lock, the SHA3-512 sigil run of the entry context, the
 //! unresolved `signer` reference of a direct prover run, the full-set
-//! rebind of an out-of-set verifier guard, and the run-order tests that
-//! ride the root-first schedule of one target's binding runs.
+//! rebind of an out-of-set verifier guard, the KEM publications of the
+//! `/kem/` tree, and the run-order tests that ride the root-first
+//! schedule of one target's binding runs.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -1954,6 +1955,199 @@ fn a_kem_publication_rejects_the_keys_rule_in_every_build() {
             "the hybrid publication rejects at the keys rule: {built:?}",
         );
     }
+}
+
+/// the KEM rule admits a KEM public key under /kem/: the publication
+/// builds over the standing bindings with no possession signer, the
+/// append replays and verifies it, the committed state carries the key,
+/// and the wire of the entry decodes through the typed ingest
+#[test]
+fn a_kem_publication_under_the_kem_tree_appends_and_verifies() {
+    let mut site = Site::new();
+    for (path, secret) in [
+        ("/kem/mlkem768", Codec::Mlkem768Priv),
+        ("/kem/frodo", Codec::FrodoKem640AesPriv),
+        ("/kem/sntrup", Codec::Sntrup761Priv),
+    ] {
+        let kem = multi_key::Builder::new_from_random_bytes(secret, &mut rand_010::rng())
+            .expect("the key builder stages")
+            .try_build()
+            .expect("the KEM key mints");
+        let kem_public = public_bytes(&kem);
+        let bindings = standing_bindings(&site);
+        let entry = append_site_entry(
+            &mut site,
+            &[data_op(path, &kem_public)],
+            bindings,
+            Vec::new(),
+        );
+        // the publication rides the entry authorization alone: no op run
+        // covers the /kem/ tree in the standing list
+        assert_eq!(
+            entry.proof_names().count(),
+            1,
+            "the entry carries the entry proof alone"
+        );
+        let wire = entry.encode_into();
+        let decoded = Entry::try_from(wire.as_slice()).expect("the KEM publication wire decodes");
+        assert_eq!(decoded, entry, "the wire round-trips the publication");
+        assert_eq!(
+            site.committed
+                .get_value(&path.try_into().expect("the path parses")),
+            Some(&Value::Data(kem_public)),
+            "the committed state carries the KEM key at {path}",
+        );
+    }
+    for item in site.log.verify() {
+        item.expect("the log with the KEM publications verifies");
+    }
+}
+
+/// the KEM rule follows the KEM list of the active profile: the X25519
+/// hybrid keys append under /kem/ in the builds without the `pqc`
+/// profile, and reject at the entry build under the profile
+#[test]
+fn a_kem_hybrid_publication_under_the_kem_tree_follows_the_profile() {
+    #[cfg(not(feature = "pqc"))]
+    {
+        let mut site = Site::new();
+        let hybrid = multi_key::Builder::new_from_random_bytes(
+            Codec::X25519Mlkem768Priv,
+            &mut rand_010::rng(),
+        )
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the hybrid key mints");
+        let hybrid_public = public_bytes(&hybrid);
+        let bindings = standing_bindings(&site);
+        let _entry = append_site_entry(
+            &mut site,
+            &[data_op("/kem/hybrid", &hybrid_public)],
+            bindings,
+            Vec::new(),
+        );
+        for item in site.log.verify() {
+            item.expect("the log with the hybrid publication verifies");
+        }
+    }
+    #[cfg(feature = "pqc")]
+    {
+        let site = Site::new();
+        let hybrid = multi_key::Builder::new(Codec::X25519Mlkem768Pub)
+            .with_key_bytes(&[0x21u8; 32])
+            .try_build()
+            .expect("the hybrid multikey builds");
+        let hybrid_public = Vec::<u8>::from(&hybrid);
+        let bindings = standing_bindings(&site);
+        let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+        let before = site.log.entries.len();
+        let built = try_build_over(&site, &[data_op("/kem/hybrid", &hybrid_public)], &inputs);
+        assert!(
+            matches!(
+                &built,
+                Err(Error::Proposal(ProposalError::KemPathNotKemKey { path, codec }))
+                    if path == "/kem/hybrid" && *codec == Codec::X25519Mlkem768Pub
+            ),
+            "the hybrid publication rejects under the pqc profile: {built:?}",
+        );
+        assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    }
+}
+
+/// the KEM rule holds the /kem/ tree to public KEM keys: a signing key,
+/// a private KEM key, and a plain X25519 key under /kem/ reject at the
+/// entry build in every build, and a KEM key outside both trees rejects
+/// as before
+#[test]
+fn a_foreign_key_under_the_kem_tree_rejects_the_keys_rule() {
+    let site = Site::new();
+    let kem = multi_key::Builder::new_from_random_bytes(Codec::Mlkem768Priv, &mut rand_010::rng())
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the KEM key mints");
+    let x25519 = multi_key::Builder::new(Codec::X25519Pub)
+        .with_key_bytes(&[0x21u8; 32])
+        .try_build()
+        .expect("the X25519 multikey builds");
+    let bindings = standing_bindings(&site);
+    let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+    let before = site.log.entries.len();
+    // one public signing key under /kem/ rejects
+    let built = try_build_over(
+        &site,
+        &[data_op("/kem/signing", &public_bytes(&ml_dsa_key_of(0x31)))],
+        &inputs,
+    );
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::KemPathNotKemKey { path, codec }))
+                if path == "/kem/signing" && *codec == Codec::MlDsa65Pub
+        ),
+        "the signing key under /kem/ rejects: {built:?}",
+    );
+    // one private KEM key under /kem/ rejects
+    let built = try_build_over(
+        &site,
+        &[data_op("/kem/private", &Vec::<u8>::from(&kem))],
+        &inputs,
+    );
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::KemPathPrivateKey { path }))
+                if path == "/kem/private"
+        ),
+        "the private KEM key under /kem/ rejects: {built:?}",
+    );
+    // one plain X25519 key under /kem/ rejects: no KEM list carries it
+    let built = try_build_over(
+        &site,
+        &[data_op("/kem/x25519", &Vec::<u8>::from(&x25519))],
+        &inputs,
+    );
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::KemPathNotKemKey { path, codec }))
+                if path == "/kem/x25519" && *codec == Codec::X25519Pub
+        ),
+        "the X25519 key under /kem/ rejects: {built:?}",
+    );
+    // one KEM public key outside both trees rejects
+    let built = try_build_over(
+        &site,
+        &[data_op("/notes/kem", &public_bytes(&kem))],
+        &inputs,
+    );
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::MultikeyOutsideKeysPath { path }))
+                if path == "/notes/kem"
+        ),
+        "the KEM key outside the trees rejects: {built:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}
+
+/// runs the entry build of one op list over one site, and reports the
+/// build result without committing it
+fn try_build_over(site: &Site, ops: &[Op], inputs: &BuildInputs) -> Result<Entry, Error> {
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    let mut proposed = site.committed.clone();
+    for op in ops {
+        proposed.apply_op(op).expect("the op applies");
+    }
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(ops)
+        .try_build(&site.committed, &proposed, &provider, inputs)
 }
 
 /// the keys rule binds publications alone: a delete under /keys/

@@ -5,6 +5,34 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **The `/kem/` KEM key tree.** A log publishes its encryption keys
+  under the reserved `/kem/` prefix: an update under `/kem/` carries one
+  public `Multikey` whose codec sits in the KEM list of the build, the
+  same list the provider's encapsulation gate seals to, so the pure
+  post-quantum KEM rows publish in every build and the X25519 hybrid
+  rows publish outside the `pqc` profile alone. The write rides the
+  bindings that cover its path like any op and owes no possession run.
+  A private key, a signing key, a plain X25519 key, a non-`Multikey`
+  value, or a KEM codec the active profile leaves out rejects at the
+  gate and at the typed ingest of the wire, with the new
+  `ProposalError::KemPathNotMultikey`, `KemPathPrivateKey`, and
+  `KemPathNotKemKey` variants. The `/keys/` rules are unchanged, and the
+  wire version stays at 8: the tree adds no wire form, and no log a
+  9.0.0 verifier accepted carried a `Multikey` under `/kem/`.
+
+### Changed
+
+- **The outside-tree rejection.** `ProposalError::MultikeyOutsideKeysPath`
+  now names both reserved trees in its message: a `Multikey` value
+  outside `/keys/` and `/kem/` rejects as before.
+- **One value rule.** The keys rule of the gate and the typed ingest of
+  the wire run one shared value rule over the staged operations, where
+  the ingest mirrored the rule by hand.
+
 ## [9.0.0] - 2026-12-23
 
 The verifier-only genesis release. The log reads wire version 8
