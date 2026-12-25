@@ -1159,6 +1159,41 @@ mod tests {
         }
     }
 
+    /// an HQC recipient passes the encapsulation gate in every build, and
+    /// the held HQC key opens the sealed output to the plaintext alone
+    #[test]
+    fn test_hqc_encapsulate_round_trip() {
+        for codec in [
+            multi_codec::Codec::Hqc128Priv,
+            multi_codec::Codec::Hqc192Priv,
+            multi_codec::Codec::Hqc256Priv,
+        ] {
+            let secret = KeyBuilder::new_from_random_bytes(codec, &mut rand_010::rng())
+                .expect("the secret key generates")
+                .try_build()
+                .expect("the secret key builds");
+            let public = KeyViewBuilder::new(&secret)
+                .conv()
+                .build()
+                .expect("the conv view builds")
+                .to_public_key()
+                .expect("the public key derives");
+            let handle = Vec::from(&public);
+            let provider = PlogProvider::new(Purpose::EventAuthorization, vec![secret]);
+            let sealed = provider
+                .encapsulate(b"plaintext", &handle)
+                .expect("the HQC recipient seals");
+            let check = provider
+                .check_decapsulate(&sealed, b"plaintext", &handle)
+                .expect("the decapsulate consult runs");
+            assert!(check.passed(), "{codec}: the sealed output opens");
+            let miss = provider
+                .check_decapsulate(&sealed, b"other", &handle)
+                .expect("the decapsulate consult runs");
+            assert!(!miss.passed(), "{codec}: a foreign plaintext fails");
+        }
+    }
+
     /// a handle the provider does not hold reports UnknownHandle at the
     /// sign and the decapsulate consults
     #[test]

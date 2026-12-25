@@ -7,9 +7,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-### 10.0.0 — the compact identity
+### 10.0.0 — the compact identity, the 2.0 family, `/kem/`, and HQC
 
-The identity release. A VLAD is the genesis lock beside the 64-octet
+The release moves the crate onto the multiformats 2.0 family (the
+"Changed — the multiformats 2.0 family" section below), carries the
+compact identity, reserves the `/kem/` key tree, and admits the HQC
+KEM rows. The identity first. A VLAD is the genesis lock beside the 64-octet
 digest of its one-time identity commit, every entry names its log
 through the 69-octet VLAD address, and the commit — a Lamport²
 signature of ~98 KiB under the `pqc` profile — rides the genesis entry
@@ -54,8 +57,12 @@ profile rejects with `BuildProfileMismatch { carried, expected }` ahead
 of every address compare, so it reads as a profile mismatch, not as a
 grafted genesis or a foreign entry.
 
-Publish order. multi-vlad 0.11 publishes first; 10.0.0 then takes
-`multi-vlad = "0.11"` in place of the git rev pin this branch carries.
+Publish order. multi-key 6.x with the `hqc` feature publishes first
+(cryptidtech/multi-key#43 on 6.0.0), then multi-vlad 0.12 (the compact
+VLAD on the 2.0 family, cryptidtech/multi-vlad#13), then 10.0.0, which
+then takes `multi-key = "6.x"` and `multi-vlad = "0.12"` in place of the
+git pins this branch carries: `[patch.crates-io]` for multi-key, so
+multi-vlad resolves the same multi-key, and a git `rev` for multi-vlad.
 
 ### Added
 
@@ -100,14 +107,14 @@ Publish order. multi-vlad 0.11 publishes first; 10.0.0 then takes
   field of an entry carries the VLAD address CID in place of the VLAD,
   and the genesis entry carries the identity commit at the `vlad`
   proof name. The log wire keeps its shape over the compact VLAD of
-  multi-vlad 0.11. A version-8 log does not verify in 10.0.0, and it
+  multi-vlad 0.12. A version-8 log does not verify in 10.0.0, and it
   needs a new genesis: recreate the log from a fresh genesis ceremony,
   because no migration ships.
 - **Breaking — `Entry::vlad_bytes()` leaves** for `Entry::vlad()`, the
   address, and `Entry::vlad_commit()`, the commit. The `/vlad` reserved
   name of the lock interpreter resolves to the canonical CID bytes of
   the VLAD address.
-- **Breaking — multi-vlad 0.11.** The `Vlad` of the log is the
+- **Breaking — multi-vlad 0.12.** The `Vlad` of the log is the
   two-field form (the container message and the commit digest), the
   builder returns `Minted { vlad, commit }`, and the genesis build
   stages the commit through `Builder::with_vlad_commit`. The `Genesis`
@@ -116,6 +123,24 @@ Publish order. multi-vlad 0.11 publishes first; 10.0.0 then takes
 - The readable serde form of an entry carries the VLAD address as the
   readable CID struct at the `vlad` field.
 - The known-answer pins of the transcript suite move with the wire.
+
+### Changed — the multiformats 2.0 family
+
+- **Breaking — the 2.0 family majors.** The dependencies move to
+  multi-base 2.0, multi-codec 5, multi-hash 6, multi-key 6, multi-sig 5,
+  multi-trait 2.0, multi-util 4, multi-cid 0.8, multi-proof 0.10,
+  multi-transcript 0.7, multi-sponge 0.8, and multi-vlad 0.12, so the
+  graph carries one family version set; every family type the crate
+  re-exports or takes (`Multikey`, `Multisig`, `Cid`, `Multihash`,
+  `Multiproof`, `Vlad`) is the 2.0 family type. The optional `mpcith`
+  feature keeps multi-mpcith 0.6 on its own family until a 2.0 release.
+- **The fallible family constructors.** multi-base 2 reports its encode
+  failure and multi-util 4 holds its varbytes behind `try_new`, so the
+  readable serializers map an encode report to the serializer error and
+  the ledger export and the sealed-ephemeral frame write the varbytes
+  wire directly. multi-cid 0.8 admits the sha2-256 dag-pb pair alone as
+  a v0 CID, and multi-hash 6 rejects a short digest frame at the decode,
+  ahead of the provider's own length rule.
 
 ### Added — the `/kem/` key tree
 
@@ -157,6 +182,21 @@ Publish order. multi-vlad 0.11 publishes first; 10.0.0 then takes
 - **One value rule.** The keys rule of the gate and the typed ingest of
   the wire run one shared value rule over the staged operations, where
   the ingest mirrored the rule by hand.
+
+### Added — HQC
+
+- HQC public keys pass the encapsulation gate. `KEM_CODECS` carries `Hqc128Pub` 0x124a, `Hqc192Pub` 0x124b, and `Hqc256Pub` 0x124c after the sntrup rows in every build, the `pqc` profile included, since HQC is post-quantum: 20 codecs in the standard build and 16 under `pqc`. `encapsulate` seals to an HQC recipient through the multi-key HQC view, and `is_kem_codec` reports them as KEM codecs.
+- Three gate-pending KEM suites in the scheme-suite registry, `hqc-128-vg-v1`, `hqc-192-vg-v1`, and `hqc-256-vg-v1`, after the sntrup rows, so every `KEM_CODECS` entry still pairs with a registered KEM suite in registry row order. Like the sntrup rows they carry no proof system and fail closed (`CAP_UNSET`). `SCHEME_SUITES` grows from 58 to 61 rows.
+
+### Changed — HQC
+
+- multi-key builds with its new `hqc` feature, pinned through `[patch.crates-io]` to the git revision of cryptidtech/multi-key#43 until that change is released, so `multi-vlad` resolves the same multi-key build. The patch applies to this crate's own build only: a dependent resolves crates.io multi-key 5.1.0, which has no `hqc` feature. This change therefore lands on master only after multi-key releases the feature (5.2.0); the dependency then becomes `multi-key = "5.2"` and the patch block goes.
+
+### Tests — HQC
+
+- An HQC-128/192/256 encapsulate round trip through the provider: the sealed output opens to the plaintext under the held key and fails against a foreign plaintext.
+- `KEM_CODECS` admits the three HQC codecs in every build and follows the gate-pending KEM rows of the registry in order.
+- The `scheme_suite` known-answer pins of the KEM list move to the 20-codec list (regenerated with `PLOG_KAT_REGEN=1`), and the KEM counts move to 20 and 16.
 
 ## [9.0.0] - 2026-12-23
 

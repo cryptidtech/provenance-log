@@ -129,6 +129,7 @@ multi-key = { version = "6", default-features = false, features = [
     "curve25519",
     "fn-dsa",
     "frodokem",
+    "hqc",
     "lamport",
     "mayo",
     "ml-dsa",
@@ -181,6 +182,16 @@ serde_cbor_2 = "0.13"
 proptest = "1.11"
 rand_010 = { package = "rand", version = "0.10" }
 test-log = { version = "0.2", features = ["trace", "color"] }
+
+# multi-key with the HQC view (cryptidtech/multi-key#43, the 6.0.0 port)
+# until it is released; the patch keeps multi-vlad on the same multi-key
+# build, so the graph carries one multi-key. A patch applies to this
+# crate's own build only: dependents resolve crates.io multi-key 6.0.0,
+# which has no `hqc` feature. This change lands on master only after
+# multi-key releases the feature (6.x); the pin then becomes
+# `multi-key = "6.x"` and this block goes.
+[patch.crates-io]
+multi-key = { git = "https://github.com/cryptidtech/multi-key.git", rev = "1a986144fc7d328615edfd8ff545cb4d36c68ed3" }
 
 [[test]]
 name = "signature"
