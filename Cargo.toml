@@ -129,6 +129,7 @@ multi-key = { version = "5.1", default-features = false, features = [
     "curve25519",
     "fn-dsa",
     "frodokem",
+    "hqc",
     "lamport",
     "mayo",
     "ml-dsa",
@@ -181,6 +182,11 @@ serde_cbor_2 = "0.13"
 proptest = "1.11"
 rand_010 = { package = "rand", version = "0.10" }
 test-log = { version = "0.2", features = ["trace", "color"] }
+
+# multi-key with the HQC view (cryptidtech/multi-key#43) until it is
+# released; the patch keeps multi-vlad on the same multi-key build.
+[patch.crates-io]
+multi-key = { git = "https://github.com/cryptidtech/multi-key.git", rev = "b8c97c0bf600e314a3a5c9344a3a01a9358a85c4" }
 
 [[test]]
 name = "signature"

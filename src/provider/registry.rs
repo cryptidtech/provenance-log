@@ -191,13 +191,13 @@ const fn kem_row(suite: &'static str, codec: Codec, cap: usize) -> SuiteRow {
 /// the complete scheme-suite registry, one row per registered suite
 ///
 /// Row order: the 34 post-quantum signature suites, the six compat
-/// signature suites, the XEdDSA suite, and the 17 gate-pending KEM suites
-/// (ML-KEM, FrodoKEM, sntrup, and the X25519 hybrids). Suite strings and
+/// signature suites, the XEdDSA suite, and the 20 gate-pending KEM suites
+/// (ML-KEM, FrodoKEM, sntrup, HQC, and the X25519 hybrids). Suite strings and
 /// key codecs are globally unique. Gate-pending KEM rows fail closed:
 /// they have no implemented proof system. The compat signature rows are
 /// build-authorized through the `compat` feature alone and serve no
 /// runtime revocation gate of their own.
-pub const SCHEME_SUITES: [SuiteRow; 58] = [
+pub const SCHEME_SUITES: [SuiteRow; 61] = [
     // post-quantum signature suites, cap 256 KiB
     sig_row("xmss-2-10-256-v1", Codec::XmssSha210256Msig, CAP_PQ_SIG),
     sig_row("xmss-2-16-256-v1", Codec::XmssSha216256Msig, CAP_PQ_SIG),
@@ -385,6 +385,9 @@ pub const SCHEME_SUITES: [SuiteRow; 58] = [
     kem_row("sntrup-953-vg-v1", Codec::Sntrup953Pub, CAP_UNSET),
     kem_row("sntrup-1013-vg-v1", Codec::Sntrup1013Pub, CAP_UNSET),
     kem_row("sntrup-1277-vg-v1", Codec::Sntrup1277Pub, CAP_UNSET),
+    kem_row("hqc-128-vg-v1", Codec::Hqc128Pub, CAP_UNSET),
+    kem_row("hqc-192-vg-v1", Codec::Hqc192Pub, CAP_UNSET),
+    kem_row("hqc-256-vg-v1", Codec::Hqc256Pub, CAP_UNSET),
     kem_row(
         "x25519-sntrup761-vg-v1",
         Codec::X25519Sntrup761Pub,
@@ -537,7 +540,7 @@ mod tests {
     }
 
     /// the registry carries the spec row counts: 34 post-quantum signature
-    /// suites, 6 compat suites, the XEdDSA suite, and 17 gate-pending KEM
+    /// suites, 6 compat suites, the XEdDSA suite, and 20 gate-pending KEM
     /// suites
     #[test]
     fn test_registry_row_counts() {
@@ -566,7 +569,7 @@ mod tests {
             .skip(41)
             .filter(|row| row.status == SuiteStatus::GatePending)
             .count();
-        assert_eq!(kem, 17);
+        assert_eq!(kem, 20);
     }
 
     /// the XEdDSA row serves key publication alone: it stays active with
