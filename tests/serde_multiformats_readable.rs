@@ -156,6 +156,56 @@ fn test_the_log_round_trips_json() {
     assert_eq!(&decoded, log);
 }
 
+/// the readable entry holds the KEM rule at the decode: a KEM public
+/// key under /kem/ round-trips, and a private KEM key or a string under
+/// /kem/ rejects at the typed decode of the reading
+#[test]
+fn test_the_readable_entry_holds_the_kem_ingest() {
+    let kem = multi_key::Builder::new(multi_codec::Codec::Mlkem768Priv)
+        .with_key_bytes(&[0x55; 64])
+        .try_build()
+        .expect("the ML-KEM key mints");
+    let kem_public = multi_key::ViewBuilder::new(&kem)
+        .conv()
+        .build()
+        .expect("the public key view dispatches")
+        .to_public_key()
+        .expect("the public key derives");
+    let public_wire = Vec::<u8>::from(&kem_public);
+    let entry = kv_entry(&[value_op(
+        "/kem/encryption",
+        Value::Data(public_wire.clone()),
+    )]);
+    let text = serde_json::to_string(&entry).expect("the KEM publication serializes");
+    let decoded: Entry = serde_json::from_str(&text).expect("the KEM publication decodes");
+    assert_eq!(decoded, entry);
+    // the private KEM key under /kem/ rejects at the readable decode
+    let public_string = encode_multibase(Base::Base58Btc, &public_wire);
+    assert!(
+        text.contains(&public_string),
+        "the public key rides the JSON"
+    );
+    let private_string = encode_multibase(Base::Base58Btc, Vec::<u8>::from(&kem));
+    let patched = text.replace(&public_string, &private_string);
+    let error = serde_json::from_str::<Entry>(&patched).expect_err("the private KEM key rejects");
+    assert!(
+        error.to_string().contains("carries private key material"),
+        "the private KEM key rejects: {error}",
+    );
+    // a string under /kem/ rejects at the readable decode
+    let patched = text.replace(
+        &format!("{{\"Data\":\"{public_string}\"}}"),
+        "{\"Str\":\"a note\"}",
+    );
+    assert_ne!(patched, text, "the value patches");
+    let error =
+        serde_json::from_str::<Entry>(&patched).expect_err("the string under /kem/ rejects");
+    assert!(
+        error.to_string().contains("no public multikey"),
+        "the string under /kem/ rejects: {error}",
+    );
+}
+
 #[test]
 fn test_the_readable_entry_rejects_the_wire_rules() {
     // a path with no root separator rejects
