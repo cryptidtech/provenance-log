@@ -210,7 +210,7 @@ fn leaf_site() -> LeafSite {
     for item in log.verify() {
         consumed.merge(&item.expect("the leaf site log replays").consumed);
     }
-    log.consumed_one_time = consumed.export();
+    log.consumed_one_time = consumed.export().expect("the consumed record exports");
     let root_lock = (*ENTRY_AUTHORIZATION_LOCK).clone();
     LeafSite {
         vlad,

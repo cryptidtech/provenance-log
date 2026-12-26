@@ -23,16 +23,12 @@ mod common;
 use common::{Site, append_site_entry, digest_of, public_bytes, standing_bindings};
 use multi_cid::Cid;
 use multi_codec::Codec;
-use multi_trait::{
-    EncodeInto as _, EncodeIntoBuffer as _, Null as _, TryDecodeFrom,
-};
+use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _, Null as _, TryDecodeFrom};
 use multi_util::Varbytes;
 use multi_vlad::Vlad;
 use provenance_log::Log;
 use provenance_log::entry::SIGIL;
-use provenance_log::error::{
-    EntryError, Error, KeyError, LogError, ProposalError,
-};
+use provenance_log::error::{EntryError, Error, KeyError, LogError, ProposalError};
 use provenance_log::proof::Family;
 use provenance_log::types::Version;
 use provenance_log::{Key, Op, Value};
@@ -151,7 +147,12 @@ fn overlong(value: u64) -> Vec<u8> {
 /// The field forms mirror `multiformats::log::encode_into_buffer` byte
 /// for byte, so the wire decodes at the base commit.
 #[must_use]
-fn wire_log(vlad: &Vlad, foot: &Cid, head: &Cid, entries: &[(Cid, &provenance_log::Entry)]) -> Vec<u8> {
+fn wire_log(
+    vlad: &Vlad,
+    foot: &Cid,
+    head: &Cid,
+    entries: &[(Cid, &provenance_log::Entry)],
+) -> Vec<u8> {
     let mut wire = Vec::new();
     u64::from(SIGIL).encode_into_buffer(&mut wire);
     Version::CURRENT.as_u64().encode_into_buffer(&mut wire);
@@ -210,7 +211,10 @@ fn pl02_the_non_canonical_multikey_publication_rejects_at_the_decode() {
     // the base key decode drops without a rejection
     let mut blob = canonical.clone();
     blob.extend([0x55u8, 0x66]);
-    assert_ne!(blob, canonical, "the aliased form differs from the canonical form");
+    assert_ne!(
+        blob, canonical,
+        "the aliased form differs from the canonical form"
+    );
 
     // the publication op of the aliased bytes under the /keys prefix
     let path = Key::try_from("/keys/test").expect("the publication path parses");
@@ -318,8 +322,7 @@ fn pl05_the_verify_rejects_the_head_link_outside_the_chain() {
 /// passes the prev rule against the empty position.
 #[must_use]
 fn fork_candidate(one: &provenance_log::Entry, seqno: u64) -> provenance_log::Entry {
-    let wire =
-        splice_prev_to_null(&splice_seqno(&one.encode_canonical(), &seqno.encode_into()));
+    let wire = splice_prev_to_null(&splice_seqno(&one.encode_canonical(), &seqno.encode_into()));
     entry_from_wire(&wire)
 }
 
@@ -422,12 +425,11 @@ fn pl10_the_lock_container_of_an_entry_bounds_its_bytes() {
     let (num_ops, r8) = u64::try_decode_from(r7).expect("the op count");
     let mut cursor = r8;
     for _ in 0..num_ops {
-        let (_, rest) = <Op as TryDecodeFrom>::try_decode_from(cursor)
-            .expect("the fixture op reads");
+        let (_, rest) =
+            <Op as TryDecodeFrom>::try_decode_from(cursor).expect("the fixture op reads");
         cursor = rest;
     }
-    let (num_locks, after_locks_count) =
-        u64::try_decode_from(cursor).expect("the binding count");
+    let (num_locks, after_locks_count) = u64::try_decode_from(cursor).expect("the binding count");
     // the bindings, with the container envelope of the first one
     let mut cursor = after_locks_count;
     for position in 0..num_locks {
@@ -536,10 +538,7 @@ fn pl10_the_log_decode_requires_the_ascending_link_order() {
     let genesis_link = genesis.address().clone();
     let one_link = one.address().clone();
     // the wire outside the ascending order: the later link first
-    let outside = [
-        (one_link.clone(), &one),
-        (genesis_link.clone(), &genesis),
-    ];
+    let outside = [(one_link.clone(), &one), (genesis_link.clone(), &genesis)];
     let descending = wire_log(&site.vlad, &genesis_link, &one_link, &outside);
     let Err(error) = <Log as TryDecodeFrom>::try_decode_from(&descending) else {
         panic!("the log decode rejects the links outside the ascending order");
@@ -586,14 +585,23 @@ fn pl17_the_append_enforces_the_entry_count_of_the_log() {
     // the thin filler: the map stores one decoded entry per filler
     // link, whose default vlad and zero fields keep the fixture inside
     // the memory of the suite process
-    let fillers = entry_from_wire(&wire_entry(&Vlad::default(), &Cid::null(), &Cid::null(), 1, &[]));
+    let fillers = entry_from_wire(&wire_entry(
+        &Vlad::default(),
+        &Cid::null(),
+        &Cid::null(),
+        1,
+        &[],
+    ));
     let count = provenance_log::limits::MAX_ENTRIES_PER_LOG;
     let span = u64::try_from(count).expect("the entry count cap fits a u64");
     for index in 0..span {
         site.log.entries.insert(filler_link(index), fillers.clone());
     }
     assert_eq!(site.log.entries.len(), count, "the fixture fills the map");
-    let error = site.log.try_append(&one).expect_err("the append at the cap rejects");
+    let error = site
+        .log
+        .try_append(&one)
+        .expect_err("the append at the cap rejects");
     assert!(
         matches!(error, Error::Log(LogError::TooManyEntries(..))),
         "the append names the entry count: {error:?}"
@@ -623,4 +631,3 @@ fn mp08_the_mpcith_family_rejects_at_every_form() {
 }
 
 // ---------------------------------------------------------------------------
-

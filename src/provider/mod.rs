@@ -922,8 +922,12 @@ fn encapsulate(
         .seal(plaintext, SEAL_AEAD_CODEC, &[])
         .map_err(|e| ProviderError::Encapsulation(e.to_string()))?;
     let mut out = match ephemeral {
-        None => Varbytes::new(Vec::new()).encode_into(),
-        Some(ephemeral) => Varbytes::new(Vec::<u8>::from(ephemeral)).encode_into(),
+        None => Varbytes::try_new(Vec::new())
+            .map_err(|e| ProviderError::Encapsulation(e.to_string()))?
+            .encode_into(),
+        Some(ephemeral) => Varbytes::try_new(Vec::<u8>::from(ephemeral))
+            .map_err(|e| ProviderError::Encapsulation(e.to_string()))?
+            .encode_into(),
     };
     out.extend_from_slice(&sealed);
     Ok(out)

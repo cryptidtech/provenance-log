@@ -779,7 +779,9 @@ fn the_genesis_entry_appends_to_an_empty_log() {
         .expect("the empty log builds");
     // the empty record of the site: the canonical zero-count export,
     // which the append imports as the seed of the entry's runs
-    log.consumed_one_time = OneTimePairs::new().export();
+    log.consumed_one_time = OneTimePairs::new()
+        .export()
+        .expect("the empty record exports");
     log.try_append(&genesis.genesis_entry)
         .unwrap_or_else(|why| panic!("the genesis entry appends to the empty log: {why}"));
     let counts = pass_counts(&log);

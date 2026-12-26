@@ -1560,7 +1560,7 @@ impl Log {
         self.entries.insert(link.clone(), entry.clone());
         self.head = link;
         record.merge(&committed_seed);
-        self.consumed_one_time = record.export();
+        self.consumed_one_time = record.export()?;
         Ok(())
     }
 
@@ -1743,7 +1743,7 @@ impl Log {
         let mut record = committed_seed;
         record.merge(&old_record);
         record.merge(&replacement.record);
-        self.consumed_one_time = record.export();
+        self.consumed_one_time = record.export()?;
         let later: Vec<Cid> = self
             .entries
             .iter()

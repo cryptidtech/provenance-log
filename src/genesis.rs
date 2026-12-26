@@ -454,7 +454,7 @@ where
         let report = step("genesis validation", item)?;
         consumed.merge(&report.consumed);
     }
-    log.consumed_one_time = consumed.export();
+    log.consumed_one_time = consumed.export()?;
 
     Ok(Genesis {
         log,

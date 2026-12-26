@@ -149,18 +149,23 @@ impl OneTimePairs {
     /// varuint count of the keys, then per key in ascending key-byte
     /// order the varbytes key, the varuint count of the consumed
     /// positions, and the positions as ascending varuints.
+    ///
+    /// # Errors
+    ///
+    /// Reports the [`crate::Error::Multiutil`] rejection when a key
+    /// material sits outside the varbytes cap the record carries.
     #[must_use]
-    pub fn export(&self) -> Vec<u8> {
+    pub fn export(&self) -> Result<Vec<u8>, crate::Error> {
         let mut out = Vec::new();
         self.pairs.len().encode_into_buffer(&mut out);
         for (key, positions) in &self.pairs {
-            out.extend(Varbytes::new(key.clone()).encode_into());
+            out.extend(Varbytes::try_new(key.clone())?.encode_into());
             positions.len().encode_into_buffer(&mut out);
             for position in positions {
                 position.encode_into_buffer(&mut out);
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -474,7 +479,9 @@ mod tests {
             .iter()
             .map(|(key, positions)| (key.to_vec(), positions.clone()))
         {
-            out.extend_from_slice(&Vec::from(Varbytes::new(key_material)));
+            out.extend_from_slice(&Vec::from(
+                Varbytes::try_new(key_material).expect("the key material fits the varbytes cap"),
+            ));
             out.extend_from_slice(&Vec::from(Varuint(u64::try_from(positions.len()).unwrap())));
             positions.sort_unstable();
             for position in positions {
@@ -779,10 +786,14 @@ mod tests {
         // a blob that declares two keys and repeats one
         let mut duplicate_key = Vec::new();
         duplicate_key.extend_from_slice(&Vec::from(Varuint(2u64)));
-        duplicate_key.extend_from_slice(&Vec::from(Varbytes::new([7u8; 4].to_vec())));
+        duplicate_key.extend_from_slice(&Vec::from(
+            Varbytes::try_new([7u8; 4].to_vec()).expect("the filler fits"),
+        ));
         duplicate_key.extend_from_slice(&Vec::from(Varuint(1u64)));
         duplicate_key.extend_from_slice(&Vec::from(Varuint(0u64)));
-        duplicate_key.extend_from_slice(&Vec::from(Varbytes::new([7u8; 4].to_vec())));
+        duplicate_key.extend_from_slice(&Vec::from(
+            Varbytes::try_new([7u8; 4].to_vec()).expect("the filler fits"),
+        ));
         duplicate_key.extend_from_slice(&Vec::from(Varuint(1u64)));
         duplicate_key.extend_from_slice(&Vec::from(Varuint(1u64)));
         assert!(OneTimePairs::parse(&duplicate_key).is_err());
@@ -790,7 +801,9 @@ mod tests {
         // a blob that repeats one position of a key
         let mut duplicate_position = Vec::new();
         duplicate_position.extend_from_slice(&Vec::from(Varuint(1u64)));
-        duplicate_position.extend_from_slice(&Vec::from(Varbytes::new([7u8; 4].to_vec())));
+        duplicate_position.extend_from_slice(&Vec::from(
+            Varbytes::try_new([7u8; 4].to_vec()).expect("the filler fits"),
+        ));
         duplicate_position.extend_from_slice(&Vec::from(Varuint(2u64)));
         duplicate_position.extend_from_slice(&Vec::from(Varuint(0u64)));
         duplicate_position.extend_from_slice(&Vec::from(Varuint(0u64)));
@@ -826,10 +839,15 @@ mod tests {
         pairs.insert(&[1u8; 4], 0);
         pairs.insert(&[2u8; 4], 1);
         pairs.insert(&[2u8; 4], 7);
-        let record = pairs.export();
+        let record = pairs.export().expect("the record exports");
         assert_eq!(OneTimePairs::parse(&record).unwrap(), pairs);
         assert_eq!(
-            OneTimePairs::parse(&OneTimePairs::new().export()).unwrap(),
+            OneTimePairs::parse(
+                &OneTimePairs::new()
+                    .export()
+                    .expect("the empty record exports")
+            )
+            .unwrap(),
             OneTimePairs::new()
         );
     }

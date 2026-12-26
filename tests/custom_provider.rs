@@ -225,7 +225,7 @@ fn seed_log(log: &mut Log, factory: &FixtureProviders) {
         let report = record.expect("the clean fixture log verifies");
         consumed.merge(&report.consumed);
     }
-    log.consumed_one_time = consumed.export();
+    log.consumed_one_time = consumed.export().expect("the consumed record exports");
 }
 
 /// the first rejection of one verify walk over the fixture factory
