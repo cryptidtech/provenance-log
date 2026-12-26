@@ -279,6 +279,9 @@ impl<'a> Iterator for EntryIter<'a> {
 struct VerifyIter<'a, F> {
     /// the entries of the pass with their alleged links, in entry order
     entries: Vec<(Cid, &'a Entry)>,
+    /// the anchor rejection the pass carries before any entry, when the
+    /// foot and the head links sit outside the chain
+    anchor: Option<crate::Error>,
     /// the number of entries the pass validated
     count: usize,
     /// the sequence number of the last validated entry
@@ -306,6 +309,13 @@ impl<'a, F: ProviderFactory> Iterator for VerifyIter<'a, F> {
     type Item = Result<ReportedEntry, crate::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // the anchor rules of the pass run before any entry: the foot
+        // and the head links name the chain the log carries, and a
+        // link outside the chain ends the pass at its first item
+        if let Some(anchor) = self.anchor.take() {
+            self.count = self.entries.len();
+            return Some(Err(anchor));
+        }
         // the next entry of the pass, with its alleged link
         let (alleged_link, entry) = self.entries.get(self.count)?;
         let alleged_link = alleged_link.clone();
@@ -1239,7 +1249,7 @@ struct ForkState {
 ///
 /// Reports the first replay failure of the prefix.
 fn fork_state(log: &Log, seqno: u64) -> Result<ForkState, crate::Error> {
-    let mut pass = build_pass(log, None, None, PlogProviders);
+    let mut pass = build_pass(log, None, None, PlogProviders, false);
     let position = pass
         .entries
         .partition_point(|(_, entry)| entry.seqno().as_u64() < seqno);
@@ -1411,11 +1421,30 @@ fn pass_entries(log: &Log) -> Vec<(Cid, &Entry)> {
 /// sequence numbers keep the ascending link order of the map and every
 /// sequence-number competition rejects in the continuity checks before
 /// any run reads it.
+/// the anchor rejection of one pass over the entries of a log
+///
+/// The foot and the head links name the chain: an empty log carries the
+/// null links alone, and a log that carries entries anchors its foot at
+/// the genesis entry and its head at the entry at the highest sequence
+/// number. A link outside the chain rejects the pass at its first item.
+fn anchor_error(log: &Log, entries: &[(Cid, &Entry)]) -> Option<crate::Error> {
+    let first = entries.first()?;
+    if log.foot != first.0 {
+        return Some(LogError::FootLinkMismatch.into());
+    }
+    let last = entries.last().expect("the pass carries its first entry");
+    if log.head != last.0 {
+        return Some(LogError::HeadLinkMismatch.into());
+    }
+    None
+}
+
 fn build_pass<'a, F: ProviderFactory>(
     log: &'a Log,
     committed_seed: Option<&OneTimePairs>,
     appended: Option<&Entry>,
     factory: F,
+    anchors: bool,
 ) -> VerifyIter<'a, F> {
     let entries = pass_entries(log);
     let appended = appended.and_then(|appended| {
@@ -1423,8 +1452,14 @@ fn build_pass<'a, F: ProviderFactory>(
             .iter()
             .position(|(link, _)| link == appended.address())
     });
+    let anchor = if anchors {
+        anchor_error(log, &entries)
+    } else {
+        None
+    };
     VerifyIter {
         entries,
+        anchor,
         count: 0,
         previous: 0,
         previous_link: Cid::null(),
@@ -1453,10 +1488,13 @@ impl Log {
     ///
     /// The pass replays from an empty state and an empty ledger, and the
     /// site's committed record plays no role: every entry re-owns the
-    /// leaves its own runs consumed. Each item carries the pass of the
-    /// entry-authorization run, the entry, the state the entry's
-    /// ops leave, and the one-time positions the entry's runs consumed.
-    /// The first failure ends the pass.
+    /// leaves its own runs consumed. The anchor rules of the chain run
+    /// before any entry: the foot and the head links name the genesis
+    /// entry and the entry at the highest sequence number, and a link
+    /// outside the chain ends the pass at its first item. Each item
+    /// carries the pass of the entry-authorization run, the entry, the
+    /// state the entry's ops leave, and the one-time positions the
+    /// entry's runs consumed. The first failure ends the pass.
     pub fn verify(&self) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + '_ {
         self.verify_with(PlogProviders)
     }
@@ -1480,7 +1518,7 @@ impl Log {
         &self,
         factory: F,
     ) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + use<'_, F> {
-        build_pass(self, None, None, factory)
+        build_pass(self, None, None, factory, true)
     }
 
     /// try to add one entry to the log
@@ -1497,7 +1535,9 @@ impl Log {
     /// # Errors
     ///
     /// Reports [`EntryError::InvalidVersion`] for an entry whose version
-    /// differs from the current entry version, the import failure
+    /// differs from the current entry version, the link rejection
+    /// [`LogError::DuplicateEntry`] for a re-append of a link the map
+    /// already carries, the import failure
     /// [`ProposalError::ConsumedState`] for a malformed committed
     /// record, the replay failure of the log, and the gate rejections of
     /// [`crate::proposal::gate`].
@@ -1531,6 +1571,13 @@ impl Log {
         if entry.version() != Version::CURRENT {
             return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
         }
+        // the link the entry carries its content address at: a link the
+        // map already carries re-appends the same entry, and the anchor
+        // rule of the chain rejects the re-append before any replay
+        let link = entry.address().clone();
+        if self.entries.contains_key(&link) {
+            return Err(LogError::DuplicateEntry(link).into());
+        }
         // the site's committed record, which seeds the appended entry
         let committed_seed = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
             ProposalError::ConsumedState {
@@ -1538,7 +1585,6 @@ impl Log {
             }
         })?;
         // the fail-closed replay of the proposed log
-        let link = entry.address().clone();
         let mut pending = self.clone();
         pending.entries.insert(link.clone(), entry.clone());
         let (mut record, committed_state) =
@@ -1772,7 +1818,7 @@ fn replay<F: ProviderFactory>(
     appended: &Entry,
     factory: F,
 ) -> Result<(OneTimePairs, Kvp), crate::Error> {
-    let mut pass = build_pass(log, committed_seed, Some(appended), factory);
+    let mut pass = build_pass(log, committed_seed, Some(appended), factory, false);
     let appended_index = pass.appended;
     let mut state_before: Option<Kvp> = None;
     let mut previous_state: Option<Kvp> = None;
