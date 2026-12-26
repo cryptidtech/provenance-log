@@ -28,15 +28,11 @@ fips = ["multi-hash/fips"]
 # feature has no effect while the `pqc` profile is on: the compat codec
 # rows leave every provider list under the profile.
 compat = []
-# The MPC-in-the-head check through the multi-mpcith engine. The
-# MPC-in-the-head family stays optional, so the default build carries no
-# circuit engine.
-mpcith = ["dep:multi-mpcith"]
 # The post-quantum build profile. The default build carries it. Every
 # crate of the log runtime
 # forwards to the `pqc` features of the multi-* stack: the multi-hash
 # XOF lengths, the multi-key and multi-sig codec views, and the
-# multi-cid, multi-vlad, multi-sponge, and multi-mpcith rows stay in the
+# multi-cid, multi-vlad, and multi-sponge rows stay in the
 # profile's own lists. Under the profile the provider serves only the
 # 64-octet digest forms, and the compat and classic codec rows leave
 # every provider list.
@@ -47,7 +43,6 @@ pqc = [
     "multi-cid/pqc",
     "multi-vlad/pqc",
     "multi-sponge/pqc",
-    "multi-mpcith?/pqc",
 ]
 # Slow tests (run with `cargo test --features slow-tests`). These take more
 # than 30 seconds and are excluded from the default `cargo test` run.
@@ -64,7 +59,6 @@ multiformats = [
     "multi-codec/multiformats",
     "multi-hash/multiformats",
     "multi-key/multiformats",
-    "multi-mpcith?/multiformats",
     "multi-proof/multiformats",
     "multi-sig/multiformats",
     "multi-transcript/multiformats",
@@ -82,7 +76,6 @@ serde = [
     "multi-codec/serde",
     "multi-hash/serde",
     "multi-key/serde",
-    "multi-mpcith?/serde",
     "multi-proof/serde",
     "multi-sig/serde",
     "multi-transcript/serde",
@@ -97,7 +90,6 @@ std = [
     "multi-codec/std",
     "multi-hash/std",
     "multi-key/std",
-    "multi-mpcith?/std",
     "multi-proof/std",
     "multi-sig/std",
     "multi-transcript/std",
@@ -109,10 +101,10 @@ std = [
 ]
 
 [dependencies]
-multi-base = { version = "1.1", default-features = false }
-multi-cid = { version = "0.7", default-features = false }
-multi-codec = { version = "4.2", default-features = false }
-multi-hash = { version = "5.1", default-features = false, features = [
+multi-base = { version = "2.0", default-features = false }
+multi-cid = { version = "0.8", default-features = false }
+multi-codec = { version = "5", default-features = false }
+multi-hash = { version = "6", default-features = false, features = [
     "blake2",
     "blake3",
     "md5",
@@ -122,7 +114,7 @@ multi-hash = { version = "5.1", default-features = false, features = [
     "sha3",
     "shake",
 ] }
-multi-key = { version = "5.1", default-features = false, features = [
+multi-key = { version = "6", default-features = false, features = [
     "bcrypt",
     "bls12-381",
     "chacha20",
@@ -143,22 +135,21 @@ multi-key = { version = "5.1", default-features = false, features = [
     "threshold",
     "xmss",
 ] }
-multi-proof = { version = "0.9", default-features = false }
-multi-sig = { version = "4.1", default-features = false, features = [
+multi-proof = { version = "0.10", default-features = false }
+multi-sig = { version = "5", default-features = false, features = [
     "bls12-381",
     "chacha20",
     "lamport",
     "xmss",
 ] }
-multi-sponge = { version = "0.7", default-features = false, features = [
+multi-sponge = { version = "0.8", default-features = false, features = [
     "sha3",
     "blake2",
 ] }
-multi-transcript = { version = "0.6", default-features = false }
-multi-trait = { version = "1.1", default-features = false }
-multi-util = { version = "3.0", default-features = false }
-multi-vlad = { version = "0.10", default-features = false }
-multi-mpcith = { version = "0.6", optional = true, default-features = false }
+multi-transcript = { version = "0.7", default-features = false }
+multi-trait = { version = "2.0", default-features = false }
+multi-util = { version = "4", default-features = false }
+multi-vlad = { version = "0.11", default-features = false }
 serde = { version = "1.0", default-features = false, features = [
     "alloc",
     "derive",
@@ -171,7 +162,7 @@ thiserror = { version = "2.0", default-features = false }
 [dev-dependencies]
 criterion = "0.8"
 hex = "0.4"
-multi-transcript = { version = "0.6", default-features = false, features = ["conformance"] }
+multi-transcript = { version = "0.7", default-features = false, features = ["conformance"] }
 serde_json = "1.0"
 toml = "1.0"
 yaml_serde = "0.10"
