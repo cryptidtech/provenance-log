@@ -195,6 +195,39 @@ pub enum EntryError {
     /// Too many proofs in entry
     #[error("entry has {0} proofs, maximum allowed is {1}")]
     TooManyProofs(usize, usize),
+
+    /// The entry frame carries trailing octets after the wire body
+    ///
+    /// The complete decoding form of the entry reads the frame and
+    /// rejects the bytes after it, so two byte forms of one entry never
+    /// decode.
+    ///
+    /// **Recovery**: decode a wire the complete encoding wrote.
+    #[error("the entry wire carries {0} trailing octets after the frame")]
+    TrailingOctets(usize),
+
+    /// The lock container frame of an entry carries bytes after the
+    /// Multiproof
+    ///
+    /// The varbytes envelope of a binding bounds the lock container, and
+    /// the container decodes completely inside the envelope: bytes after
+    /// the Multiproof reject.
+    ///
+    /// **Recovery**: frame the container the canonical encoding wrote.
+    #[error("the lock container frame of an entry carries {0} trailing octets")]
+    LockContainerTail(usize),
+
+    /// The entry wire re-encodes to bytes outside the wire
+    ///
+    /// The decode holds the wire to its canonical form: a wire whose
+    /// fields carry the non-canonical forms — an over-long count is the
+    /// standing example — decodes to an entry whose canonical encoding
+    /// differs from the wire, and the wire rejects closed, so two byte
+    /// forms of one entry never decode.
+    ///
+    /// **Recovery**: decode a wire the canonical encoding wrote.
+    #[error("the entry wire carries the non-canonical encoding")]
+    NonCanonicalEncoding,
 }
 
 /// Key errors created by this library
@@ -216,6 +249,26 @@ pub enum KeyError {
     /// Key path too deep
     #[error("key path depth {0} exceeds maximum {1}")]
     PathTooDeep(usize, usize),
+    /// The name path carries an empty segment
+    ///
+    /// The name-path rule of the spec holds one name between two
+    /// separators, so the decode rejects every form whose separators sit
+    /// side by side: a doubled separator is the empty segment, and the
+    /// decode of the path would re-encode to a different canonical form.
+    /// The branch form keeps its trailing separator.
+    ///
+    /// **Recovery**: write one name between two separators.
+    #[error("the name path {0:?} carries an empty segment")]
+    EmptyPathSegment(String),
+
+    /// The key frame carries trailing octets after the wire body
+    ///
+    /// The complete decoding form of the name path reads the frame to
+    /// the end, so two byte forms of one key never decode.
+    ///
+    /// **Recovery**: decode a wire the canonical encoding wrote.
+    #[error("the key wire carries {0} trailing octets")]
+    TrailingOctets(usize),
 }
 
 /// Errors the name-value state of the log reports
@@ -291,6 +344,79 @@ pub enum LogError {
     /// Duplicate log entry
     #[error("duplicate log entry")]
     DuplicateEntry(multi_cid::Cid),
+
+    /// The verify reads a foot link that names no genesis entry of the log
+    ///
+    /// The entry chain of the log anchors the foot link at the address of
+    /// the genesis entry, and the verify reads the link against that
+    /// anchor: a foot link that names no entry of the chain rejects.
+    ///
+    /// **Recovery**: build the log so its foot link carries the address
+    /// of the first entry, or the null link for an empty log.
+    #[error("the foot link does not name the genesis entry of the log")]
+    FootLinkMismatch,
+
+    /// The verify reads a head link that names no entry at the highest
+    /// sequence number
+    ///
+    /// The entry chain of the log anchors the head link at the address
+    /// of the entry at the highest sequence number, and the verify reads
+    /// the link against that anchor: a head link that names another
+    /// entry rejects.
+    ///
+    /// **Recovery**: build the log so its head link carries the address
+    /// of the last entry, or the null link for an empty log.
+    #[error("the head link does not name the entry at the highest sequence number")]
+    HeadLinkMismatch,
+
+    /// The sequence number of an entry sits above the lipmaa range
+    ///
+    /// The lipmaa arithmetic of the crate computes the backlink target
+    /// over powers of three that reach beyond the u64 range: an entry
+    /// whose sequence number sits above the highest sequence number the
+    /// arithmetic carries rejects before the lipmaa path runs.
+    ///
+    /// **Recovery**: keep the sequence numbers of a log inside the
+    /// lipmaa range the crate documents.
+    #[error("the sequence number {seqno} sits above the lipmaa range")]
+    SeqnoBeyondLipmaa {
+        /// the sequence number above the range
+        seqno: u64,
+    },
+
+    /// A fork candidate at the first position is no genesis entry
+    ///
+    /// The continuity rule of the fork is silent at the first position,
+    /// so the candidate set closes the position to the genesis entry: a
+    /// candidate that is no genesis entry rejects before any run.
+    ///
+    /// **Recovery**: propose a genesis entry for the first position.
+    #[error("the fork candidate at {seqno} is no genesis entry")]
+    ForkNotGenesis {
+        /// the sequence number of the rejected candidate
+        seqno: u64,
+    },
+
+    /// The log decode carries the entry links outside the ascending order
+    ///
+    /// The entries of the log ride the wire in the ascending content
+    /// order of the entry map the log runtime stores, so a link that
+    /// falls below the link before it rejects at decode: two byte forms
+    /// of one log never decode.
+    ///
+    /// **Recovery**: encode the entries in the ascending link order of
+    /// the map.
+    #[error("the log carries the entry links outside the ascending order")]
+    UnorderedLinks,
+
+    /// The log frame carries trailing octets after the wire body
+    ///
+    /// The complete decoding form of the log reads the frame and rejects
+    /// the bytes after it, so two byte forms of one log never decode.
+    ///
+    /// **Recovery**: decode a wire the complete encoding wrote.
+    #[error("the log wire carries {0} trailing octets after the frame")]
+    TrailingOctets(usize),
     /// Verify failed
     #[error("log verify failed: {msg}")]
     VerifyFailed {

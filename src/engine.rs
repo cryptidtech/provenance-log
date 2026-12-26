@@ -273,6 +273,24 @@ mod tests {
         ValueIndex,
     };
 
+    /// the MPCitH pair of the full table rejects at every build
+    ///
+    /// Plan 0005, phase 8 removes the `mpcith` feature of the crate: the
+    /// engine returns `None` for the two tags of the full table in every
+    /// build, so no lock engine plays the MPCitH checks, and every wire
+    /// of a lock over them fails closed at its decode.
+    #[test]
+    fn the_mpcith_pair_of_the_table_is_cleared() {
+        assert_eq!(
+            LockInstruction::from_instruction(Instruction::CheckMpcith),
+            None
+        );
+        assert_eq!(
+            LockInstruction::from_instruction(Instruction::CheckMpcithVerify),
+            None
+        );
+    }
+
     /// builds the minimum/signer pair the test table names
     fn pair(minimum: u64, signers: u64) -> (ThresholdMinimum, ThresholdSigners) {
         ThresholdMinimum::pair(minimum, signers).expect("every test pair obeys the rule")

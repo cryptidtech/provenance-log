@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The fail-first pins of plan 0005, phase 8
+//!
+//! Every pin names the rejection the phase's fixes implement, in the
+//! error form the fix reports: the strict multikey decode keyed on the
+//! canonical bytes (PL-02), the append rules and the chain-anchor
+//! cross-checks of the verify (PL-05), the lipmaa range and the fork
+//! genesis rule (PL-06), the decode malleability rejections of the
+//! frames (PL-10), the entry-count cap at the append (PL-17), and the
+//! decode rejection of the MPCitH wire form (the family removal). The
+//! RED run of this file fails at the base commit, and the fixes of the
+//! phase turn every pin green.
+//!
+//! The wire splices of this file build hostile byte forms out of real
+//! fixture wires: the walk follows the canonical field order of the
+//! multiformats frames, and each splice writes back a structurally
+//! valid frame whose decoded form re-encodes to different bytes.
+
+#[path = "common/mod.rs"]
+mod common;
+
+use common::{Site, append_site_entry, digest_of, public_bytes, standing_bindings};
+use multi_cid::Cid;
+use multi_codec::Codec;
+use multi_trait::{
+    EncodeInto as _, EncodeIntoBuffer as _, Null as _, TryDecodeFrom,
+};
+use multi_util::Varbytes;
+use multi_vlad::Vlad;
+use provenance_log::Log;
+use provenance_log::entry::SIGIL;
+use provenance_log::error::{
+    EntryError, Error, KeyError, LogError, ProposalError,
+};
+use provenance_log::proof::Family;
+use provenance_log::types::Version;
+use provenance_log::{Key, Op, Value};
+use std::str::FromStr as _;
+
+/// a site whose log carries one genesis entry over the standing inputs
+#[must_use]
+fn site_with_one_append() -> Site {
+    let mut site = Site::new();
+    let bindings = standing_bindings(&site);
+    let _ = append_site_entry(&mut site, &[], bindings, Vec::new());
+    site
+}
+
+/// the appended entry of the site, whose sequence number carries one
+#[must_use]
+fn appended_entry(site: &Site) -> provenance_log::Entry {
+    site.log
+        .iter()
+        .find(|entry| entry.seqno().as_u64() == 1)
+        .expect("the appended entry sits in the site log")
+        .clone()
+}
+
+/// the multiformats wire of the op payload: the op count, then the ops
+fn wire_ops(ops: &[Op]) -> Vec<u8> {
+    let mut out = Vec::new();
+    (ops.len() as u64).encode_into_buffer(&mut out);
+    for op in ops {
+        op.encode_into_buffer(&mut out);
+    }
+    out
+}
+
+/// the multiformats entry wire of the body fields alone: the sigil
+/// frame, the version, the vlad, the links, the sequence number, the op
+/// payload, and an empty binding section and empty proof section
+///
+/// The field forms mirror `multiformats::entry::encode_body_into` byte
+/// for byte, so the wire decodes at the base commit.
+#[must_use]
+fn wire_entry(vlad: &Vlad, prev: &Cid, lipmaa: &Cid, seqno: u64, ops: &[Op]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    u64::from(SIGIL).encode_into_buffer(&mut wire);
+    Version::CURRENT.as_u64().encode_into_buffer(&mut wire);
+    wire.extend(vlad.encode_into());
+    prev.encode_into_buffer(&mut wire);
+    lipmaa.encode_into_buffer(&mut wire);
+    seqno.encode_into_buffer(&mut wire);
+    wire.extend(wire_ops(ops));
+    0u64.encode_into_buffer(&mut wire);
+    0u64.encode_into_buffer(&mut wire);
+    wire
+}
+
+/// the entry of one suite wire, which the suite treats as decodable
+#[must_use]
+fn entry_from_wire(wire: &[u8]) -> provenance_log::Entry {
+    let (entry, rest) = <provenance_log::Entry as TryDecodeFrom>::try_decode_from(wire)
+        .expect("the suite wire decodes at the base commit");
+    assert!(rest.is_empty(), "the suite wire reads to the end");
+    entry
+}
+
+/// the prev-link and sequence-number spans of the entry wire, over the
+/// canonical header walk of the frame
+///
+/// The spans index the open frame, so the splice of one field keeps
+/// every later field on its canonical form.
+#[must_use]
+fn entry_header_spans(wire: &[u8]) -> ((usize, usize), (usize, usize)) {
+    let (_, rest1) = Codec::try_decode_from(wire).expect("the wire opens with the sigil frame");
+    let (_, rest2) = u64::try_decode_from(rest1).expect("the wire carries the version");
+    let (_, rest3) = Vlad::try_decode_from(rest2).expect("the wire carries the vlad");
+    let (_, rest4) = Cid::try_decode_from(rest3).expect("the wire carries the prev link");
+    let (_, rest5) = Cid::try_decode_from(rest4).expect("the wire carries the lipmaa link");
+    let (_, rest6) = u64::try_decode_from(rest5).expect("the wire carries the sequence number");
+    let prev = (wire.len() - rest3.len(), wire.len() - rest4.len());
+    let seqno = (wire.len() - rest5.len(), wire.len() - rest6.len());
+    (prev, seqno)
+}
+
+/// the wire with one field span replaced
+#[must_use]
+fn splice(wire: &[u8], span: (usize, usize), field: &[u8]) -> Vec<u8> {
+    let mut out = wire[..span.0].to_vec();
+    out.extend(field);
+    out.extend(&wire[span.1..]);
+    out
+}
+
+/// the wire whose sequence number carries the field bytes
+#[must_use]
+fn splice_seqno(wire: &[u8], field: &[u8]) -> Vec<u8> {
+    let (_, seqno) = entry_header_spans(wire);
+    splice(wire, seqno, field)
+}
+
+/// the wire whose prev link carries the null link
+#[must_use]
+fn splice_prev_to_null(wire: &[u8]) -> Vec<u8> {
+    let (prev, _) = entry_header_spans(wire);
+    splice(wire, prev, &Cid::null().encode_into())
+}
+
+/// the over-long varuint form of one small integer: the form decodes to
+/// the value and re-encodes to the minimal form
+#[must_use]
+fn overlong(value: u64) -> Vec<u8> {
+    Vec::from([((value & 0x7f) as u8) | 0x80, 0x00])
+}
+
+/// the multiformats log wire of the links and entries, in the order the
+/// call carries
+///
+/// The field forms mirror `multiformats::log::encode_into_buffer` byte
+/// for byte, so the wire decodes at the base commit.
+#[must_use]
+fn wire_log(vlad: &Vlad, foot: &Cid, head: &Cid, entries: &[(Cid, &provenance_log::Entry)]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    u64::from(SIGIL).encode_into_buffer(&mut wire);
+    Version::CURRENT.as_u64().encode_into_buffer(&mut wire);
+    wire.extend(vlad.encode_into());
+    foot.encode_into_buffer(&mut wire);
+    head.encode_into_buffer(&mut wire);
+    (entries.len() as u64).encode_into_buffer(&mut wire);
+    for (link, entry) in entries {
+        link.encode_into_buffer(&mut wire);
+        entry.encode_into_buffer(&mut wire);
+    }
+    wire
+}
+
+/// an empty log under the vlad of the site, whose fork positions close
+/// to their candidates
+#[must_use]
+fn empty_log(site: &Site) -> Log {
+    provenance_log::log::Builder::new()
+        .with_vlad(&site.vlad)
+        .try_build()
+        .expect("the empty fixture log builds")
+}
+
+/// one content-address link of the filler map, whose digest names the
+/// index of the call
+#[must_use]
+fn filler_link(index: u64) -> Cid {
+    let mut cid = Cid::default();
+    cid.target_codec = Codec::ProvenanceLogEntry;
+    cid.hash = digest_of(&index.to_le_bytes());
+    cid
+}
+
+// ---------------------------------------------------------------------------
+// PL-02: the strict multikey decode, keyed on the canonical bytes
+// ---------------------------------------------------------------------------
+
+/// the publication of the canonical key under an aliased extension
+/// rejects at the typed ingest of the decode
+///
+/// The bytes are one real canonical key wire extended with trailing
+/// octets: the base drops the extension at the key decode and accepts
+/// the alias, so the wire decodes to the same key and re-encodes to
+/// other bytes, and the phase fix holds the decode to the complete
+/// form, so the extension rejects closed at the key-store ingest.
+///
+/// # Panics
+///
+/// Panics when the publication decodes.
+#[test]
+fn pl02_the_non_canonical_multikey_publication_rejects_at_the_decode() {
+    let site = Site::new();
+    let canonical = public_bytes(&site.signer.key());
+    // the aliased form: the canonical key wire, then two loose octets
+    // the base key decode drops without a rejection
+    let mut blob = canonical.clone();
+    blob.extend([0x55u8, 0x66]);
+    assert_ne!(blob, canonical, "the aliased form differs from the canonical form");
+
+    // the publication op of the aliased bytes under the /keys prefix
+    let path = Key::try_from("/keys/test").expect("the publication path parses");
+    let ops = [Op::Update(path, Value::Data(blob))];
+    let wire = wire_entry(&site.vlad, &Cid::null(), &Cid::null(), 5, &ops);
+    // the typed ingest holds the value to the key-store rules at the
+    // decode: the base accepts the aliased form, the fix rejects it and
+    // the gate names the rejection
+    let decode = <provenance_log::Entry as TryDecodeFrom>::try_decode_from(&wire);
+    let Err(error) = decode else {
+        panic!("the aliased key publication rejects at the decode");
+    };
+    assert!(
+        matches!(
+            error,
+            Error::Proposal(ProposalError::KeysPathNotMultikey { .. })
+        ),
+        "the decode names the aliased form: {error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PL-05: the append rules and the chain-anchor cross-checks
+// ---------------------------------------------------------------------------
+
+/// the append of an entry whose content address the log already carries
+/// rejects on the duplicate-entry rule
+///
+/// The base shadows the map value silently, and the commit rewinds the
+/// head and the count over the re-appended entry: the anchor rule binds
+/// the link to the entries the log carries.
+#[test]
+fn pl05_the_entry_link_a_reappend_carries_rejects() {
+    let mut site = site_with_one_append();
+    let one = appended_entry(&site);
+    let error = site
+        .log
+        .try_append(&one)
+        .expect_err("the re-append of an entry the log carries rejects");
+    assert!(
+        matches!(error, Error::Log(LogError::DuplicateEntry(_))),
+        "the append names the duplicate link: {error:?}"
+    );
+}
+
+/// the verify rejects a log whose foot link names no genesis entry
+///
+/// The foot link is the anchor the chain starts at: a link that names
+/// the null form while the log carries a genesis entry rejects before
+/// any entry runs.
+#[test]
+fn pl05_the_verify_rejects_the_foot_link_outside_the_chain() {
+    let site = site_with_one_append();
+    let mut tampered = site.log.clone();
+    tampered.foot = Cid::null();
+    let item = tampered
+        .verify()
+        .next()
+        .expect("the tampered log still carries entries");
+    let Err(error) = item else {
+        panic!("the verify rejects the foot link that names no genesis entry");
+    };
+    assert!(
+        matches!(error, Error::Log(LogError::FootLinkMismatch)),
+        "the verify names the foot anchor: {error:?}"
+    );
+}
+
+/// the verify rejects a log whose head link names no entry at the
+/// highest sequence number
+///
+/// The head link is the anchor the chain ends at: a link that names the
+/// null form while the log carries entries rejects before any entry
+/// runs.
+#[test]
+fn pl05_the_verify_rejects_the_head_link_outside_the_chain() {
+    let site = site_with_one_append();
+    let mut tampered = site.log.clone();
+    tampered.head = Cid::null();
+    let item = tampered
+        .verify()
+        .next()
+        .expect("the tampered log still carries entries");
+    let Err(error) = item else {
+        panic!("the verify rejects the head link that names no highest entry");
+    };
+    assert!(
+        matches!(error, Error::Log(LogError::HeadLinkMismatch)),
+        "the verify names the head anchor: {error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PL-06: the lipmaa range and the fork genesis rule
+// ---------------------------------------------------------------------------
+
+/// the spliced fork candidate of the test wires: the appended entry
+/// whose prev link carries the null link and whose sequence number
+/// carries the replacement, over an empty log
+///
+/// The splice keeps every other field on the canonical form of the real
+/// entry, so the candidate decodes and the fork reaches its candidate
+/// rules with the sequence number the test plants. The alleged link of
+/// the candidate stays unverified at the fork, so the null prev link
+/// passes the prev rule against the empty position.
+#[must_use]
+fn fork_candidate(one: &provenance_log::Entry, seqno: u64) -> provenance_log::Entry {
+    let wire =
+        splice_prev_to_null(&splice_seqno(&one.encode_canonical(), &seqno.encode_into()));
+    entry_from_wire(&wire)
+}
+
+/// a fork candidate whose sequence number sits above the lipmaa range
+/// rejects at the range rule
+///
+/// The candidate carries the highest sequence number the u64 range
+/// holds: the lipmaa arithmetic of the fork runs in a checked form that
+/// rejects the sequence number before any lipmaa computation. The base
+/// computes the backlink target in raw arithmetic and panics over such
+/// a value.
+#[test]
+fn pl06_the_fork_candidate_above_the_lipmaa_range_rejects_at_the_range() {
+    let site = site_with_one_append();
+    let one = appended_entry(&site);
+    let candidate = fork_candidate(&one, u64::MAX);
+    let log = empty_log(&site);
+    let Err(error) = log.resolve_fork(&[candidate]) else {
+        panic!("the candidate above the lipmaa range rejects at the range rule");
+    };
+    assert!(
+        matches!(error, Error::Log(LogError::SeqnoBeyondLipmaa { .. })),
+        "the fork names the range rejection: {error:?}"
+    );
+}
+
+/// a fork candidate at the first position that is no genesis entry
+/// rejects on the fork genesis rule
+///
+/// The candidate carries the null prev link and the sequence number
+/// three, so the continuity rule of the first position stays silent and
+/// the base resolves the candidate against the empty state; the fix
+/// closes the first position to the genesis entry.
+#[test]
+fn pl06_the_fork_candidate_at_the_first_position_rejects_outside_the_genesis() {
+    let site = site_with_one_append();
+    let one = appended_entry(&site);
+    let candidate = fork_candidate(&one, 3);
+    let log = empty_log(&site);
+    let Err(error) = log.resolve_fork(&[candidate]) else {
+        panic!("the candidate at the first position rejects outside the genesis");
+    };
+    assert!(
+        matches!(error, Error::Log(LogError::ForkNotGenesis { .. })),
+        "the fork names the genesis rule: {error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PL-10: the decode malleability rejections
+// ---------------------------------------------------------------------------
+
+/// the entry frame rejects the bytes after its wire body
+///
+/// The complete decoding form of the entry reads the frame to the end,
+/// so two byte forms of one entry never decode.
+#[test]
+fn pl10_the_entry_wire_rejects_the_trailing_octets() {
+    let site = site_with_one_append();
+    let mut wire = appended_entry(&site).encode_canonical();
+    wire.push(0x55);
+    let decode = <provenance_log::Entry as TryDecodeFrom>::try_decode_from(&wire);
+    let Err(error) = decode else {
+        panic!("the entry frame rejects the trailing octets");
+    };
+    assert!(
+        matches!(error, Error::Entry(EntryError::TrailingOctets(_))),
+        "the entry names the trailing octets: {error:?}"
+    );
+}
+
+/// the lock container of an entry rejects the bytes inside its envelope
+///
+/// The varbytes envelope of a binding bounds the Multiproof, and the
+/// container decodes completely inside the envelope: a byte after the
+/// Multiproof rejects on the container rule.
+///
+/// # Panics
+///
+/// Panics when the fixture genesis wire carries an unexpected frame.
+#[test]
+fn pl10_the_lock_container_of_an_entry_bounds_its_bytes() {
+    let site = Site::new();
+    let genesis = site
+        .log
+        .iter()
+        .find(|entry| entry.seqno().as_u64() == 0)
+        .expect("the genesis entry sits in the site log")
+        .clone();
+    // the walk to the bindings of the genesis wire: the sigil frame,
+    // the version, the vlad, the links, the sequence number, the op
+    // payload, and the binding count
+    let wire = genesis.encode_canonical();
+    let (_, r2) = Codec::try_decode_from(wire.as_slice()).expect("the sigil frame");
+    let (_, r3) = u64::try_decode_from(r2).expect("the version");
+    let (_, r4) = Vlad::try_decode_from(r3).expect("the vlad");
+    let (_, r5) = Cid::try_decode_from(r4).expect("the prev link");
+    let (_, r6) = Cid::try_decode_from(r5).expect("the lipmaa link");
+    let (_, r7) = u64::try_decode_from(r6).expect("the sequence number");
+    let (num_ops, r8) = u64::try_decode_from(r7).expect("the op count");
+    let mut cursor = r8;
+    for _ in 0..num_ops {
+        let (_, rest) = <Op as TryDecodeFrom>::try_decode_from(cursor)
+            .expect("the fixture op reads");
+        cursor = rest;
+    }
+    let (num_locks, after_locks_count) =
+        u64::try_decode_from(cursor).expect("the binding count");
+    // the bindings, with the container envelope of the first one
+    let mut cursor = after_locks_count;
+    for position in 0..num_locks {
+        let (_, rest1) =
+            <Key as TryDecodeFrom>::try_decode_from(cursor).expect("the binding path reads");
+        let envelope_start = wire.len() - rest1.len();
+        let (container, rest2) =
+            Varbytes::try_decode_from(rest1).expect("the container envelope reads");
+        if position == 0 {
+            // the rebuild of the envelope with one byte after the
+            // Multiproof inside it: the length covers the extra byte,
+            // so the varbytes frame stays valid and the container
+            // carries a loose tail
+            let content = container.to_inner();
+            let mut out = wire[..envelope_start].to_vec();
+            ((content.len() as u64) + 1).encode_into_buffer(&mut out);
+            out.extend(&content);
+            out.push(0x00);
+            out.extend(rest2);
+            let decode = <provenance_log::Entry as TryDecodeFrom>::try_decode_from(&out);
+            let Err(error) = decode else {
+                panic!("the entry frame rejects the container tail");
+            };
+            assert!(
+                matches!(error, Error::Entry(EntryError::LockContainerTail(_))),
+                "the entry names the container tail: {error:?}"
+            );
+            return;
+        }
+        cursor = rest2;
+    }
+    panic!("the fixture genesis wires no binding");
+}
+
+/// the log frame rejects the bytes after its wire body
+///
+/// The complete decoding form of the log reads the frame to the end, so
+/// two byte forms of one log never decode.
+#[test]
+fn pl10_the_log_wire_rejects_the_trailing_octets() {
+    let site = site_with_one_append();
+    let mut wire = Vec::new();
+    site.log.encode_into_buffer(&mut wire);
+    wire.push(0x55);
+    let Err(error) = <Log as TryDecodeFrom>::try_decode_from(&wire) else {
+        panic!("the log frame rejects the trailing octets");
+    };
+    assert!(
+        matches!(error, Error::Log(LogError::TrailingOctets(_))),
+        "the log names the trailing octets: {error:?}"
+    );
+}
+
+/// the name path rejects the doubled separator
+///
+/// The name-path rule of the spec holds one name between two
+/// separators: the base strips the empty segment and accepts the path,
+/// and the decode must reject it closed, because the path would
+/// re-encode to a different form.
+#[test]
+fn pl10_the_name_path_rejects_the_empty_segment() {
+    let key = Key::try_from(String::from("/keys//test"));
+    let Err(error) = key else {
+        panic!("the doubled separator of the name path rejects");
+    };
+    assert!(
+        matches!(error, Error::Key(KeyError::EmptyPathSegment(_))),
+        "the key names the empty segment: {error:?}"
+    );
+}
+
+/// the key frame rejects the bytes after its wire body
+///
+/// The complete decoding form of the name path reads the frame to the
+/// end, so two byte forms of one key never decode.
+#[test]
+fn pl10_the_key_wire_rejects_the_trailing_octets() {
+    let mut wire = Vec::new();
+    "/keys/test".len().encode_into_buffer(&mut wire);
+    wire.extend_from_slice(b"/keys/test");
+    wire.push(0x55);
+    let Err(error) = Key::try_from(wire.as_slice()) else {
+        panic!("the key frame rejects the trailing octets");
+    };
+    assert!(
+        matches!(error, Error::Key(KeyError::TrailingOctets(_))),
+        "the key names the trailing octets: {error:?}"
+    );
+}
+
+/// the log decode requires the ascending link order of the entry map
+///
+/// The entries of the log ride the wire in the ascending content order
+/// of the map: the wire with the entries outside the order rejects, so
+/// two byte forms of one log never decode.
+#[test]
+fn pl10_the_log_decode_requires_the_ascending_link_order() {
+    let site = site_with_one_append();
+    let genesis = site
+        .log
+        .iter()
+        .find(|entry| entry.seqno().as_u64() == 0)
+        .expect("the genesis entry sits in the site log")
+        .clone();
+    let one = appended_entry(&site);
+    let genesis_link = genesis.address().clone();
+    let one_link = one.address().clone();
+    // the wire outside the ascending order: the later link first
+    let outside = [
+        (one_link.clone(), &one),
+        (genesis_link.clone(), &genesis),
+    ];
+    let descending = wire_log(&site.vlad, &genesis_link, &one_link, &outside);
+    let Err(error) = <Log as TryDecodeFrom>::try_decode_from(&descending) else {
+        panic!("the log decode rejects the links outside the ascending order");
+    };
+    assert!(
+        matches!(error, Error::Log(LogError::UnorderedLinks)),
+        "the log names the link order: {error:?}"
+    );
+}
+
+/// the entry decode requires the canonical re-encoding of the frame
+///
+/// The entry wire whose sequence number carries the over-long varuint
+/// form decodes to an entry whose canonical bytes differ from the wire:
+/// the decode must hold the bytes to their canonical form.
+#[test]
+fn pl10_the_entry_decode_requires_the_canonical_reencode() {
+    let site = site_with_one_append();
+    let wire = splice_seqno(&appended_entry(&site).encode_canonical(), &overlong(1));
+    let Err(error) = <provenance_log::Entry as TryDecodeFrom>::try_decode_from(&wire) else {
+        panic!("the entry decode rejects the non-canonical wire");
+    };
+    assert!(
+        matches!(error, Error::Entry(EntryError::NonCanonicalEncoding)),
+        "the entry names the canonical form: {error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PL-17: the entry-count cap at the append
+// ---------------------------------------------------------------------------
+
+/// the append enforces the entry count of the log
+///
+/// The map of the log carries one filler link per entry of the cap,
+/// over one thin entry whose vlad is the default form, and the next
+/// append rejects on the count before any replay runs: the base
+/// replays the filled log and rejects on its entry rules instead, and
+/// the fix names the cap rejection.
+#[test]
+fn pl17_the_append_enforces_the_entry_count_of_the_log() {
+    let mut site = site_with_one_append();
+    let one = appended_entry(&site);
+    // the thin filler: the map stores one decoded entry per filler
+    // link, whose default vlad and zero fields keep the fixture inside
+    // the memory of the suite process
+    let fillers = entry_from_wire(&wire_entry(&Vlad::default(), &Cid::null(), &Cid::null(), 1, &[]));
+    let count = provenance_log::limits::MAX_ENTRIES_PER_LOG;
+    let span = u64::try_from(count).expect("the entry count cap fits a u64");
+    for index in 0..span {
+        site.log.entries.insert(filler_link(index), fillers.clone());
+    }
+    assert_eq!(site.log.entries.len(), count, "the fixture fills the map");
+    let error = site.log.try_append(&one).expect_err("the append at the cap rejects");
+    assert!(
+        matches!(error, Error::Log(LogError::TooManyEntries(..))),
+        "the append names the entry count: {error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// the family removal: the MPCitH wire rejects
+// ---------------------------------------------------------------------------
+
+/// the wire id one of the family carries the MPCitH family at the base,
+/// and the phase fix removes the family from the set: both the wire
+/// form and the canonical name form reject
+#[test]
+fn mp08_the_mpcith_family_rejects_at_every_form() {
+    let Err(error) = Family::try_decode_from(&[1u8]) else {
+        panic!("the MPCitH wire id rejects at the decode");
+    };
+    assert!(
+        matches!(error, multi_trait::Error::InvalidEncoding { .. }),
+        "the family names the wire rejection: {error:?}"
+    );
+    let Err(error) = Family::from_str("mpcith") else {
+        panic!("the MPCitH name rejects at the name form");
+    };
+    assert_eq!(error.kind(), "family", "the name form names the family");
+}
+
+// ---------------------------------------------------------------------------
+
