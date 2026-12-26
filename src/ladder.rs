@@ -86,6 +86,10 @@ impl Candidate {
         state_position: Option<u64>,
     ) -> Result<Self, LadderError> {
         crate::serde::decode_multikey(key).map_err(|_| LadderError::NotMultikey)?;
+        // the ladder keeps the declared bytes of the detail, whose
+        // strict ingest pins them to the canonical re-encoding of the
+        // key, so the positions of the run ride the bytes the check
+        // named
         Ok(Self {
             check_count,
             scheme_class,
