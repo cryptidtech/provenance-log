@@ -1181,6 +1181,13 @@ fn consume_delta(after: &OneTimePairs, before: &OneTimePairs) -> OneTimePairs {
 /// carries no entry of, and [`LogError::UnexpectedLipmaaLink`] for a
 /// link at a position that is not a lipmaa position.
 fn check_lipmaa(entry: &Entry, entries: &[(Cid, &Entry)]) -> Result<(), crate::Error> {
+    // the checked arithmetic of the backlink: a sequence number whose
+    // certificate walk leaves the u64 range rejects before any lipmaa
+    // computation runs
+    let raw_seqno = entry.seqno().as_u64();
+    if crate::lipmaa::checked_lipmaa(raw_seqno).is_none() {
+        return Err(LogError::SeqnoBeyondLipmaa { seqno: raw_seqno }.into());
+    }
     if entry.seqno().is_lipmaa() {
         let expected = entry.seqno().lipmaa();
         let target = entries
@@ -1633,8 +1640,11 @@ impl Log {
     /// Reports [`LadderError::NoCompetitor`] for an empty candidate
     /// list, [`LogError::ForkCandidatesDisagree`] for candidates that
     /// carry different sequence numbers or previous links, the first
-    /// replay failure of the log's own prefix, and
-    /// [`LogError::ForkUnresolvable`] when no candidate verified
+    /// replay failure of the log's own prefix,
+    /// [`LogError::SeqnoBeyondLipmaa`] for a sequence number whose
+    /// lipmaa walk leaves the u64 range, [`LogError::ForkNotGenesis`]
+    /// for a candidate at the first position that is no genesis entry,
+    /// and [`LogError::ForkUnresolvable`] when no candidate verified
     /// against the committed state.
     pub fn resolve_fork(&self, candidates: &[Entry]) -> Result<usize, crate::Error> {
         // an empty competition is the rejection the ladder reports
@@ -1664,6 +1674,19 @@ impl Log {
         let fork = fork_state(self, first.seqno().as_u64())?;
         let vlad_bytes = self.vlad.encode_into();
         let entries = pass_entries(self);
+
+        // the structural rules of the chain, which the pass enforces and
+        // which the candidate set shares: the candidates carry one
+        // sequence number and one previous link, so the rules read off
+        // the first candidate, and their rejection ends the call before
+        // any run
+        let raw_seqno = first.seqno().as_u64();
+        if crate::lipmaa::checked_lipmaa(raw_seqno).is_none() {
+            return Err(LogError::SeqnoBeyondLipmaa { seqno: raw_seqno }.into());
+        }
+        if fork.position == 0 && !first.is_genesis() {
+            return Err(LogError::ForkNotGenesis { seqno: raw_seqno }.into());
+        }
 
         // the verified candidates, in call order, each over its own
         // provider, and each with the seed of the fork position

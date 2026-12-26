@@ -329,16 +329,17 @@ fn fork_candidate(one: &provenance_log::Entry, seqno: u64) -> provenance_log::En
 /// a fork candidate whose sequence number sits above the lipmaa range
 /// rejects at the range rule
 ///
-/// The candidate carries the highest sequence number the u64 range
-/// holds: the lipmaa arithmetic of the fork runs in a checked form that
-/// rejects the sequence number before any lipmaa computation. The base
+/// The candidate carries the highest sequence number the wire's
+/// varuint frame carries: the lipmaa arithmetic of the fork runs in a
+/// checked form that rejects the sequence number before any lipmaa
+/// computation. The base
 /// computes the backlink target in raw arithmetic and panics over such
 /// a value.
 #[test]
 fn pl06_the_fork_candidate_above_the_lipmaa_range_rejects_at_the_range() {
     let site = site_with_one_append();
     let one = appended_entry(&site);
-    let candidate = fork_candidate(&one, u64::MAX);
+    let candidate = fork_candidate(&one, u64::MAX >> 1);
     let log = empty_log(&site);
     let Err(error) = log.resolve_fork(&[candidate]) else {
         panic!("the candidate above the lipmaa range rejects at the range rule");
