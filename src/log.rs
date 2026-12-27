@@ -1586,30 +1586,15 @@ fn shared_over(sets: &[&OneTimePairs]) -> Vec<(Vec<u8>, u64)> {
         .collect()
 }
 
-/// whether an entry publishes a fresh value at the standing recovery
-/// path
-///
-/// The recovery resubmission of a contested position publishes the two
-/// fresh standing keys the recovery rotation rule forces, and no
-/// primary-authorized entry the position freezes publishes the
-/// recovery path at all: the publication is the mark the resolved
-/// position carries after its resubmission landed.
-fn publishes_recovery_update(entry: &Entry) -> bool {
-    let Ok(recovery) = Key::try_from(RECOVERY_KEY_PATH) else {
-        return false;
-    };
-    entry
-        .ops()
-        .iter()
-        .any(|op| matches!(op, Op::Update(path, _) if path == &recovery))
-}
-
 /// the contested positions the log's committed record keeps, one pair
 /// list per position
 ///
 /// The record parse is the best effort read of the markers: a record
 /// that does not decode carries no markers for the pass, whose
-/// rejection rides the record's own parse at the append instead.
+/// rejection rides the record's own parse at the append instead. The
+/// markers stay unresolved until the resubmission the freeze lets
+/// through un-records the position at its commit: no shape of the map
+/// resolves a marker the record keeps.
 fn record_contests(log: &Log) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
     match OneTimePairs::parse(&log.consumed_one_time) {
         Ok(record) => record
@@ -1618,39 +1603,6 @@ fn record_contests(log: &Log) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
             .collect(),
         Err(_) => BTreeMap::new(),
     }
-}
-
-/// the contested positions the log's record keeps and the frozen map
-/// does not resolve
-///
-/// The record's contested position resolves when the recovery
-/// resubmission replaced the position: the map carries no entry at the
-/// position any more, or the entry it carries publishes the fresh
-/// recovery key the resubmission rode. A frozen position whose entry
-/// still carries the pre-contest chain stays unresolved, and the pass
-/// reports the contest at the position.
-fn unresolved_record_contests(log: &Log) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
-    let mut unresolved = BTreeMap::new();
-    for (seqno, pairs) in record_contests(log) {
-        let at_position: Vec<&Entry> = log
-            .entries
-            .values()
-            .filter(|entry| entry.seqno().as_u64() == seqno)
-            .collect();
-        match at_position.as_slice() {
-            // the resubmission truncated the frozen history: nothing
-            // of the contest stands in the map
-            [] => {}
-            // the resubmission itself landed: the position it
-            // published the fresh recovery key at resolved
-            [only] if publishes_recovery_update(only) => {}
-            // the frozen incumbent of the contest stands
-            _ => {
-                unresolved.insert(seqno, pairs);
-            }
-        }
-    }
-    unresolved
 }
 
 /// the shared pairs of every duplicated position of the map
@@ -1718,7 +1670,7 @@ fn map_contested_pairs(log: &Log, entries: &[(Cid, &Entry)]) -> BTreeMap<u64, Ve
 /// entries, and the record carries its own.
 fn contested_map(log: &Log) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
     let mut contested = map_contested_pairs(log, &pass_entries(log));
-    let record_contested = unresolved_record_contests(log);
+    let record_contested = record_contests(log);
     for (seqno, pairs) in record_contested {
         contested.entry(seqno).or_insert(pairs);
     }
@@ -1763,7 +1715,7 @@ fn build_pass<'a, F: ProviderFactory>(
     } else {
         BTreeMap::new()
     };
-    let record_contested = unresolved_record_contests(log);
+    let record_contested = record_contests(log);
     VerifyIter {
         entries,
         anchor,
@@ -2134,9 +2086,12 @@ impl Log {
         // the commit: everything at and after the position leaves the
         // map, the entry takes the position, and the head link advances
         // to the entry. The record keeps the frozen leaves and grows by
-        // the entry's own
+        // the entry's own, and the contest the position carries
+        // un-records: the resubmission resolved it, and no marker the
+        // map shape resolves stands behind it
         let mut record = fork.seed.clone();
         record.merge(&run.reported.consumed);
+        record.un_contest(position);
         self.consumed_one_time = record.export()?;
         let later: Vec<Cid> = self
             .entries

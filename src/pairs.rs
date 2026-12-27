@@ -336,6 +336,16 @@ impl OneTimePairs {
         }
     }
 
+    /// the un-recording of one contested position
+    ///
+    /// The contested sets of the record lose the sequence number: the
+    /// resubmission the freeze lets through replaced the position,
+    /// whose contest the commit resolves, and the record keeps its
+    /// consumed pairs.
+    pub fn un_contest(&mut self, seqno: u64) {
+        self.contested.remove(&seqno);
+    }
+
     /// the exclusion of one record's pairs from this record
     ///
     /// Consumed state loses every key position the other record carries:
