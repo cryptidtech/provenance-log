@@ -4,6 +4,7 @@ use multi_base::Base;
 use multi_trait::{EncodeIntoBuffer, TryDecodeFrom};
 use multi_util::{EncodingInfo, Varbytes};
 use std::fmt;
+use std::str::FromStr;
 
 /// the separator for the parts of a key
 pub const KEY_SEPARATOR: char = '/';
@@ -255,6 +256,14 @@ impl TryFrom<&str> for Key {
     type Error = Error;
 
     fn try_from(s: &str) -> Result<Self, Self::Error> {
+        Self::try_from(s.to_string())
+    }
+}
+
+impl FromStr for Key {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::try_from(s.to_string())
     }
 }

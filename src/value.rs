@@ -101,6 +101,14 @@ impl TryFrom<&str> for ValueId {
     }
 }
 
+impl core::str::FromStr for ValueId {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_from(s)
+    }
+}
+
 impl fmt::Debug for ValueId {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{} ('{}')", self.as_str(), self.code())
