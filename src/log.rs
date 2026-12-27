@@ -646,6 +646,24 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 ledger = F::consumed(&provider);
                 let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
                 let pass = authorization_pass(pass, entry)?;
+                if let Some(detail) = pass.detail.as_ref()
+                    && let Some(leaf) = detail.leaf
+                    && seed
+                        .positions(&detail.key)
+                        .is_some_and(|spent| spent.contains(&leaf))
+                {
+                    return Err(LogError::StaleLeafSpent {
+                        msg: format!(
+                            "the pass detail of the entry re-runs the leaf {} the seed carries",
+                            leaf
+                        ),
+                        seqno: Some(entry.seqno().as_u64()),
+                        entry_link: Some(entry.address().clone()),
+                        key: detail.key.clone(),
+                        leaf,
+                    }
+                    .into());
+                }
                 recovery_rotation_rule(committed, &pass, entry)?;
                 primary_rotation_rule(committed, &pass, entry)?;
                 pass
@@ -668,6 +686,24 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 ledger = F::consumed(&provider);
                 let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
                 let pass = authorization_pass(pass, entry)?;
+                if let Some(detail) = pass.detail.as_ref()
+                    && let Some(leaf) = detail.leaf
+                    && seed
+                        .positions(&detail.key)
+                        .is_some_and(|spent| spent.contains(&leaf))
+                {
+                    return Err(LogError::StaleLeafSpent {
+                        msg: format!(
+                            "the pass detail of the entry re-runs the leaf {} the seed carries",
+                            leaf
+                        ),
+                        seqno: Some(entry.seqno().as_u64()),
+                        entry_link: Some(entry.address().clone()),
+                        key: detail.key.clone(),
+                        leaf,
+                    }
+                    .into());
+                }
                 recovery_rotation_rule(committed, &pass, entry)?;
                 pass
             }

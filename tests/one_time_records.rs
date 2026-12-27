@@ -15,7 +15,7 @@ mod common;
 
 use common::{
     RecoverySite, Signer, THRESHOLD, appended_leaves, links_of, merkle_lamport_vlad_key,
-    next_seqno, primary_candidate, published_entry,
+    next_seqno, primary_candidate, public_bytes, published_entry,
 };
 use multi_trait::{EncodeInto as _, TryDecodeFrom as _};
 use provenance_log::Log;
@@ -274,7 +274,7 @@ fn a_run_that_ignores_the_seed_rejects_the_stale_leaf_in_log() {
     for op in first.ops() {
         rekeyed.apply_op(op).expect("the published op applies");
     }
-    let mut reuser_ring = Signer::with_keys(Vec::from([fresh, reuser_fresh.clone()]));
+    let mut reuser_ring = Signer::with_keys(Vec::from([fresh.clone(), reuser_fresh.clone()]));
     let reuser = published_entry(
         &site,
         &rekeyed,
@@ -289,10 +289,19 @@ fn a_run_that_ignores_the_seed_rejects_the_stale_leaf_in_log() {
 
     // the in-log check of the run's seed rejects the stale leaf: the
     // log holds its own seed, and the leaf the entry's authorization
-    // check consumed is already spent by the seed. The fix's structured
-    // rejection names the stale pair the seed holds.
+    // check consumed is already spent by the seed, whose spend the
+    // provider's own guard keeps silent while the factory ignores the
+    // seed. The rejection names the stale pair the spend carries.
     assert!(
-        rejected.is_err(),
-        "the in-log seed check rejects the stale leaf, the append accepted: {rejected:?}",
+        matches!(
+            &rejected,
+            Err(PlogError::Log(LogError::StaleLeafSpent {
+                seqno: Some(seqno),
+                key,
+                leaf: 0,
+                ..
+            })) if *seqno == reuser_seqno.as_u64() && *key == public_bytes(&fresh)
+        ),
+        "the in-log seed check rejects the stale leaf: {rejected:?}",
     );
 }

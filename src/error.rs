@@ -649,6 +649,40 @@ pub enum LogError {
         /// the one-time `(key, position)` leaves the contest shared
         pairs: Vec<(Vec<u8>, u64)>,
     },
+
+    /// An entry-authorization run re-runs a consumed one-time leaf
+    ///
+    /// The pass detail of the entry-authorization run names a key and a
+    /// leaf state whose pair the seed of the run carries before the
+    /// entry's runs: the entry re-runs a leaf the log's record already
+    /// keeps. The provider's own guard reports the same spend when the
+    /// factory of the append seeds the run, and the in-log check keeps
+    /// the rejection when the factory ignores the seed the run was
+    /// handed.
+    ///
+    /// **Recovery**: build the entry over the current leaf state of the
+    /// key, and hand the append a factory that seeds the runs with the
+    /// log's own record.
+    ///
+    /// # Security
+    ///
+    /// A key holder that re-signs a spent leaf state re-spends the
+    /// one-time key, and the fork rules treat every entry that names
+    /// the pair as an equivocation. The in-log check keeps a blind
+    /// factory from committing the spend the seed carries.
+    #[error("the entry-authorization run re-runs a consumed one-time leaf: {msg}")]
+    StaleLeafSpent {
+        /// Error message describing the stale leaf the run re-runs
+        msg: String,
+        /// The sequence number of the entry whose run re-ran the leaf, if known
+        seqno: Option<u64>,
+        /// The content address of the entry whose run re-ran the leaf, if known
+        entry_link: Option<multi_cid::Cid>,
+        /// The one-time key the pass detail names
+        key: Vec<u8>,
+        /// The leaf state the pass detail re-runs
+        leaf: u64,
+    },
 }
 
 /// Errors created by this library
