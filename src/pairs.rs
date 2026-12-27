@@ -154,7 +154,6 @@ impl OneTimePairs {
     ///
     /// Reports the [`crate::Error::Multiutil`] rejection when a key
     /// material sits outside the varbytes cap the record carries.
-    #[must_use]
     pub fn export(&self) -> Result<Vec<u8>, crate::Error> {
         let mut out = Vec::new();
         self.pairs.len().encode_into_buffer(&mut out);
