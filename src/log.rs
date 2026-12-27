@@ -67,6 +67,7 @@ use multi_util::{BaseEncoded, CodecInfo as CodecInfoTrait, EncodingInfo};
 use multi_vlad::Vlad;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt as core_fmt;
+use std::sync::Arc;
 
 /// The entry map of a log
 pub type Entries = BTreeMap<Cid, Entry>;
@@ -155,8 +156,10 @@ pub struct Log {
 pub(crate) struct VerifiedChain {
     /// the replay state the entries the chain carried leave
     pub(crate) committed: Kvp,
-    /// the one-time record the entries and their runs threaded
-    pub(crate) record: OneTimePairs,
+    /// the one-time record the entries and their runs threaded, whose
+    /// share the appended entries' runs read beside the site's
+    /// committed record
+    pub(crate) record: Arc<OneTimePairs>,
     /// the governing binding list the next entry's runs read
     pub(crate) governing: Vec<LockBinding>,
     /// the seqno-addressed links of the chain, the index the lipmaa
@@ -343,8 +346,9 @@ struct VerifyIter<'a, F> {
     committed_seed: Option<OneTimePairs>,
     /// the position of the appended entry in the pass
     appended: Option<usize>,
-    /// the record the pass threads across the entries
-    record: OneTimePairs,
+    /// the record the pass threads across the entries, which the
+    /// entries' runs share by reference count alone
+    record: Arc<OneTimePairs>,
     /// the factory the pass builds each run's provider from
     factory: F,
     /// the shared pairs of the map's contested positions, one list per
@@ -517,28 +521,34 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         // position the record holds rejects the entry's runs: the
         // committed merge rides the appended seed alone, whose copy the
         // appended entry of the pass pays, and every other entry of the
-        // pass reads the threaded record in place
-        let merged: Option<OneTimePairs> = if self.appended == Some(self.count)
+        // pass shares the threaded record by reference count alone
+        let merged: Option<Arc<OneTimePairs>> = if self.appended == Some(self.count)
             && let Some(committed) = &self.committed_seed
         {
-            let mut seed = self.record.clone();
+            let mut seed = (*self.record).clone();
             seed.merge(committed);
-            Some(seed)
+            Some(Arc::new(seed))
         } else {
             None
         };
 
-        // the runs, the rules of the locks, and the applied replay state
-        let run = Self::run_entry(
-            entry,
-            &self.state,
-            &proposed,
-            &self.governing,
-            merged.as_ref().unwrap_or(&self.record),
-            &self.record,
-            &self.retired,
-            &self.factory,
-        )?;
+        // the runs, the rules of the locks, and the applied replay state.
+        // The seed leaves this block when the runs end, so the record
+        // below is the Arc the pass holds alone, and the entry's own
+        // additions join it in place
+        let run = {
+            let seed = merged.clone().unwrap_or_else(|| Arc::clone(&self.record));
+            Self::run_entry(
+                entry,
+                &self.state,
+                &proposed,
+                &self.governing,
+                &seed,
+                &self.record,
+                &self.retired,
+                &self.factory,
+            )?
+        };
 
         // the replay state applies the ops of the validated entry, and
         // the pass advances over the entry
@@ -549,8 +559,21 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 seqno: Some(entry.seqno().as_u64()),
                 entry_link: Some(entry.address().clone()),
             })?;
-        self.record = run.record;
-        self.retired = run.retired;
+        // the record the entry's runs grew joins the threaded record in
+        // place: the runs' providers dropped with the seed above, so
+        // this Arc holds the record alone, and the join pays the
+        // entry's own additions alone
+        if let Some(record) = Arc::get_mut(&mut self.record) {
+            record.merge(&run.consumed);
+        } else {
+            // a holder outside the pass kept the record: the join pays
+            // one copy of the threaded record where the shared form
+            // paid none
+            let mut record = (*self.record).clone();
+            record.merge(&run.consumed);
+            self.record = Arc::new(record);
+        }
+        self.retired.extend(run.retired);
         self.previous = entry.seqno().as_u64();
         self.previous_link = entry.address().clone();
         self.governing = entry.locks().to_vec();
@@ -581,8 +604,8 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         committed: &Kvp,
         proposed: &Kvp,
         governing: &[LockBinding],
-        seed: &OneTimePairs,
-        record_seed: &OneTimePairs,
+        seed: &Arc<OneTimePairs>,
+        record_seed: &Arc<OneTimePairs>,
         retired: &BTreeSet<Vec<u8>>,
         factory: &F,
     ) -> Result<EntryRun, crate::Error> {
@@ -667,8 +690,8 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         committed: &Kvp,
         proposed: &Kvp,
         governing: &[LockBinding],
-        seed: &OneTimePairs,
-        record_seed: &OneTimePairs,
+        seed: &Arc<OneTimePairs>,
+        record_seed: &Arc<OneTimePairs>,
         authorization: &crate::proposal::RunAuthority,
         schedule: &[crate::proposal::RequiredRun],
         factory: &F,
@@ -688,18 +711,18 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         }
         // the schedule is the sole authority for the order of the op and
         // binding runs of the target, and the entry-authorization run
-        // goes first. The ledger the runs thread carries each run's
-        // snapshot, whose consumed record joins the seed the run read
-        // and replaces the ledger wholesale, so the authorization run
-        // reads the pass seed by reference, and the pass copies no
-        // threaded record over the runs
-        let mut ledger;
+        // goes first. The ledger the runs thread starts empty, and each
+        // run's own record replaces it wholesale, so the next run's
+        // carry joins the shared seed the runs read: the pass copies no
+        // threaded record over the runs, and the ledger stays as small
+        // as the entry's own consumption
+        let mut ledger = OneTimePairs::new();
 
         // the entry-authorization run, whose pass must carry the detail
         // of the check that passed
         let pass = match authorization {
             crate::proposal::RunAuthority::Authorization(lock) => {
-                let provider = factory.for_run(*lock.purpose(), seed);
+                let provider = factory.for_run(*lock.purpose(), Arc::clone(seed), &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::EntryContext::new(
                     &mut stack,
@@ -739,15 +762,15 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 pass
             }
             crate::proposal::RunAuthority::Genesis(lock, ephemeral) => {
-                // the leaf the identity commit spent is spent: the ledger the
-                // genesis run reads carries the commit's leaf 0 ahead of any
-                // run, so the detached genesis proof whose one-time signature
-                // re-runs the commit's leaf rejects at the run's own ledger,
-                // and the two-leaf pool of the identity key leaves leaf 1 the
-                // pass spends alone
-                let mut seeds = seed.clone();
-                seeds.insert(ephemeral, 0);
-                let provider = factory.for_run(Purpose::EventAuthorization, &seeds);
+                // the leaf the identity commit spent is spent: the run's
+                // own ledger carries the commit's leaf 0 ahead of any
+                // run, so the detached genesis proof whose one-time
+                // signature re-runs the commit's leaf rejects at the
+                // run's own ledger, and the two-leaf pool of the
+                // identity key leaves leaf 1 the pass spends alone
+                ledger.insert(ephemeral, 0);
+                let provider =
+                    factory.for_run(Purpose::EventAuthorization, Arc::clone(seed), &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::GenesisContext::new(
                     &mut stack,
@@ -766,9 +789,10 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 let pass = authorization_pass(pass, entry)?;
                 if let Some(detail) = pass.detail.as_ref()
                     && let Some(leaf) = detail.leaf
-                    && seeds
+                    && (seed
                         .positions(&detail.key)
                         .is_some_and(|spent| spent.contains(&leaf))
+                        || (detail.key.as_slice() == ephemeral && leaf == 0))
                 {
                     return Err(LogError::StaleLeafSpent {
                         msg: format!(
@@ -817,7 +841,7 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         let mut reported: Vec<(&str, usize, ReportedRun)> = Vec::with_capacity(schedule.len());
         for run in schedule {
             let lock = governing[run.binding].lock();
-            let provider = factory.for_run(*lock.purpose(), &ledger);
+            let provider = factory.for_run(*lock.purpose(), Arc::clone(seed), &ledger);
             let mut stack = multi_proof::Stack::new();
             let op = run.op.and_then(|index| entry.ops().get(index));
             let seat = run.seat(governing, entry.locks());
@@ -871,14 +895,22 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         // the exact-proofs rule over the carried proof names
         crate::proposal::check_exact_proofs(entry, governing)?;
 
-        let consumed = consume_delta(&ledger, record_seed);
+        // the positions the entry's runs consumed over the record the
+        // pass threads. The runs whose seed reads over the record — the
+        // appended entry's merged seed — add the positions their seed
+        // carries beside the record, whose walk the entry of the pass
+        // pays once
+        let mut consumed = consume_delta(&ledger, record_seed);
+        if !Arc::ptr_eq(seed, record_seed) {
+            consumed.merge(&consume_delta(seed, record_seed));
+        }
         Ok(EntryRun {
             pass,
             runs: targets,
-            record: ledger,
             consumed,
-            // the key-return record the pass leaves lands over this
-            // fresh set: the schedule runs no key rule of its own
+            // the newly retired key bytes the key-return rule of the
+            // entry leaves, which the pass extends its threaded set
+            // with after the entry passes
             retired: BTreeSet::new(),
         })
     }
@@ -914,9 +946,8 @@ struct EntryRun {
     pass: Pass,
     /// the target runs of the pass, in the canonical report order
     runs: Vec<ReportedRun>,
-    /// the record the pass holds after the entry
-    record: OneTimePairs,
-    /// the positions the entry's runs consumed over the seed
+    /// the positions the entry's runs consumed over the record the
+    /// pass threads
     consumed: OneTimePairs,
     /// the retired key bytes the entry leaves, the retired set the
     /// pass threads across the entries it validates after the entry
@@ -1564,9 +1595,9 @@ struct ForkState {
     /// the candidates' key-return checks read
     retired: BTreeSet<Vec<u8>>,
     /// the one-time record the entries before the fork leave, which the
-    /// candidates' runs seed from and none of the leaves the entries at
-    /// and after the fork consumed carry
-    seed: OneTimePairs,
+    /// candidates' runs share by reference count, and none of the
+    /// leaves the entries at and after the fork consumed carry
+    seed: Arc<OneTimePairs>,
     /// the sequence number of the last entry before the fork
     previous: u64,
     /// the address form the candidates carry in their previous link
@@ -1605,7 +1636,7 @@ fn fork_state<F: ProviderFactory>(
         position,
         committed: pass.state.clone(),
         retired: pass.retired.clone(),
-        seed: pass.record.clone(),
+        seed: Arc::clone(&pass.record),
         previous,
         previous_link,
     })
@@ -1737,11 +1768,15 @@ fn validate_fork_candidate<F: ProviderFactory>(
     let EntryRun {
         pass,
         runs,
-        record,
         consumed,
         ..
     } = run;
     let count = pass.count;
+    // the record the candidate's replay holds: the seed of the fork
+    // with the leaves the candidate's runs consumed, a copy the
+    // candidate pays over the seed it shared
+    let mut record = (*fork.seed).clone();
+    record.merge(&consumed);
     Ok(ForkRun {
         reported: ReportedEntry {
             count,
@@ -1979,7 +2014,7 @@ fn build_pass<'a, F: ProviderFactory>(
         vlad_bytes: log.vlad.encode_into(),
         committed_seed: committed_seed.cloned(),
         appended,
-        record: OneTimePairs::new(),
+        record: Arc::new(OneTimePairs::new()),
         factory,
         contested_pairs,
         record_contested,
@@ -2045,12 +2080,13 @@ impl Log {
     ///
     /// The pass replays exactly as [`Log::verify`] does, except that
     /// every run's provider comes from `factory`: one provider per run
-    /// built by [`ProviderFactory::for_run`] over the run's purpose and
-    /// the threaded ledger, and one
-    /// [`ProviderFactory::consumed`] snapshot per run back into the
-    /// ledger. A provider whose check verdicts carry pass detail serves
-    /// the pass fully; a provider the caller owns serves its own schemes
-    /// under the wire the log fixes.
+    /// built by [`ProviderFactory::for_run`] over the run's purpose,
+    /// the record the pass threads — which the runs share by reference
+    /// count — and the carry of the entry's earlier runs, and one
+    /// [`ProviderFactory::consumed`] record of the run's own additions
+    /// back. A provider whose check verdicts carry pass detail serves
+    /// the pass fully; a provider the caller owns serves its own
+    /// schemes under the wire the log fixes.
     ///
     /// The factory moves into the pass, so the caller passes an owned
     /// factory or a reference to one it holds: a reference type
@@ -2186,8 +2222,9 @@ impl Log {
     /// The append re-verifies the whole log exactly as
     /// [`Log::try_append`] does, except that every run's provider comes
     /// from `factory`: the replay seeds the appended entry's runs from
-    /// the threaded ledger and the site's committed record, the runs
-    /// build their providers through [`ProviderFactory::for_run`], and
+    /// the threaded record and the site's committed record — shared
+    /// beside the runs, not copied per run — the runs build their
+    /// providers through [`ProviderFactory::for_run`], and
     /// the structural acceptance gate runs once more over the committed
     /// state the entry lands on. The entry, the head link, and the grown
     /// one-time record commit only after every step passes, so a
@@ -2301,7 +2338,7 @@ impl Log {
         self.consumed_one_time = record.export()?;
         self.verified_chain = Some(VerifiedChain {
             committed: seeds.state_after,
-            record: seeds.record,
+            record: Arc::new(seeds.record),
             governing: entry.locks().to_vec(),
             links: pass_links(&pending.entries),
             retired: seeds.retired,
@@ -2350,9 +2387,14 @@ impl Log {
             })?;
         // the seed the entry's runs read: the threaded record and the
         // site's committed record in addition, so every leaf position
-        // the record holds rejects the entry's runs
-        let mut seed = chain.record.clone();
-        seed.merge(committed_seed);
+        // the record holds rejects the entry's runs. The merged seed is
+        // the one copy the entry pays, which its runs share by
+        // reference count
+        let seed = {
+            let mut seed = (*chain.record).clone();
+            seed.merge(committed_seed);
+            Arc::new(seed)
+        };
         let run = VerifyIter::<F>::run_entry(
             entry,
             &chain.committed,
@@ -2367,14 +2409,16 @@ impl Log {
         // entry lands on
         crate::proposal::gate(entry, &chain.committed, &chain.governing)?;
         // the commit: the entry joins the map, the links advance, the
-        // record grows in the pass record over the committed seed, and
-        // the chain facts renew in place
+        // record grows in the pass record over the additions the
+        // entry's runs consumed and the committed seed, and the chain
+        // facts renew in place
         if self.entries.is_empty() {
             self.foot = link.clone();
         }
         self.entries.insert(link.clone(), entry.clone());
         self.head = link;
-        let mut exported = run.record.clone();
+        let mut exported = (*chain.record).clone();
+        exported.merge(&run.consumed);
         exported.merge(committed_seed);
         self.consumed_one_time = exported.export()?;
         let links = {
@@ -2384,7 +2428,7 @@ impl Log {
         };
         self.verified_chain = Some(VerifiedChain {
             committed: proposed,
-            record: run.record,
+            record: Arc::new(exported),
             governing: entry.locks().to_vec(),
             links,
             retired: run.retired,
@@ -2467,7 +2511,7 @@ impl Log {
         // frozen leaves, and the threshold recovery tier the freeze
         // holds the entry to
         let mut fork = fork;
-        fork.seed = frozen;
+        fork.seed = Arc::new(frozen);
         let run = validate_fork_candidate(entry, &vlad_bytes, &fork, &entries, &factory)?;
         if !is_recovery_resubmission(&fork, &run) {
             return Err(LogError::Contested {
@@ -2482,7 +2526,7 @@ impl Log {
         // the entry's own, and the contest the position carries
         // un-records: the resubmission resolved it, and no marker the
         // map shape resolves stands behind it
-        let mut record = fork.seed.clone();
+        let mut record = (*fork.seed).clone();
         record.merge(&run.reported.consumed);
         record.un_contest(position);
         self.consumed_one_time = record.export()?;
@@ -2632,13 +2676,13 @@ impl Log {
         // leaves over the site's committed record, and the incumbent's
         // own consumed pairs leave it, for a leaf the incumbent spent
         // alone the site record keeps while the incumbent stands
-        let mut overlay = fork.seed.clone();
+        let mut overlay = (*fork.seed).clone();
         overlay.merge(&committed_seed);
         if let Some(incumbent) = incumbent_set.as_ref() {
             overlay.exclude(incumbent);
         }
         let mut fork_candidates = fork.clone();
-        fork_candidates.seed = overlay;
+        fork_candidates.seed = Arc::new(overlay);
 
         // the verified candidates, in call order, each over its own
         // provider, and each with the overlay seed of the fork position
@@ -2808,11 +2852,11 @@ impl Log {
             // incumbent's own consumed pairs leave it, for a pair a
             // candidate shares with the incumbent keeps contesting the
             // position through the shared-pair report below
-            let mut overlay = fork.seed.clone();
+            let mut overlay = (*fork.seed).clone();
             overlay.merge(&committed_seed);
             overlay.exclude(&own.reported.consumed);
             let mut fork_competitor = fork.clone();
-            fork_competitor.seed = overlay;
+            fork_competitor.seed = Arc::new(overlay);
             let competitor = match validate_fork_candidate(
                 entry,
                 &vlad_bytes,
@@ -2947,7 +2991,7 @@ fn replay<F: ProviderFactory>(
         previous_state = Some(item.state);
     }
     Ok(ReplaySeed {
-        record: pass.record,
+        record: Arc::unwrap_or_clone(pass.record),
         retired: pass.retired,
         state_before: state_before.unwrap_or_default(),
         state_after: previous_state.unwrap_or_default(),
@@ -3315,7 +3359,7 @@ mod tests {
             vec!["op/0/lock/1", "op/1/lock/1"],
             "one run per op target, in op order, and no run for the unchanged re-carry",
         );
-        let seeds = crate::pairs::OneTimePairs::new();
+        let seeds = Arc::new(crate::pairs::OneTimePairs::new());
         let driven = super::VerifyIter::run_scheduled(
             &entry,
             &committed,

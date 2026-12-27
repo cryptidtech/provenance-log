@@ -219,13 +219,14 @@ pub fn run<R: CryptoRng>(
 /// and threads the factory into the one place a run of the log reads it:
 /// the validation replay of the assembled log runs over
 /// [`crate::log::Log::verify_with`], so every run's provider comes from
-/// [`ProviderFactory::for_run`] over the run's purpose and the threaded
-/// ledger.
+/// [`ProviderFactory::for_run`] over the run's purpose, the shared
+/// record the replay threads, and the carry of the entry's earlier
+/// runs.
 ///
 /// The factory carries the replay alone: the ceremony's build provider
 /// stays the canonical [`PlogProvider`], because the build must hold the
 /// minted secret keys of the ceremony and the persister of their
-/// successors, which `for_run(purpose, seed)` carries not. A factory
+/// successors, which `for_run(purpose, seed, carry)` carries not. A factory
 /// whose provider serves the genesis lock's checks the same way the
 /// default provider does validates the assembled set; a factory whose
 /// provider answers them otherwise rejects it, and an aborted ceremony

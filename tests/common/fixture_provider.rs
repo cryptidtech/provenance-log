@@ -276,9 +276,16 @@ impl FixtureProviders {
 impl ProviderFactory for FixtureProviders {
     type Provider = FixtureProvider;
 
-    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider {
+    fn for_run(
+        &self,
+        purpose: Purpose,
+        _seed: std::sync::Arc<OneTimePairs>,
+        carry: &OneTimePairs,
+    ) -> Self::Provider {
         let mut provider = FixtureProvider::over(self.keys.clone(), purpose);
-        provider.consumed = seed.clone();
+        // the record the run carries forward: the carry of the entry's
+        // earlier runs, which the run hands to the next run's carry
+        provider.consumed = carry.clone();
         provider
     }
 

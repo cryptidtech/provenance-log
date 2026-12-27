@@ -51,6 +51,7 @@ use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;
 use provenance_log::{Entry, Key, PlogEngine};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[test]
 fn a_site_log_verifies_and_reports_its_flows() {
@@ -2634,7 +2635,8 @@ fn a_failed_verify_records_no_leaf_of_the_record() {
     // the record the run holds: the seed carries the leaf the wire names
     let mut record = OneTimePairs::new();
     record.insert(&public, 0);
-    let checker = PlogProvider::new(Purpose::EventAuthorization, Vec::new()).with_seed(&record);
+    let checker = PlogProvider::new(Purpose::EventAuthorization, Vec::new())
+        .with_seed(Arc::new(record.clone()));
 
     // the tampered wire: one payload byte of the leaf block flips,
     // with the framing and the leaf index intact

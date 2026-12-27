@@ -185,12 +185,17 @@ struct UnseededRuns;
 impl ProviderFactory for UnseededRuns {
     type Provider = PlogProvider;
 
-    fn for_run(&self, purpose: Purpose, _seed: &OneTimePairs) -> Self::Provider {
+    fn for_run(
+        &self,
+        purpose: Purpose,
+        _seed: std::sync::Arc<OneTimePairs>,
+        _carry: &OneTimePairs,
+    ) -> Self::Provider {
         PlogProvider::new(purpose, Vec::new())
     }
 
     fn consumed(provider: &Self::Provider) -> OneTimePairs {
-        provider.consumed_snapshot()
+        provider.consumed_additions()
     }
 }
 

@@ -76,7 +76,7 @@ use multi_trait::{EncodeInto, TryDecodeFrom};
 use multi_util::{CodecInfo, Varbytes};
 pub(crate) use signature::{is_stateful_codec, signing_codec_for_public_key, stateful_leaf_index};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The AEAD codec of the provider's sealings
 ///
@@ -362,38 +362,64 @@ impl PlogProvider {
         self
     }
 
-    /// seeds the run ledger with the persisted one-time consumption of
-    /// the site
+    /// shares the persisted one-time consumption of the site with the
+    /// run
     ///
-    /// The seeded positions join the ledger's consumed sets, so the run
-    /// rejects a signature whose one-time state position the record
-    /// already carries. The seed never removes a position: consumed
-    /// state only grows.
+    /// The record joins the run by shared ownership, so the run rejects
+    /// a signature whose one-time state position the record already
+    /// carries, the same rule the run applies to the positions its
+    /// checks and signs consume. The seed never removes a position:
+    /// consumed state only grows. The run holds none of the record's
+    /// bytes and none of the record's positions in its own ledger: the
+    /// record rides the pass's runs by reference count, and a copy per
+    /// run would turn a replay over many entries quadratic.
     #[must_use]
-    pub fn with_seed(self, seed: &OneTimePairs) -> Self {
-        {
-            let mut ledger = lock(&self.guard);
-            for (key, positions) in seed.pairs() {
-                ledger.seed_leaf_set(key, positions);
-            }
-        }
+    pub fn with_seed(self, seed: Arc<OneTimePairs>) -> Self {
+        lock(&self.guard).with_seed(seed);
+        self
+    }
+
+    /// records the leaf positions the entry's earlier runs consumed
+    ///
+    /// The carried positions join the run's own ledger, so a later run
+    /// of one entry rejects a leaf position an earlier run of the same
+    /// entry consumed. The positions ride the run beside the shared
+    /// seed, whose share the run also reads.
+    #[must_use]
+    pub fn with_carry(self, carry: &OneTimePairs) -> Self {
+        lock(&self.guard).with_carry(carry);
         self
     }
 
     /// one record of the consumption this run collected
     ///
-    /// The record carries the seeded consumption and every position the
-    /// run's checks and signs consumed, so a thread-of-runs caller
-    /// snapshots the record between the runs of one entry.
+    /// The record carries the shared consumption the run was seeded
+    /// over and every position the run's checks and signs consumed, so
+    /// a caller reads the whole ledger view the run holds.
     #[must_use]
     pub fn consumed_snapshot(&self) -> OneTimePairs {
         let ledger = lock(&self.guard);
-        let mut record = OneTimePairs::new();
-        for (key, positions) in ledger.consumed().iter() {
+        let mut record = additions_of(&ledger);
+        for (key, positions) in ledger.seed().iter() {
             for position in positions {
                 record.insert(key, *position);
             }
         }
+        drop(ledger);
+        record
+    }
+
+    /// one record of the positions this run collected over its seed
+    ///
+    /// The record holds the carry the run was built with and every
+    /// position the run's checks and signs consumed, and the shared
+    /// record the run was seeded over stays out, so a thread-of-runs
+    /// caller carries the entry's own additions across the runs without
+    /// replaying the shared seed.
+    #[must_use]
+    pub fn consumed_additions(&self) -> OneTimePairs {
+        let ledger = lock(&self.guard);
+        let record = additions_of(&ledger);
         drop(ledger);
         record
     }
@@ -633,12 +659,16 @@ impl CryptoProvider for PlogProvider {
 
 /// The factory of the run providers of a log
 ///
-/// A log replay builds one provider per lock run, seeded on the
-/// one-time ledger the pass threads, and snapshots the record the run
-/// collected back into the ledger. The factory is the seam the caller
-/// plugs its own crypto provider into: [`PlogProviders`] reproduces the
-/// default provider construction exactly, and a custom factory serves
-/// its own [`CryptoProvider`] for the same calls.
+/// A log replay builds one provider per lock run over the one-time
+/// record the pass threads, and takes the positions the run collected
+/// back. The record rides the factory in two parts: the `seed` the
+/// replay shares with every run of the pass by reference count alone,
+/// and the `carry` of the positions the entry's earlier runs consumed,
+/// which stays as small as the entry's own consumption. The factory is
+/// the seam the caller plugs its own crypto provider into:
+/// [`PlogProviders`] reproduces the default provider construction
+/// exactly, and a custom factory serves its own [`CryptoProvider`] for
+/// the same calls.
 ///
 /// The factory carries no behavior of its own: the shape of the run —
 /// the order of the runs, the purposes, and the providers' calls — the
@@ -651,20 +681,30 @@ pub trait ProviderFactory {
     /// [`PlogProvider`] carries.
     type Provider: CryptoProvider<Check: PassDetailled>;
 
-    /// one provider for one run of the purpose, seeded on the ledger
+    /// one provider for one run of the purpose
     ///
-    /// The seeded leaf positions join the provider's consumed state, so
-    /// a run rejects a leaf position the record already holds, the same
-    /// rule the default provider runs with
-    /// [`PlogProvider::with_seed`].
-    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider;
+    /// The `seed` is the shared one-time record the pass threads, whose
+    /// leaf positions the run rejects the way it rejects the positions
+    /// it backs itself. The `carry` holds the positions the entry's
+    /// earlier runs consumed, so a later run of one entry rejects a
+    /// leaf an earlier run consumed. A run must not copy the seed into
+    /// its own state: the replay hands the same seed to every run of
+    /// the pass, and a copy per run turns a replay over many entries
+    /// quadratic.
+    fn for_run(
+        &self,
+        purpose: Purpose,
+        seed: Arc<OneTimePairs>,
+        carry: &OneTimePairs,
+    ) -> Self::Provider;
 
-    /// the record the run's provider collected
+    /// the record the run collected
     ///
-    /// The record carries the seeded consumption and every position the
-    /// run's checks and signs consumed, so the ledger the replay
-    /// threads across the runs and the entries never loses a consumed
-    /// position.
+    /// The record holds the `carry` the run was built with and every
+    /// position the run's checks and signs consumed, and the positions
+    /// the shared seed carries stay out: the seed rides the runs of the
+    /// pass by shared ownership, and the replay merges the entry's own
+    /// additions alone.
     fn consumed(provider: &Self::Provider) -> OneTimePairs;
 }
 
@@ -674,8 +714,13 @@ where
 {
     type Provider = F::Provider;
 
-    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider {
-        (*self).for_run(purpose, seed)
+    fn for_run(
+        &self,
+        purpose: Purpose,
+        seed: Arc<OneTimePairs>,
+        carry: &OneTimePairs,
+    ) -> Self::Provider {
+        (**self).for_run(purpose, seed, carry)
     }
 
     fn consumed(provider: &Self::Provider) -> OneTimePairs {
@@ -686,9 +731,10 @@ where
 /// The default provider factory of the log
 ///
 /// A unit struct whose every run builds [`PlogProvider::new`] over the
-/// run purpose with an empty keyring seeded on the ledger, and whose
-/// record snapshot is [`PlogProvider::consumed_snapshot`]. The wrapper
-/// entry points [`crate::log::Log::verify`] and
+/// run purpose with an empty keyring, seeded on the shared record the
+/// pass threads and the carried additions of the entry's earlier runs,
+/// and whose collect is the run's own additions over the seed. The
+/// wrapper entry points [`crate::log::Log::verify`] and
 /// [`crate::log::Log::try_append`] pin it, and the default
 /// [`crate::genesis::run`] threads it through the validation replay,
 /// so the default behavior of the log stays byte-compatible with the
@@ -699,12 +745,19 @@ pub struct PlogProviders;
 impl ProviderFactory for PlogProviders {
     type Provider = PlogProvider;
 
-    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider {
-        PlogProvider::new(purpose, Vec::new()).with_seed(seed)
+    fn for_run(
+        &self,
+        purpose: Purpose,
+        seed: Arc<OneTimePairs>,
+        carry: &OneTimePairs,
+    ) -> Self::Provider {
+        PlogProvider::new(purpose, Vec::new())
+            .with_seed(seed)
+            .with_carry(carry)
     }
 
     fn consumed(provider: &Self::Provider) -> OneTimePairs {
-        provider.consumed_snapshot()
+        additions_of(&lock(&provider.guard))
     }
 }
 
@@ -732,6 +785,22 @@ fn handle_of(key: &Multikey) -> Result<Vec<u8>, ProviderError> {
 /// one poisoned run.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// one record of the leaf sets a run ledger holds
+///
+/// The record carries the ledger's own positions alone: the carry the
+/// run was built with and the leaves the run's checks and signs
+/// consumed, in ascending key and position order. The shared record the
+/// run reads beside them stays out.
+fn additions_of(ledger: &SignStateGuard) -> OneTimePairs {
+    let mut record = OneTimePairs::new();
+    for (key, positions) in ledger.consumed().iter() {
+        for position in positions {
+            record.insert(key, *position);
+        }
+    }
+    record
 }
 
 /// delivers one successor state to the registered persister
