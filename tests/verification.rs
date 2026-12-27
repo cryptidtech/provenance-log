@@ -1067,14 +1067,12 @@ fn a_full_set_container_with_an_out_of_set_instruction_fails_the_rebind() {
     );
 }
 
-/// the verifier container whose table carries one `MPCitH` check builds
-/// in a build without the `mpcith` feature, and the wire of the
-/// container rejects at the decode with the set tag of the check: the
-/// lock set carries the `MPCitH` pair of the table over the `mpcith`
-/// feature alone
-#[cfg(not(feature = "mpcith"))]
+/// the verifier container whose table carries one `MPCitH` check
+/// rejects at the wire decode with the set tag of the check: the lock
+/// set keeps the `MPCitH` pair of the table outside, and every wire of
+/// a lock over them fails closed at its decode
 #[test]
-fn an_mpcith_check_rejects_the_wire_decode_outside_the_feature() {
+fn an_mpcith_check_rejects_the_wire_decode() {
     let lock = custom_verifier(
         Purpose::EventAuthorization,
         vec![
@@ -1809,8 +1807,8 @@ fn a_kem_key_publication_fails_closed_in_every_build() {
     site.signer.absorb();
     // the publication of one KEM key fails closed in every build: the
     // keys rule rejects the publication at the entry build in every
-    // profile, so neither the build without the mpcith feature nor the
-    // build with it reads the possession of the key
+    // profile, because the build carries no possession proof for the
+    // KEM key
     assert!(
         matches!(
             &built,

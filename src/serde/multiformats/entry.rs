@@ -243,8 +243,8 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     // multisig. The genesis entry runs the entry proof through the
     // signature check of its genesis lock, so the value at the entry
     // name decodes as a multisig. Every other entry keeps the proof
-    // form the op that reads it consumes: a raw preimage proof, a
-    // sealed decapsulation proof, and the MPCitH forms stay untyped,
+    // form the op that reads it consumes: a raw preimage proof and a
+    // sealed decapsulation proof stay untyped,
     // because the ops that read them consume those forms, and a
     // non-genesis entry proof rejects at the replay's signature check.
     if seqno == SeqNo::FIRST

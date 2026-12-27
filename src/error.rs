@@ -183,8 +183,7 @@ pub enum EntryError {
     /// check, and a proof value whose bytes decode to no `Multisig`
     /// rejects at decode and at the build. The other proof values keep
     /// the form the op that reads them consumes, so a preimage proof
-    /// stays raw, a decapsulation proof stays sealed, and an MPCitH
-    /// proof stays its current form.
+    /// stays raw, and a decapsulation proof stays sealed
     ///
     /// **Recovery**: carry the signature bytes the check consumes.
     #[error("the proof {name:?} a signature check consumes does not decode as a multisig")]

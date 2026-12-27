@@ -270,9 +270,8 @@ harness = false
 path = "benches/provenance-log_bench.rs"
 required-features = ["multiformats"]
 
-[[bin]]
-name = "lipmaa"
-path = "src/bin/lipmaa.rs"
+[lints.rust]
+unsafe_code = { level = "forbid" }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

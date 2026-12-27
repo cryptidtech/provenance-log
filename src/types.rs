@@ -29,10 +29,12 @@ use std::fmt;
 /// let second = first.next();
 /// assert_eq!(second.as_u64(), 1);
 ///
-/// // Check if a sequence number is a Lipmaa link point
-/// if second.is_lipmaa() {
-///     println!("This entry should have a Lipmaa back-link");
-/// }
+/// // The Lipmaa back-link of the second sequence number
+/// assert_eq!(
+///     second.lipmaa(),
+///     first,
+///     "the second sequence number links back at the first"
+/// );
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct SeqNo(u64);

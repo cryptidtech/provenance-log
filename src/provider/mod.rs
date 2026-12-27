@@ -57,9 +57,6 @@
 //! run reports an error, and a check that ran reports its cryptographic
 //! outcome in the [`crate::provider::Check`] result.
 
-#[cfg(feature = "mpcith")]
-mod mpcith;
-
 pub mod allowlist;
 pub mod guard;
 pub mod registry;
@@ -270,10 +267,10 @@ pub enum ProviderError {
 
     /// the codec carries no proof of possession this build makes
     ///
-    /// The ML-KEM suites prove possession through the KKW18 run of the
-    /// `mpcith` feature, and the signature keys through their own
-    /// signature form. Every other registered KEM codec carries no
-    /// implemented proof of possession, so its publication fails closed.
+    /// The ML-KEM suites and every other registered KEM codec carry no
+    /// implemented proof of possession, and the signature keys prove
+    /// possession through their own signature form. A KEM key's
+    /// publication therefore fails closed.
     #[error("the {codec} key carries no proof of possession this build makes")]
     PossessionUnsupported {
         /// the codec of the key whose possession could not be proved
@@ -313,9 +310,8 @@ pub struct PlogProvider {
     /// the check methods receive, so the handle alone rides every
     /// disclosure. The map value is the full key form the run holds in
     /// place: the sign methods pass the held key by reference to the
-    /// codec machinery of its family (`signature`, `xeddsa`, the stateful
-    /// sign view, and the `mpcith` proof machinery, whose witness wraps
-    /// the derived secret material in `Zeroizing`), and the provider
+    /// codec machinery of its family (`signature`, `xeddsa`, and the
+    /// stateful sign view), and the provider
     /// itself copies, extracts, and emits no secret byte of it.
     keys: BTreeMap<Vec<u8>, Multikey>,
 
@@ -600,14 +596,9 @@ impl CryptoProvider for PlogProvider {
         if signature::signing_codec_for_secret_key(key.codec()).is_some() {
             return self.sign(context, challenge, key_handle);
         }
-        // every other codec proves possession through the proof
-        // machinery this build carries: the ML-KEM suites under the
-        // `mpcith` feature through the KKW18 run of the key-generation
-        // circuit, and every other codec fails closed
-        #[cfg(not(feature = "mpcith"))]
-        return Err(ProviderError::PossessionUnsupported { codec: key.codec() });
-        #[cfg(feature = "mpcith")]
-        return mpcith::prove_kem_possession(key, key_handle, challenge);
+        // every other codec carries no proof of possession this build
+        // makes, and its publication fails closed
+        Err(ProviderError::PossessionUnsupported { codec: key.codec() })
     }
 
     fn check_possession(
@@ -619,12 +610,9 @@ impl CryptoProvider for PlogProvider {
     ) -> Result<Self::Check, Self::Error> {
         let recipient = crate::serde::decode_multikey(public_key)
             .map_err(|_| ProviderError::CodecDecode("possession public key"))?;
-        // a KEM public key checks through the proof machinery this build
-        // carries, and a signature key through its own signature form
+        // a KEM key carries no proof of possession this build makes, and
+        // its check fails closed before the signature form
         if allowlist::is_kem_codec(recipient.codec()) {
-            #[cfg(feature = "mpcith")]
-            return mpcith::check_kem_possession(proof, message, public_key);
-            #[cfg(not(feature = "mpcith"))]
             return Err(ProviderError::PossessionUnsupported {
                 codec: recipient.codec(),
             });
@@ -632,16 +620,13 @@ impl CryptoProvider for PlogProvider {
         self.check_signature(proof, public_key, Some(message), false)
     }
 
-    #[cfg(not(feature = "mpcith"))]
+    /// the MPCitH check of the provider set, whose family the set keeps
+    /// outside: every check fails closed, and the text names the family
+    /// the provider does not serve
     fn check_mpcith(&self, _inputs: &MpcithInputs) -> Result<Self::Check, Self::Error> {
         Err(ProviderError::Mpcith(
-            "the mpcith feature is not enabled in this build".to_string(),
+            "the mpcith family is outside the provider set of this build".to_string(),
         ))
-    }
-
-    #[cfg(feature = "mpcith")]
-    fn check_mpcith(&self, inputs: &MpcithInputs) -> Result<Self::Check, Self::Error> {
-        mpcith::check_mpcith(inputs)
     }
 }
 
@@ -772,8 +757,7 @@ fn persist_key(persist: &Mutex<Option<PersistClosure>>, key: &Multikey) {
 ///
 /// Reports [`ProviderError::CodecDecode`] for a malformed codec framing,
 /// [`ProviderError::UnknownCodec`] for a codec the hash engine does not
-/// serve, [`ProviderError::DigestLength`] for a codec whose output the
-/// `pqc` build does not serve, and [`ProviderError::Hash`] when the
+/// serve, and [`ProviderError::Hash`] when the
 /// hashing itself fails.
 fn hash_data(data: &[u8], codec: &[u8]) -> Result<Vec<u8>, ProviderError> {
     let (hash_codec, rest) = multi_codec::Codec::try_decode_from(codec)
@@ -818,9 +802,9 @@ fn framed_multihash(bytes: &[u8]) -> Result<Multihash, ProviderError> {
 /// the preimage check over one multihash-framed digest
 ///
 /// The digest carries its codec in the multihash framing. The codec must
-/// be a served fixed-output function, its digest length must equal the
-/// output length of the function, and the check result compares the
-/// digest with the hash of the preimage.
+/// be a served fixed-output function, whose digest framing the family
+/// decode holds to the output policy length, and the check result
+/// compares the digest with the hash of the preimage.
 ///
 /// # Errors
 ///

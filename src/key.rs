@@ -95,7 +95,6 @@ impl Key {
     /// true if this path is a branch and the passed in path is achild of it
     /// treu if this path is a leaf and the passed in path is the same path
     pub fn parent_of(&self, other: &Self) -> bool {
-        //println!("\t{} is a {}", self, if self.is_leaf() { "leaf" } else { "branch" });
         if self.is_leaf() {
             self == other
         } else {
@@ -119,7 +118,6 @@ impl Key {
                 }
             }
 
-            //println!("\t{:?} {} with {:?}", other_parts, if other_parts.starts_with(&self_parts) { "starts" } else { "does not start" }, self_parts);
             other_parts.starts_with(&self_parts)
         }
     }
@@ -422,9 +420,11 @@ mod tests {
             Key::try_from("/foo").unwrap(),
         ];
         v.sort();
-        for k in v {
-            println!("{}", k);
-        }
+        assert_eq!(
+            v.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["/", "/bar/", "/bar/", "/foo"],
+            "the keys sort in the name order of the store"
+        );
     }
 
     #[test]
