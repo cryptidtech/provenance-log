@@ -260,6 +260,29 @@ pub enum KeyError {
     #[error("the name path {0:?} carries an empty segment")]
     EmptyPathSegment(String),
 
+    /// The name path carries a dot segment
+    ///
+    /// The name-path rule of the spec carries one name per segment, and
+    /// a `.` or a `..` segment names the segment itself or the parent,
+    /// whose resolution the state holds no name for. The parse rejects
+    /// both dot segments closed.
+    ///
+    /// **Recovery**: name one key per segment.
+    #[error("the name path {0:?} carries the dot segment")]
+    DotSegment(String),
+
+    /// The name path carries a control character
+    ///
+    /// The name-path rule of the spec carries one name per segment,
+    /// whose text the canonical parse reads: a control character whose
+    /// separator class and printable form disagree muddles the name the
+    /// segment carries, so the parse rejects every path that carries
+    /// one closed.
+    ///
+    /// **Recovery**: write the segment in printable text alone.
+    #[error("the name path {0:?} carries a control character")]
+    ControlCharacter(String),
+
     /// The key frame carries trailing octets after the wire body
     ///
     /// The complete decoding form of the name path reads the frame to

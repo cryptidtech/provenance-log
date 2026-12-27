@@ -280,6 +280,26 @@ impl TryFrom<String> for Key {
             previous_separator = separator;
         }
 
+        // the control character of the name path muddles the name the
+        // segment carries: the printable text the canonical form reads
+        // and the byte class the control carries disagree, so the
+        // parse rejects every path that carries one closed
+        for c in s.chars() {
+            if c.is_control() {
+                return Err(KeyError::ControlCharacter(s).into());
+            }
+        }
+
+        // the dot segment of the name path names the segment itself or
+        // the parent, whose resolution the state holds no name for: one
+        // name sits per segment, and the parse rejects both dot
+        // segments closed
+        for segment in s.split(KEY_SEPARATOR).skip(1) {
+            if segment == "." || segment == ".." {
+                return Err(KeyError::DotSegment(s).into());
+            }
+        }
+
         // Check path length
         if s.len() > crate::limits::MAX_KEY_PATH_LENGTH {
             return Err(KeyError::PathTooLong(s.len(), crate::limits::MAX_KEY_PATH_LENGTH).into());
