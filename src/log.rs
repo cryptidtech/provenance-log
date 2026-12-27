@@ -3188,6 +3188,7 @@ mod tests {
     #[test]
     fn test_the_pass_rides_the_schedule_the_rule_fixes() {
         use std::collections::BTreeMap;
+        use std::sync::Arc;
 
         use crate::engine::LockInstruction;
         use crate::entry::BuildInputs;
