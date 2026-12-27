@@ -5,150 +5,262 @@
 //! The two heavy benchmarks measure the ceremony and the authorized
 //! append cycle over the standing locks, whose per-iteration setup mints
 //! a fresh genesis set because the depth-1 leaf budget of a standing key
-//! serves exactly one signature. The remaining benchmarks measure the
-//! component paths: the entry wire round trip, the log replay walk, the
-//! state apply and read, and the one-time record round trip.
+//! serves exactly one signature. The entry the cycle builds and the
+//! entries the verify benches walk rotate the standing primary key,
+//! whose fresh successor the primary rule holds every primary-authorized
+//! entry to. The remaining benchmarks measure the component paths: the
+//! entry wire round trip, the log replay walk, the state apply and
+//! read, and the one-time record round trip. The verify scale group
+//! walks a primary-rotating chain of one thousand and ten thousand
+//! entries, whose setup mints a fresh key per entry for the same leaf
+//! budget, and measures the full verify pass of the log.
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use multi_cid::Cid;
+use multi_codec::Codec;
 use multi_key::{Multikey, ViewBuilder};
-use multi_trait::TryDecodeFrom as _;
+use multi_trait::{Null as _, TryDecodeFrom as _};
 use provenance_log::entry::BuildInputs;
 use provenance_log::genesis::Genesis;
 use provenance_log::key::Key;
-use provenance_log::lock::LockBinding;
+use provenance_log::log::Builder as LogBuilder;
 use provenance_log::proof::Purpose;
 use provenance_log::provider::PlogProvider;
+use provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK;
 use provenance_log::value::Value;
 use provenance_log::{Kvp, Log, OneTimePairs, Op, SeqNo, entry, genesis};
 use std::collections::BTreeMap;
 use std::hint::black_box;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// the recovery tier the setup splits: two of three shares
 const THRESHOLD: usize = 2;
 const SHARE_COUNT: usize = 3;
 
-/// the counter value the staged update writes
-const COUNTER_ONE: u8 = 0x2A;
-
 /// the count of the paths the state benchmark fills
 const NODE_COUNT: usize = 64;
 
-/// the update op the cycle benches: one data write at a top-level path
-fn staged_op() -> Op {
-    Op::Update(
-        Key::try_from("/counter").expect("the path builds"),
-        Value::Data(vec![COUNTER_ONE]),
-    )
-}
+/// the entry count of the small chain the verify benchmark walks
+const CHAIN_ONE_K: usize = 1_000;
+
+/// the entry count of the large chain the verify benchmark walks
+const CHAIN_TEN_K: usize = 10_000;
+
+/// the standing published path of the primary key the chain rotates
+const PRIMARY_PATH: &str = "/keys/primary";
 
 /// everything the append cycle needs to build, append, and replay one
 /// authorized entry
 struct CycleSetup {
     set: Genesis,
     committed: Kvp,
-    proposed: Kvp,
-    consumed: OneTimePairs,
-    governing: Vec<LockBinding>,
-    handle: Vec<u8>,
-    op: Op,
+    fresh: Multikey,
 }
 
-/// the genesis set with its replay report and the staged update
+/// the genesis set with its replay state and the staged rotation
 ///
-/// The setup takes the committed state and the committed one-time record
-/// from the genesis replay, and the proposed state stages the op over
-/// the committed state.
+/// The setup takes the committed state from the genesis replay, and the
+/// fresh key whose possession proof the cycle's entry rides.
 fn cycle_setup() -> CycleSetup {
     let set =
         genesis::run(THRESHOLD, SHARE_COUNT, &mut rand_010::rng()).expect("the ceremony runs");
-    let report = set
+    let committed = set
         .log
         .verify()
         .next()
         .expect("the walk yields the genesis report")
-        .expect("the genesis verifies");
-    let committed = report.state.clone();
-    let consumed = report.consumed;
-    let handle = primary_wire(&set.primary_key);
-    let governing = set.genesis_entry.locks().to_vec();
-    let op = staged_op();
-    let mut proposed = committed.clone();
-    proposed.apply_op(&op).expect("the op stages cleanly");
+        .expect("the genesis verifies")
+        .state;
+    let fresh = chain_key();
     CycleSetup {
         set,
         committed,
-        proposed,
-        consumed,
-        governing,
-        handle,
-        op,
+        fresh,
     }
 }
 
-/// the public-key wire form the committed state publishes
+/// the public-key wire form one chain key derives
 ///
-/// The `/keys/primary` value carries the public Multikey wire form the
-/// ceremony published, so the derived public key pins it.
-fn primary_wire(primary: &Multikey) -> Vec<u8> {
-    let public = ViewBuilder::new(primary)
+/// # Panics
+///
+/// Panics when the public view dispatch fails, which the benches treat
+/// as a fixture defect.
+#[must_use]
+fn chain_public(key: &Multikey) -> Vec<u8> {
+    let public = ViewBuilder::new(key)
         .conv()
         .build()
-        .and_then(|view| view.to_public_key())
+        .expect("the public key view dispatches")
+        .to_public_key()
         .expect("the public key derives");
     Vec::from(&public)
 }
 
-/// build one authorized update entry over the staged setup, and return
-/// the entry with the ceremony's log
+/// mints one depth-one merkle key of the build's genesis suite
 ///
-/// The update re-declares the governing bindings of the genesis entry,
-/// and the entry-authorization run rides the root lock the genesis
-/// entry landed.
-fn build_entry(setup: CycleSetup) -> (entry::Entry, Log) {
-    let CycleSetup {
-        set,
-        committed,
-        proposed,
-        consumed,
-        governing,
-        handle,
-        op,
-    } = setup;
-    let root = governing
-        .iter()
-        .find(|binding| *binding.path() == Key::default())
-        .expect("the governing list binds the root")
-        .lock()
-        .clone();
-    let provider = PlogProvider::new(Purpose::EventAuthorization, Vec::from([set.primary_key]))
-        .with_seed(&consumed)
-        .persist_with(|_successor: &Multikey| {});
+/// The chain's primary keys ride the rotation rule, which holds the
+/// fresh successor to the public codec of the ceremony suite the build
+/// mints its standing keys over: the BLAKE3-512 row in the standard
+/// build, the SHA2-512 row under `fips`.
+///
+/// # Panics
+///
+/// Panics when the key builder or the key mint reject, which the
+/// benches treat as a fixture defect.
+#[must_use]
+fn chain_key() -> Multikey {
+    #[cfg(not(feature = "fips"))]
+    let codec = Codec::LamportMerkleBlake3512Priv;
+    #[cfg(feature = "fips")]
+    let codec = Codec::LamportMerkleSha2512Priv;
+    multi_key::Builder::new_from_random_bytes_with_depth(codec, 1, &mut rand_010::rng())
+        .expect("the chain key builder stages")
+        .try_build()
+        .expect("the chain key mints")
+}
+
+/// the link pair of one chain step: the head link of the prefix, and
+/// the lipmaa link of a lipmaa position, or the null CID elsewhere
+fn chain_links(links: &BTreeMap<u64, Cid>, seq: SeqNo) -> (Cid, Cid) {
+    let prev = links
+        .values()
+        .next_back()
+        .cloned()
+        .unwrap_or_else(Cid::null);
+    let lipmaa = if seq.is_lipmaa() {
+        links
+            .get(&seq.lipmaa().as_u64())
+            .cloned()
+            .unwrap_or_else(Cid::null)
+    } else {
+        Cid::null()
+    };
+    (prev, lipmaa)
+}
+
+/// the entry of one primary-rotating step of the chain
+///
+/// The step builds one entry over the links the prefix fixes, whose op
+/// rotates the standing primary key through its possession proof, and
+/// whose entry proof the chain's advanced key signs. The possession
+/// sign leaves the successor state of the fresh key, which the next
+/// step's entry proof rides, and the returned state is the committed
+/// state the entry's ops leave.
+///
+/// # Panics
+///
+/// Panics when a well formed step rejects: the benches treat the chain
+/// flow as sound.
+#[must_use]
+fn rotating_entry(
+    links: &BTreeMap<u64, Cid>,
+    set: &Genesis,
+    committed: &Kvp,
+    authorizer: &Multikey,
+    fresh: Multikey,
+    seq: SeqNo,
+) -> (entry::Entry, Kvp, Multikey) {
+    let (prev, lipmaa) = chain_links(links, seq);
+    let fresh_public = chain_public(&fresh);
+    let ops = vec![Op::Update(
+        Key::try_from(PRIMARY_PATH).expect("the path builds"),
+        Value::Data(fresh_public.clone()),
+    )];
+    let mut proposed = committed.clone();
+    for op in &ops {
+        proposed.apply_op(op).expect("the rotation op stages");
+    }
+    let bindings = set.genesis_entry.locks().to_vec();
+    let next: Arc<Mutex<Option<Multikey>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&next);
+    let watched = fresh_public.clone();
+    let provider = PlogProvider::new(
+        Purpose::EventAuthorization,
+        Vec::from([authorizer.clone(), fresh]),
+    )
+    .persist_with(move |successor: &Multikey| {
+        if chain_public(successor) == watched {
+            slot.lock()
+                .expect("the successor slot locks")
+                .replace(successor.clone());
+        }
+    });
     let inputs = BuildInputs {
-        bindings: governing.clone(),
-        governing,
-        op_signers: Vec::new(),
+        bindings: bindings.clone(),
+        governing: bindings,
+        op_signers: Vec::from([Some(fresh_public)]),
         change_signers: BTreeMap::new(),
-        authorization_lock: root,
-        authorization_signer: handle,
+        authorization_lock: (*ENTRY_AUTHORIZATION_LOCK).clone(),
+        authorization_signer: chain_public(authorizer),
         entry_proof: None,
         genesis: false,
     };
-    let built = entry::Builder::new()
+    let entry = entry::Builder::new()
         .with_vlad(&set.vlad)
-        .with_seqno(&SeqNo::new(1))
-        .with_prev(&set.log.head)
-        .with_op(&op)
-        .try_build(&committed, &proposed, &provider, &inputs)
-        .expect("the update entry builds and signs");
-    (built, set.log)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seq)
+        .with_ops(&ops)
+        .try_build(committed, &proposed, &provider, &inputs)
+        .expect("the rotation entry builds and signs");
+    let successor = next
+        .lock()
+        .expect("the successor slot locks")
+        .take()
+        .expect("the possession leaves a successor");
+    (entry, proposed, successor)
 }
 
-/// the two-entry log the replay benchmark walks: the genesis entry and
-/// one appended authorized update
-fn two_entry_log() -> Log {
-    let (entry, mut log) = build_entry(cycle_setup());
-    log.try_append(&entry).expect("the update entry appends");
-    log
+/// the log the verify benchmarks walk: the genesis entry plus one
+/// primary-rotating entry per count
+///
+/// The bench inserts the entries through the log builder, whose commit
+/// the verify pass alone measures: the append side of a full re-verify
+/// the [`Log::try_append`] rules run is not the subject of the scale
+/// evidence.
+///
+/// # Panics
+///
+/// Panics when a well formed chain step rejects: the benches treat the
+/// chain flow as sound.
+#[must_use]
+fn rotating_chain(count: usize) -> Log {
+    let set =
+        genesis::run(THRESHOLD, SHARE_COUNT, &mut rand_010::rng()).expect("the ceremony runs");
+    let committed = set
+        .log
+        .verify()
+        .next()
+        .expect("the walk yields the genesis report")
+        .expect("the genesis verifies")
+        .state;
+    let mut links: BTreeMap<u64, Cid> = BTreeMap::new();
+    links.insert(
+        set.genesis_entry.seqno().as_u64(),
+        set.genesis_entry.address().clone(),
+    );
+    let mut authorizer = set.primary_key.clone();
+    let mut committed = committed;
+    let mut head = set.genesis_entry.address().clone();
+    let mut builder = LogBuilder::new()
+        .with_vlad(&set.vlad)
+        .append_entry(&set.genesis_entry);
+    for round in 0..count {
+        let seq = SeqNo::new(u64::try_from(round + 1).expect("the chain seqno fits u64"));
+        let fresh = chain_key();
+        let (entry, next_committed, successor) =
+            rotating_entry(&links, &set, &committed, &authorizer, fresh, seq);
+        links.insert(seq.as_u64(), entry.address().clone());
+        head = entry.address().clone();
+        builder = builder.append_entry(&entry);
+        authorizer = successor;
+        committed = next_committed;
+    }
+    builder
+        .with_head(&head)
+        .try_build()
+        .expect("the chain log builds")
 }
 
 fn bench_genesis(c: &mut Criterion) {
@@ -166,8 +278,21 @@ fn bench_authorized_append(c: &mut Criterion) {
         b.iter_batched(
             cycle_setup,
             |setup| {
-                let (entry, mut log) = build_entry(setup);
-                log.try_append(&entry).expect("the update entry appends");
+                let links: BTreeMap<u64, Cid> = BTreeMap::from([(
+                    setup.set.genesis_entry.seqno().as_u64(),
+                    setup.set.genesis_entry.address().clone(),
+                )]);
+                let seq = SeqNo::new(setup.set.genesis_entry.seqno().as_u64() + 1);
+                let (entry, _proposed, _successor) = rotating_entry(
+                    &links,
+                    &setup.set,
+                    &setup.committed,
+                    &setup.set.primary_key,
+                    setup.fresh,
+                    seq,
+                );
+                let mut log = setup.set.log;
+                log.try_append(&entry).expect("the rotation entry appends");
                 for item in log.verify() {
                     black_box(item.expect("the two-entry log verifies"));
                 }
@@ -178,7 +303,20 @@ fn bench_authorized_append(c: &mut Criterion) {
 }
 
 fn bench_entry_wire(c: &mut Criterion) {
-    let (entry, _) = build_entry(cycle_setup());
+    let setup = cycle_setup();
+    let links: BTreeMap<u64, Cid> = BTreeMap::from([(
+        setup.set.genesis_entry.seqno().as_u64(),
+        setup.set.genesis_entry.address().clone(),
+    )]);
+    let seq = SeqNo::new(setup.set.genesis_entry.seqno().as_u64() + 1);
+    let (entry, _proposed, _successor) = rotating_entry(
+        &links,
+        &setup.set,
+        &setup.committed,
+        &setup.set.primary_key,
+        setup.fresh,
+        seq,
+    );
     let wire = entry.encode_canonical();
 
     c.bench_function("entry encode", |b| {
@@ -195,7 +333,7 @@ fn bench_entry_wire(c: &mut Criterion) {
 }
 
 fn bench_log_verify(c: &mut Criterion) {
-    let log = two_entry_log();
+    let log = rotating_chain(1);
 
     c.bench_function("log replay walk", |b| {
         b.iter(|| {
@@ -204,6 +342,38 @@ fn bench_log_verify(c: &mut Criterion) {
             }
         });
     });
+}
+
+/// the verify pass of the primary-rotating chains
+///
+/// Each bench builds its chain once, whose setup cost rides the bench
+/// alone, and measures the full verify walk of its log: the measured
+/// work is the replay of the entries alone. The group holds its run to
+/// ten samples, one second of warm up, and three seconds of
+/// measurement, so a log whose replay cost carries a quadratic term
+/// stays inside the evidence battery's time budget.
+fn bench_verify_scale(c: &mut Criterion) {
+    let mut group = c.benchmark_group("verify scale");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(3));
+    group.bench_function("verify 1k entries", |b| {
+        let log = rotating_chain(CHAIN_ONE_K);
+        b.iter(|| {
+            for item in log.verify() {
+                black_box(item.expect("the 1k chain verifies"));
+            }
+        });
+    });
+    group.bench_function("verify 10k entries", |b| {
+        let log = rotating_chain(CHAIN_TEN_K);
+        b.iter(|| {
+            for item in log.verify() {
+                black_box(item.expect("the 10k chain verifies"));
+            }
+        });
+    });
+    group.finish();
 }
 
 fn bench_kvp(c: &mut Criterion) {
@@ -282,6 +452,7 @@ criterion_group!(
     bench_authorized_append,
     bench_entry_wire,
     bench_log_verify,
+    bench_verify_scale,
     bench_kvp,
     bench_one_time_record,
 );
