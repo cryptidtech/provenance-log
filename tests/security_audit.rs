@@ -26,7 +26,13 @@ use common::{
 };
 use multi_cid::Cid;
 use multi_codec::Codec;
+#[cfg(not(feature = "pqc"))]
+use multi_key::Multikey;
+#[cfg(not(feature = "pqc"))]
+use multi_proof::provider::CryptoProvider as _;
 use multi_proof::{Context as _, Stack};
+#[cfg(not(feature = "pqc"))]
+use multi_sig::{AttrId, Multisig};
 use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _, Null as _, TryDecodeFrom};
 use multi_transcript::TranscriptRole;
 use multi_util::Varbytes;
@@ -37,7 +43,11 @@ use provenance_log::engine::LockInstruction;
 use provenance_log::entry::SIGIL;
 use provenance_log::error::{EntryError, Error, KeyError, LogError, ProposalError};
 use provenance_log::lock::LockBinding;
+#[cfg(not(feature = "pqc"))]
+use provenance_log::pairs::OneTimePairs;
 use provenance_log::proof::{Family, Purpose};
+#[cfg(not(feature = "pqc"))]
+use provenance_log::provider::{PlogProvider, ProviderError};
 use provenance_log::types::Version;
 use provenance_log::{Key, Op, Value};
 use std::str::FromStr as _;
@@ -930,3 +940,116 @@ fn pl11_the_run_whose_grant_check_rides_the_pass_carries_its_detail() {
 }
 
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// PL-03: the leaf index of an XMSS signature names the leaf its bytes carry
+// ---------------------------------------------------------------------------
+
+/// one honest Xmss-SHA2-10-256 signature over one leaf, with the signer
+/// that minted it
+///
+/// The `pqc` profile drops the XMSS rows the pin drives at the key
+/// builder and at every purpose list, so the pin rides the builds
+/// whose provider serves the row.
+///
+/// # Panics
+///
+/// Panics when a well formed step rejects: the suite treats the XMSS
+/// flow as sound.
+#[cfg(not(feature = "pqc"))]
+#[must_use]
+fn xmss_signed_wire() -> (PlogProvider, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let key =
+        multi_key::Builder::new_from_random_bytes(Codec::XmssSha210256Priv, &mut rand_010::rng())
+            .expect("the xmss key builder stages")
+            .try_build()
+            .expect("the xmss key mints");
+    let public = public_bytes(&key);
+    let signer = PlogProvider::new(Purpose::EventAuthorization, Vec::from([key]))
+        .persist_with(|_successor: &Multikey| {});
+    let challenge = Vec::from(b"the xmss leaf one signature spends".as_slice());
+    let wire = signer
+        .sign(&[], &challenge, &public)
+        .expect("the xmss signer signs one leaf");
+    (signer, wire, challenge, public)
+}
+
+/// the leaf a verified XMSS signature spends is the leaf its bytes
+/// carry
+///
+/// The sign consumed leaf 0 of the signer's ring, and the check of the
+/// honest wire over the fresh checker records the leaf the signature
+/// bytes carry: the detached XMSS form opens at its leaf header, whose
+/// first four bytes the ledger reads, and the honest wire records leaf
+/// 0 alone.
+#[cfg(not(feature = "pqc"))]
+#[test]
+fn pl03_the_leaf_an_xmss_signature_spends_rides_its_own_bytes() {
+    let (signer, wire, challenge, public) = xmss_signed_wire();
+    let mut leaf_zero = OneTimePairs::new();
+    leaf_zero.insert(&public, 0);
+    assert_eq!(
+        signer.consumed_snapshot(),
+        leaf_zero,
+        "the sign of the honest xmss wire spends leaf 0"
+    );
+    let checker = PlogProvider::new(Purpose::EventAuthorization, Vec::new());
+    let passed = checker
+        .check_detached_signature(&[], &wire, &challenge, &public)
+        .expect("the honest xmss signature checks");
+    assert!(passed.passed(), "the honest xmss signature passes");
+    assert_eq!(
+        checker.consumed_snapshot(),
+        leaf_zero,
+        "the check of the honest xmss wire records its leaf 0"
+    );
+}
+
+/// the leaf index the XMSS attribute names may not leave the leaf the
+/// signature bytes carry
+///
+/// The `SigIndex` attribute of an XMSS signature is an unauthenticated
+/// attribute: a submitter whose attribute names one leaf away from the
+/// leaf the detached bytes carry re-serves a leaf the run's ledger
+/// never saw. The walk reads the leaf index from the signature bytes
+/// the proof binds, and the attribute whose leaf the bytes do not name
+/// rejects, so a tampered ledger can not spend the one-time leaf the
+/// signature bytes themselves cover.
+#[cfg(not(feature = "pqc"))]
+#[test]
+fn pl03_the_leaf_index_of_the_xmss_attribute_may_not_leave_its_bytes() {
+    let (_signer, wire, challenge, public) = xmss_signed_wire();
+    // the tampered form: a decoded object whose leaf index attribute
+    // names leaf 1, re-encoded over the same detached bytes
+    let (mut ms, rest) = Multisig::try_decode_from(wire.as_slice()).expect("the xmss wire decodes");
+    assert!(rest.is_empty(), "the xmss wire carries no trailing octets");
+    ms.attributes
+        .insert(AttrId::SigIndex, Vec::from(1u32.to_be_bytes()));
+    let tampered = Vec::<u8>::from(&ms);
+    // the check: the attribute names a leaf the bytes do not carry, and
+    // the run rejects the form instead of spending the attribute's leaf
+    let checker = PlogProvider::new(Purpose::EventAuthorization, Vec::new());
+    let rejected = checker.check_detached_signature(&[], &tampered, &challenge, &public);
+    assert!(
+        matches!(&rejected, Err(ProviderError::Signature(_))),
+        "the attribute whose leaf rides outside the signature bytes rejects: {rejected:?}"
+    );
+    assert!(
+        checker.consumed_snapshot().is_empty(),
+        "the rejected signature records no leaf of the run"
+    );
+    // the honest wire of the same key still checks, and its ledger
+    // carries the leaf the bytes carry alone
+    let honest = PlogProvider::new(Purpose::EventAuthorization, Vec::new());
+    let passed = honest
+        .check_detached_signature(&[], &wire, &challenge, &public)
+        .expect("the honest xmss signature checks through the same run");
+    assert!(passed.passed(), "the honest xmss signature passes");
+    let mut record = OneTimePairs::new();
+    record.insert(&public, 0);
+    assert_eq!(
+        honest.consumed_snapshot(),
+        record,
+        "the honest wire records the leaf its bytes carry alone"
+    );
+}
