@@ -62,6 +62,13 @@ jobs:
         # `pqc` profile: the suites gated behind fips, compat, and
         # slow-tests stay outside the jobs' budgets. Code Lint above
         # keeps --all-features, so the gated code stays lint-checked.
+        # The fork-equivocation suite runs under the default build since
+        # its fixtures mint the build's own provider rows. The
+        # fork-resolution suite keeps its `not(pqc)` gates: its leaf
+        # ladder rides depth-three trees, whose keys the `pqc` profile's
+        # VLAD gate refuses to mint, so the suite runs under the per-set
+        # jobs whose ladders carry the 256-bit rows. The per-set jobs
+        # cover the sets the defaults leave out.
         run: |
           cargo +${{ matrix.rust }} test --verbose --target ${{ matrix.target }}
 
@@ -163,6 +170,24 @@ jobs:
         # views over the fips digest forms, whose suites bind their
         # codec expectations per feature set.
         run: cargo test --no-default-features --features std,serde,multiformats,fips
+
+  compat:
+    needs: msrv
+    name: Test compat
+    runs-on: [self-hosted, linux, x64]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        # The compat build adds the compat codec rows over the default
+        # profile: the rows leave no trace while the `pqc` profile is
+        # on, and the suites bind their codec expectations per feature
+        # set, so the build runs the whole test tree on its own.
+        run: cargo test --features compat
 
   audit:
     needs: [build_linux, build_macos]
