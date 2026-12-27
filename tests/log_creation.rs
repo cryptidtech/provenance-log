@@ -100,12 +100,12 @@ fn the_pass_rejects_a_log_whose_genesis_is_stripped() {
     let link = entry.address().clone();
     stripped.entries.insert(link, entry);
     let mut reported = stripped.verify();
+    // the foot link anchors the chain at the genesis entry: with the
+    // genesis stripped the anchor names no entry of the map, and the
+    // pass rejects at its foot before any entry runs
     match reported.next() {
-        Some(Err(Error::Log(LogError::VerifyFailed { msg, .. }))) => assert!(
-            msg.contains("genesis"),
-            "the stripped genesis leaves a non-genesis first entry: {msg}",
-        ),
-        other => panic!("the stripped genesis rejects: {other:?}"),
+        Some(Err(Error::Log(LogError::FootLinkMismatch))) => {}
+        other => panic!("the stripped genesis rejects at its foot anchor: {other:?}"),
     }
 }
 
@@ -135,8 +135,12 @@ fn the_pass_rejects_a_seqno_gap() {
         &inputs,
         &mut signer_of(&site),
     );
+    // the head link advances with the gap entry, so the pass reads the
+    // chain the links name: the anchors hold, and the seqno gap
+    // rejects in the continuity checks of the pass
     let link = gap.address().clone();
     let mut pending = site.log;
+    pending.head = link.clone();
     pending.entries.insert(link, gap);
     let pass: Result<Vec<_>, Error> = pending.verify().collect();
     assert!(
@@ -166,6 +170,10 @@ fn the_pass_rejects_an_entry_of_another_vlad() {
         &mut signer_of(&other),
     );
     let link = foreign.address().clone();
+    // the head link advances with the foreign stage, so the pass reads
+    // the chain the links name: the anchors hold, and the replay
+    // rejects the outsider entry's identity
+    site.log.head = link.clone();
     site.log.entries.insert(link, foreign);
     let mut reported = site.log.verify();
     assert!(

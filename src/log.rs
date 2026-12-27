@@ -1428,12 +1428,6 @@ fn pass_entries(log: &Log) -> Vec<(Cid, &Entry)> {
     entries
 }
 
-/// build the verification pass over the entries of one log
-///
-/// The entries sort by sequence number under a stable sort, so equal
-/// sequence numbers keep the ascending link order of the map and every
-/// sequence-number competition rejects in the continuity checks before
-/// any run reads it.
 /// the anchor rejection of one pass over the entries of a log
 ///
 /// The foot and the head links name the chain: an empty log carries the
@@ -1452,6 +1446,12 @@ fn anchor_error(log: &Log, entries: &[(Cid, &Entry)]) -> Option<crate::Error> {
     None
 }
 
+/// build the verification pass over the entries of one log
+///
+/// The entries sort by sequence number under a stable sort, so equal
+/// sequence numbers keep the ascending link order of the map and every
+/// sequence-number competition rejects in the continuity checks before
+/// any run reads it.
 fn build_pass<'a, F: ProviderFactory>(
     log: &'a Log,
     committed_seed: Option<&OneTimePairs>,
