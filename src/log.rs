@@ -309,6 +309,15 @@ struct VerifyIter<'a, F> {
     record: OneTimePairs,
     /// the factory the pass builds each run's provider from
     factory: F,
+    /// the shared pairs of the map's contested positions, one list per
+    /// duplicated sequence number, and empty when the pass collects
+    /// none
+    contested_pairs: BTreeMap<u64, Vec<(Vec<u8>, u64)>>,
+    /// the unresolved contested positions the log's committed record
+    /// keeps, one pair list per position
+    record_contested: BTreeMap<u64, Vec<(Vec<u8>, u64)>>,
+    /// the sequence number the pass stops before
+    limit: Option<u64>,
 }
 
 impl<'a, F: ProviderFactory> Iterator for VerifyIter<'a, F> {
@@ -321,6 +330,16 @@ impl<'a, F: ProviderFactory> Iterator for VerifyIter<'a, F> {
         if let Some(anchor) = self.anchor.take() {
             self.count = self.entries.len();
             return Some(Err(anchor));
+        }
+        // the limit the pass stops before: the entries at and above the
+        // limit are the caller's subject past the pass, and no item
+        // after the last one below the limit carries them
+        if let Some(limit) = self.limit
+            && let Some((_, entry)) = self.entries.get(self.count)
+            && entry.seqno().as_u64() >= limit
+        {
+            self.count = self.entries.len();
+            return None;
         }
         // the next entry of the pass, with its alleged link
         let (alleged_link, entry) = self.entries.get(self.count)?;
@@ -383,7 +402,34 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         // last validated entry plus one, so a gap and a duplicate
         // sequence number reject alike
         if self.count > 0 && entry.seqno().as_u64() != self.previous + 1 {
+            // the duplicated position is the contested position the map
+            // carries: two entries at one position hold the contest no
+            // winner rule can settle, and the shared pairs the isolated
+            // validations collected name it
+            let seqno = entry.seqno().as_u64();
+            if seqno <= self.previous
+                && let Some(pairs) = self.contested_pairs.get(&seqno)
+            {
+                return Err(LogError::Contested {
+                    position: seqno,
+                    pairs: pairs.clone(),
+                }
+                .into());
+            }
             return Err(LogError::InvalidSeqno.into());
+        }
+
+        // the frozen position the site's committed record keeps. The
+        // resubmission the freeze lets through replaces the position in
+        // the append the contested map rejects every other time, and
+        // for every other entry of the log the position ends the pass
+        // at the contest's report.
+        if let Some(pairs) = self.record_contested.get(&entry.seqno().as_u64()) {
+            return Err(LogError::Contested {
+                position: entry.seqno().as_u64(),
+                pairs: pairs.clone(),
+            }
+            .into());
         }
 
         // the previous link is the exact address of the previous entry,
@@ -538,7 +584,11 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
     /// own ledger across the same runs and rejects a double assignment,
     /// and a log that carries one rejects under every order: one run
     /// consumes the position first and the other fails after it, so the
-    /// failing run differs and the decision does not.
+    /// failing run differs and the decision does not. A competition of
+    /// one position whose candidates consumed one leaf alike contests
+    /// the position altogether, which the fork rules and the verify
+    /// report instead of ranking, and the call order names no winner
+    /// the report depends on.
     ///
     /// The governing list is the locks list of the previous entry, and a
     /// genesis entry governs itself: its schedule runs over the binding
@@ -1262,7 +1312,7 @@ struct ForkState {
 ///
 /// Reports the first replay failure of the prefix.
 fn fork_state(log: &Log, seqno: u64) -> Result<ForkState, crate::Error> {
-    let mut pass = build_pass(log, None, None, PlogProviders, false);
+    let mut pass = build_pass(log, None, None, PlogProviders, false, false, None);
     let position = pass
         .entries
         .partition_point(|(_, entry)| entry.seqno().as_u64() < seqno);
@@ -1281,6 +1331,31 @@ fn fork_state(log: &Log, seqno: u64) -> Result<ForkState, crate::Error> {
         previous,
         previous_link,
     })
+}
+
+/// the threshold recovery resubmission of one frozen position
+///
+/// The freeze of a contested position lets one entry through: the one
+/// whose entry-authorization run gave the threshold recovery check at
+/// the count-zero check over the committed recovery key the state
+/// before the position carries. The detail of a primary-authorized
+/// entry of the frozen history names the primary, and every other
+/// key's detail re-opens no frozen position.
+///
+/// The rotation rules the shared entry verification runs force the
+/// fresh standing set on the entry the tier authorizes, so the shape
+/// is the whole freeze exception the append reads.
+fn is_recovery_resubmission(fork: &ForkState, run: &ForkRun) -> bool {
+    if run.reported.pass.count.as_u32() != 0 {
+        return false;
+    }
+    let Some(detail) = run.reported.pass.detail.as_ref() else {
+        return false;
+    };
+    let Ok(recovery) = Key::try_from(RECOVERY_KEY_PATH) else {
+        return false;
+    };
+    committed_value(&fork.committed, &recovery).is_some_and(|committed| committed == detail.key)
 }
 
 /// one verified competing entry of a fork
@@ -1446,18 +1521,181 @@ fn anchor_error(log: &Log, entries: &[(Cid, &Entry)]) -> Option<crate::Error> {
     None
 }
 
+/// the one-time pairs two or more of the records hold alike
+///
+/// The contested-position pairs of a competition: a `(key, position)`
+/// pair two entries of one position consumed alike is the leaf the
+/// same check signed twice, and the pair names the position's
+/// contest. The list ascends by key and position, so the report is a
+/// pure function of the sets.
+fn shared_over(sets: &[&OneTimePairs]) -> Vec<(Vec<u8>, u64)> {
+    let mut counts: BTreeMap<(Vec<u8>, u64), usize> = BTreeMap::new();
+    for &set in sets {
+        for (key, positions) in set.iter() {
+            for position in positions {
+                *counts.entry((key.clone(), *position)).or_default() += 1;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|((key, position), count)| (count >= 2).then_some((key, position)))
+        .collect()
+}
+
+/// whether an entry publishes a fresh value at the standing recovery
+/// path
+///
+/// The recovery resubmission of a contested position publishes the two
+/// fresh standing keys the recovery rotation rule forces, and no
+/// primary-authorized entry the position freezes publishes the
+/// recovery path at all: the publication is the mark the resolved
+/// position carries after its resubmission landed.
+fn publishes_recovery_update(entry: &Entry) -> bool {
+    let Ok(recovery) = Key::try_from(RECOVERY_KEY_PATH) else {
+        return false;
+    };
+    entry
+        .ops()
+        .iter()
+        .any(|op| matches!(op, Op::Update(path, _) if path == &recovery))
+}
+
+/// the contested positions the log's committed record keeps, one pair
+/// list per position
+///
+/// The record parse is the best effort read of the markers: a record
+/// that does not decode carries no markers for the pass, whose
+/// rejection rides the record's own parse at the append instead.
+fn record_contests(log: &Log) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
+    match OneTimePairs::parse(&log.consumed_one_time) {
+        Ok(record) => record
+            .contested()
+            .map(|(seqno, shared)| (seqno, shared.iter().cloned().collect()))
+            .collect(),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+/// the contested positions the log's record keeps and the frozen map
+/// does not resolve
+///
+/// The record's contested position resolves when the recovery
+/// resubmission replaced the position: the map carries no entry at the
+/// position any more, or the entry it carries publishes the fresh
+/// recovery key the resubmission rode. A frozen position whose entry
+/// still carries the pre-contest chain stays unresolved, and the pass
+/// reports the contest at the position.
+fn unresolved_record_contests(log: &Log) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
+    let mut unresolved = BTreeMap::new();
+    for (seqno, pairs) in record_contests(log) {
+        let at_position: Vec<&Entry> = log
+            .entries
+            .values()
+            .filter(|entry| entry.seqno().as_u64() == seqno)
+            .collect();
+        match at_position.as_slice() {
+            // the resubmission truncated the frozen history: nothing
+            // of the contest stands in the map
+            [] => {}
+            // the resubmission itself landed: the position it
+            // published the fresh recovery key at resolved
+            [only] if publishes_recovery_update(only) => {}
+            // the frozen incumbent of the contest stands
+            _ => {
+                unresolved.insert(seqno, pairs);
+            }
+        }
+    }
+    unresolved
+}
+
+/// the shared pairs of every duplicated position of the map
+///
+/// Every position two entries of the map carry names a fork, and the
+/// isolated validations of its entries over the state before the
+/// position give the pairs the entries consumed alike. A position
+/// whose validations share one pair contests: the shared pairs name
+/// the contest, and the freeze rejects every entry the freeze holds
+/// the log to. A position whose validations share no pair, or whose
+/// entries validate none, stays the plain fork the continuity checks
+/// reject: no pair, no contest.
+///
+/// The helper stands on its own replay builds, which collect no
+/// contested report of their own: the map the helper walks and the
+/// map the caller walks are the same, so the collection nests no
+/// further.
+fn map_contested_pairs(log: &Log, entries: &[(Cid, &Entry)]) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
+    let mut contested = BTreeMap::new();
+    let vlad_bytes = log.vlad.encode_into();
+    // the duplicated positions of the seqno-ascending list are
+    // adjacent, so one scan groups them
+    let mut start = 0;
+    while start < entries.len() {
+        let seqno = entries[start].1.seqno().as_u64();
+        let mut end = start + 1;
+        while end < entries.len() && entries[end].1.seqno().as_u64() == seqno {
+            end += 1;
+        }
+        if end - start > 1
+            && let Ok(fork) = fork_state(log, seqno)
+        {
+            // the isolated validations of the duplicates over the
+            // state the position's predecessor leaves
+            let mut sets: Vec<OneTimePairs> = Vec::new();
+            for (_, duplicate) in &entries[start..end] {
+                if let Ok(run) = validate_fork_candidate(duplicate, &vlad_bytes, &fork, entries) {
+                    sets.push(run.reported.consumed);
+                }
+            }
+            let refs: Vec<&OneTimePairs> = sets.iter().collect();
+            let shared = shared_over(&refs);
+            if !shared.is_empty() {
+                contested.insert(seqno, shared);
+            }
+        }
+        start = end;
+    }
+    contested
+}
+
+/// the contested positions a log carries, one pair list per position
+///
+/// The map shape holds every position two entries of the map carry,
+/// and the contested section the log's committed record keeps holds
+/// every position whose frozen incumbent still stands. The shared
+/// pairs of the map shape come from the isolated validations of its
+/// entries, and the record carries its own.
+fn contested_map(log: &Log) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
+    let mut contested = map_contested_pairs(log, &pass_entries(log));
+    let record_contested = unresolved_record_contests(log);
+    for (seqno, pairs) in record_contested {
+        contested.entry(seqno).or_insert(pairs);
+    }
+    contested
+}
+
 /// build the verification pass over the entries of one log
 ///
 /// The entries sort by sequence number under a stable sort, so equal
 /// sequence numbers keep the ascending link order of the map and every
 /// sequence-number competition rejects in the continuity checks before
-/// any run reads it.
+/// any run reads it. A pass whose `collect_contested` flag stands
+/// reports the duplicated positions of the map as the contested
+/// positions whose shared pairs the isolated validations name, over
+/// the state before each position; a pass that collects none keeps the
+/// plain continuity rejection and serves the internal replays, whose
+/// contested maps the gates reject ahead of them. The limit stops the
+/// pass before its first entry at or above the sequence number, and
+/// carries none for an unbounded pass.
 fn build_pass<'a, F: ProviderFactory>(
     log: &'a Log,
     committed_seed: Option<&OneTimePairs>,
     appended: Option<&Entry>,
     factory: F,
     anchors: bool,
+    collect_contested: bool,
+    limit: Option<u64>,
 ) -> VerifyIter<'a, F> {
     let entries = pass_entries(log);
     let appended = appended.and_then(|appended| {
@@ -1470,6 +1708,12 @@ fn build_pass<'a, F: ProviderFactory>(
     } else {
         None
     };
+    let contested_pairs = if collect_contested {
+        map_contested_pairs(log, &entries)
+    } else {
+        BTreeMap::new()
+    };
+    let record_contested = unresolved_record_contests(log);
     VerifyIter {
         entries,
         anchor,
@@ -1483,6 +1727,9 @@ fn build_pass<'a, F: ProviderFactory>(
         appended,
         record: OneTimePairs::new(),
         factory,
+        contested_pairs,
+        record_contested,
+        limit,
     }
 }
 
@@ -1500,16 +1747,42 @@ impl Log {
     /// verify every entry of the log, in sequence number order
     ///
     /// The pass replays from an empty state and an empty ledger, and the
-    /// site's committed record plays no role: every entry re-owns the
-    /// leaves its own runs consumed. The anchor rules of the chain run
-    /// before any entry: the foot and the head links name the genesis
-    /// entry and the entry at the highest sequence number, and a link
-    /// outside the chain ends the pass at its first item. Each item
-    /// carries the pass of the entry-authorization run, the entry, the
-    /// state the entry's ops leave, and the one-time positions the
-    /// entry's runs consumed. The first failure ends the pass.
+    /// site's committed record plays no role in the leaf rule: every
+    /// entry re-owns the leaves its own runs consumed. The anchor rules
+    /// of the chain run before any entry: the foot and the head links
+    /// name the genesis entry and the entry at the highest sequence
+    /// number, and a link outside the chain ends the pass at its first
+    /// item. Each item carries the pass of the entry-authorization run,
+    /// the entry, the state the entry's ops leave, and the one-time
+    /// positions the entry's runs consumed. The first failure ends the
+    /// pass.
+    ///
+    /// The contested positions the log carries end the pass at their
+    /// report: the position two entries of the map carry, and the
+    /// position the site's committed record keeps while the frozen
+    /// incumbent stands. The report names the one-time pairs the
+    /// competition consumed alike, and the entries before the position
+    /// are the state the pass left behind it
+    /// ([`Log::verify_until`] carries them alone).
     pub fn verify(&self) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + '_ {
         self.verify_with(PlogProviders)
+    }
+
+    /// verify the entries of the log before one sequence number
+    ///
+    /// The pass replays exactly as [`Log::verify`] does over the
+    /// entries below `position`, and stops before the first entry at
+    /// or above the sequence number: the state the items leave is the
+    /// trusted state before the position, which the recovery
+    /// resubmission of a contested position builds over. The failures
+    /// of the entries below the limit report the same way
+    /// [`Log::verify`] reports them, so a contest below the position
+    /// still ends the pass at its report.
+    pub fn verify_until(
+        &self,
+        position: u64,
+    ) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + '_ {
+        build_pass(self, None, None, PlogProviders, true, true, Some(position))
     }
 
     /// verify every entry of the log over a caller's provider factory
@@ -1531,7 +1804,7 @@ impl Log {
         &self,
         factory: F,
     ) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + use<'_, F> {
-        build_pass(self, None, None, factory, true)
+        build_pass(self, None, None, factory, true, true, None)
     }
 
     /// try to add one entry to the log
@@ -1545,17 +1818,26 @@ impl Log {
     /// commit only after every step passes, so a rejected append leaves
     /// the log unchanged.
     ///
+    /// While the log carries a contested position, every entry rejects
+    /// on the report the position carries, except the recovery
+    /// resubmission the freeze lets through at the contested position,
+    /// which replaces the contested history
+    /// ([`Log::try_append`]'s freeze rules and its resubmission stand on
+    /// [`Log::verify_until`]'s trusted state).
+    ///
     /// # Errors
     ///
-    /// Reports [`EntryError::InvalidVersion`] for an entry whose version
-    /// differs from the current entry version, the count rejection
-    /// [`LogError::TooManyEntries`] for an append whose log already
-    /// carries the entry count of the cap, the link rejection
+    /// Reports the malformed-record rejection
+    /// [`ProposalError::ConsumedState`] for a site record that does not
+    /// decode, [`LogError::Contested`] for every entry the contested
+    /// freeze rejects and for a resubmission the recovery tier did not
+    /// authorize, [`EntryError::InvalidVersion`] for an entry whose
+    /// version differs from the current entry version, the count
+    /// rejection [`LogError::TooManyEntries`] for an append whose log
+    /// already carries the entry count of the cap, the link rejection
     /// [`LogError::DuplicateEntry`] for a re-append of a link the map
-    /// already carries, the import failure
-    /// [`ProposalError::ConsumedState`] for a malformed committed
-    /// record, the replay failure of the log, and the gate rejections of
-    /// [`crate::proposal::gate`].
+    /// already carries, the replay failure of the log, and the gate
+    /// rejections of [`crate::proposal::gate`].
     pub fn try_append(&mut self, entry: &Entry) -> Result<(), crate::Error> {
         self.try_append_with(entry, PlogProviders)
     }
@@ -1570,7 +1852,9 @@ impl Log {
     /// the structural acceptance gate runs once more over the committed
     /// state the entry lands on. The entry, the head link, and the grown
     /// one-time record commit only after every step passes, so a
-    /// rejected append leaves the log unchanged.
+    /// rejected append leaves the log unchanged. The contested freeze of
+    /// the log and its resubmission ride this append the same way they
+    /// ride [`Log::try_append`].
     ///
     /// # Errors
     ///
@@ -1582,6 +1866,19 @@ impl Log {
         entry: &Entry,
         factory: F,
     ) -> Result<(), crate::Error> {
+        // the site's committed record, which seeds the appended entry
+        let committed_seed = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
+            ProposalError::ConsumedState {
+                msg: why.to_string(),
+            }
+        })?;
+        // the contested gate of the log: while the log carries a
+        // contested position, every entry rejects on the report the
+        // position carries, except the recovery resubmission the freeze
+        // lets through at the contested position
+        if let Some((position, shared)) = contested_map(self).iter().next() {
+            return self.replace_contested(*position, shared.clone(), &committed_seed, entry);
+        }
         // the entry-count cap of the log: the map carries one entry per
         // link, and an append at the cap would carry the count of the
         // log outside its limit, whose rejection the replay never
@@ -1601,12 +1898,6 @@ impl Log {
         if self.entries.contains_key(&link) {
             return Err(LogError::DuplicateEntry(link).into());
         }
-        // the site's committed record, which seeds the appended entry
-        let committed_seed = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
-            ProposalError::ConsumedState {
-                msg: why.to_string(),
-            }
-        })?;
         // the fail-closed replay of the proposed log
         let mut pending = self.clone();
         pending.entries.insert(link.clone(), entry.clone());
@@ -1633,6 +1924,107 @@ impl Log {
         Ok(())
     }
 
+    /// replace the entry at one contested position with the recovery
+    /// resubmission the freeze lets through
+    ///
+    /// While the log carries a contested position, the only entry the
+    /// append accepts is the one at the contested position whose
+    /// authorization run gives the threshold recovery check at count
+    /// zero over the committed recovery key before the position, whose
+    /// previous link names the entry before the position, and whose key
+    /// management the recovery rotation rules force fresh. The entry's
+    /// verification runs over the state and the frozen leaves the
+    /// position's predecessor leaves, so the leaves the site already
+    /// holds reject its runs like every other append. When the entry
+    /// passes, the entries at and after the position leave the map,
+    /// whose consumed leaves join the site's committed record, the
+    /// entry takes the position over the state the entries before it
+    /// leave, and the head link advances to the entry.
+    ///
+    /// Every other entry of a contested log rejects on the report the
+    /// position carries, and a resubmission whose pass the recovery
+    /// tier did not speak for rejects on the report too: the freeze
+    /// holds until the tier re-opens the log.
+    ///
+    /// # Errors
+    ///
+    /// Reports the replay failure of the log's own prefix, the
+    /// verification rejection of the entry, and
+    /// [`LogError::Contested`] for every entry of the log the freeze
+    /// rejects, including the resubmission the recovery tier did not
+    /// authorize.
+    fn replace_contested(
+        &mut self,
+        position: u64,
+        shared: Vec<(Vec<u8>, u64)>,
+        record_seed: &OneTimePairs,
+        entry: &Entry,
+    ) -> Result<(), crate::Error> {
+        // the entry the freeze lets through sits at the contested
+        // position: every other entry of the log rejects on the report
+        // the position carries
+        let seqno = entry.seqno().as_u64();
+        if seqno != position {
+            return Err(LogError::Contested {
+                position,
+                pairs: shared,
+            }
+            .into());
+        }
+        // the state, the frozen leaves, and the chain fields before the
+        // contested position
+        let fork = fork_state(self, position)?;
+        let vlad_bytes = self.vlad.encode_into();
+        let entries = pass_entries(self);
+        // the frozen leaves: the site's committed record, the leaves
+        // the replay before the position holds, and the one-time leaves
+        // every duplicated entry of the position consumed, which the
+        // resubmission's own runs may not re-use
+        let mut frozen = record_seed.clone();
+        frozen.merge(&fork.seed);
+        for (_, duplicate) in &entries {
+            if duplicate.seqno().as_u64() != position {
+                continue;
+            }
+            if let Ok(run) = validate_fork_candidate(duplicate, &vlad_bytes, &fork, &entries) {
+                frozen.merge(&run.reported.consumed);
+            }
+        }
+        // the resubmission's verification over the frozen state and the
+        // frozen leaves, and the threshold recovery tier the freeze
+        // holds the entry to
+        let mut fork = fork;
+        fork.seed = frozen;
+        let run = validate_fork_candidate(entry, &vlad_bytes, &fork, &entries)?;
+        if !is_recovery_resubmission(&fork, &run) {
+            return Err(LogError::Contested {
+                position,
+                pairs: shared,
+            }
+            .into());
+        }
+        // the commit: everything at and after the position leaves the
+        // map, the entry takes the position, and the head link advances
+        // to the entry. The record keeps the frozen leaves and grows by
+        // the entry's own
+        let mut record = fork.seed.clone();
+        record.merge(&run.reported.consumed);
+        self.consumed_one_time = record.export()?;
+        let later: Vec<Cid> = self
+            .entries
+            .iter()
+            .filter(|(_, later)| later.seqno().as_u64() >= position)
+            .map(|(link, _)| link.clone())
+            .collect();
+        for link in later {
+            self.entries.remove(&link);
+        }
+        let link = entry.address().clone();
+        self.entries.insert(link.clone(), entry.clone());
+        self.head = link;
+        Ok(())
+    }
+
     /// resolve the winner of one fork competition
     ///
     /// The call requires that every candidate carries one sequence
@@ -1643,7 +2035,15 @@ impl Log {
     /// own provider, the seed of every run is the record of the replay
     /// through the previous sequence number, and the seed carries none
     /// of the leaves the entries at and after the fork position
-    /// consumed. A candidate that fails one step of the entry
+    /// consumed. The one-time pairs of the competition join the call:
+    /// the candidates' own, and the incumbent's at the position when
+    /// the map carries one. A pair two or more of them consumed alike
+    /// contested the position, and every candidate of the position
+    /// drops: the call reports the contested position with the pairs it
+    /// shared, and names no winner for the comparison to keep. A full
+    /// tie of the rungs drops every candidate the same way.
+    ///
+    /// A candidate that fails one step of the entry
     /// verification leaves the candidate list and the call continues:
     /// the provider of the candidate alone rejects every leaf position
     /// the seed already holds, so the leaf rule of `select_winner` ranks
@@ -1660,7 +2060,9 @@ impl Log {
     /// [`LogError::SeqnoBeyondLipmaa`] for a sequence number whose
     /// lipmaa walk leaves the u64 range, [`LogError::ForkNotGenesis`]
     /// for a candidate at the first position that is no genesis entry,
-    /// and [`LogError::ForkUnresolvable`] when no candidate verified
+    /// [`LogError::Contested`] for a position whose competition
+    /// consumed one pair alike or whose rungs tie in full, and
+    /// [`LogError::ForkUnresolvable`] when no candidate verified
     /// against the committed state.
     pub fn resolve_fork(&self, candidates: &[Entry]) -> Result<usize, crate::Error> {
         // an empty competition is the rejection the ladder reports
@@ -1722,14 +2124,49 @@ impl Log {
             .into());
         }
 
+        // the one-time pairs of the competition: every verified
+        // candidate's own, and the incumbent's at the position when the
+        // map carries one. A pair two or more of them consumed alike
+        // contested the position, whose candidates all drop.
+        let incumbent_set = entries
+            .get(fork.position)
+            .filter(|(_, own)| own.seqno().as_u64() == first.seqno().as_u64())
+            .and_then(|(_, own)| validate_fork_candidate(own, &vlad_bytes, &fork, &entries).ok())
+            .map(|run| run.reported.consumed);
+        let mut consumed: Vec<OneTimePairs> = verified
+            .iter()
+            .map(|(_, run)| run.reported.consumed.clone())
+            .collect();
+        if let Some(incumbent) = incumbent_set {
+            consumed.push(incumbent);
+        }
+        let refs: Vec<&OneTimePairs> = consumed.iter().collect();
+        let shared = shared_over(&refs);
+        if !shared.is_empty() {
+            return Err(LogError::Contested {
+                position: raw_seqno,
+                pairs: shared,
+            }
+            .into());
+        }
+
         // the ladder over the verified candidates, with the record of
-        // the replay before the fork position
+        // the replay before the fork position. A full tie of the rungs
+        // drops every candidate, and the resolution names the contested
+        // position the report carries.
         let ladder_candidates: Vec<Candidate> = verified
             .iter()
             .map(|(_, run)| Candidate::from(&run.reported))
             .collect();
-        let winner = select_winner(&ladder_candidates, &fork.seed)?;
-        Ok(verified[winner].0)
+        match select_winner(&ladder_candidates, &fork.seed) {
+            Ok(winner) => Ok(verified[winner].0),
+            Err(LadderError::Equivocation { .. }) => Err(LogError::Contested {
+                position: raw_seqno,
+                pairs: Vec::new(),
+            }
+            .into()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// try to replace the entry at the sequence number of one competing
@@ -1740,12 +2177,22 @@ impl Log {
     /// sequence number, with the one-time rules of the fork, and the
     /// ladder compares the two: the log's own entry enters the ladder
     /// first, and the reported flag is `false` when the log's own entry
-    /// wins the comparison over the competing entry, which a full tie
-    /// of the rungs keeps. When the competing entry wins, the call
+    /// outranks the competing entry. When the competing entry outranks
+    /// the log's own entry, the call
     /// replaces the entry at the sequence number, discards every later
     /// entry of the log, advances the head link to the new entry, and
     /// keeps the one-time leaves of every discarded entry in the site's
     /// committed record, so a discarded entry cannot be appended again.
+    ///
+    /// The comparison holds the same contest rule the resolution holds:
+    /// a one-time pair the incumbent and the competitor consumed alike
+    /// contested the position, and so does a full tie of the rungs.
+    /// Every candidate of the position drops, the call rejects with the
+    /// report the position carries, and no replacement lands. The log's
+    /// own entries stay as they stand, and the site's committed record
+    /// keeps the contested position with the equivocating pairs and the
+    /// leaves the competition consumed, so the frozen position holds
+    /// until the recovery resubmission re-opens it.
     ///
     /// A competing entry that fails one step of the entry verification
     /// loses the comparison, and the call keeps the log unchanged.
@@ -1756,8 +2203,10 @@ impl Log {
     /// version differs from the current entry version,
     /// [`LogError::GenesisReplacement`] for a competing entry at the
     /// genesis sequence number, [`LogError::InvalidSeqno`] for a
-    /// sequence number no entry of the log carries, and the replay
-    /// failure of the log or the committed record of the site.
+    /// sequence number no entry of the log carries,
+    /// [`LogError::Contested`] for a position whose competition
+    /// consumed one pair alike or whose rungs tie in full, and the
+    /// replay failure of the log or the committed record of the site.
     pub fn try_replace(&mut self, entry: &Entry) -> Result<bool, crate::Error> {
         // the log plays only its own current entry version
         if entry.version() != Version::CURRENT {
@@ -1784,7 +2233,7 @@ impl Log {
 
         // the replay to the position, and the two verified competitors
         let seqno = entry.seqno().as_u64();
-        let replacement = {
+        let decision = {
             let fork = fork_state(self, seqno)?;
             let vlad_bytes = self.vlad.encode_into();
             let entries = pass_entries(self);
@@ -1804,45 +2253,91 @@ impl Log {
                 // same
                 Err(_) => return Ok(false),
             };
-            // the ladder over the two verified competitors, with the
-            // record of the replay before the position
-            let ladder_candidates = [
-                Candidate::from(&own.reported),
-                Candidate::from(&competitor.reported),
-            ];
-            if select_winner(&ladder_candidates, &fork.seed)? == 0 {
-                None
+            // the contest the position holds: a pair the incumbent and
+            // the competitor consumed alike drops both, whose report
+            // the site's record keeps
+            let shared = shared_over(&[&own.reported.consumed, &competitor.reported.consumed]);
+            if shared.is_empty() {
+                // the ladder over the two verified competitors, with
+                // the record of the replay before the position: the
+                // full tie of the rungs drops both the same way
+                let ladder_candidates = [
+                    Candidate::from(&own.reported),
+                    Candidate::from(&competitor.reported),
+                ];
+                match select_winner(&ladder_candidates, &fork.seed) {
+                    Ok(0) => ReplaceDecision::Keeps,
+                    // the ladder names one winner index of the two, and
+                    // the competitor's index is the other
+                    Ok(_) => ReplaceDecision::Replaces(Box::new(competitor)),
+                    Err(LadderError::Equivocation { .. }) => {
+                        ReplaceDecision::Contested(Vec::new(), competitor.reported.consumed)
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             } else {
-                Some(competitor)
+                ReplaceDecision::Contested(shared, competitor.reported.consumed)
             }
         };
-        let Some(replacement) = replacement else {
-            // the log's own entry wins the rule, and the log remains
-            return Ok(false);
-        };
-
-        // the commit: the entry takes its position, every later entry
-        // of the log leaves the map, the head link advances, and the
-        // site's committed record keeps the leaves of the discarded
-        // entries
-        let mut record = committed_seed;
-        record.merge(&old_record);
-        record.merge(&replacement.record);
-        self.consumed_one_time = record.export()?;
-        let later: Vec<Cid> = self
-            .entries
-            .iter()
-            .filter(|(_, later)| later.seqno().as_u64() >= seqno)
-            .map(|(link, _)| link.clone())
-            .collect();
-        for link in later {
-            self.entries.remove(&link);
+        match decision {
+            ReplaceDecision::Keeps => {
+                // the log's own entry outranks the competitor, and the
+                // log remains
+                Ok(false)
+            }
+            ReplaceDecision::Contested(shared, competitor_leaves) => {
+                // the commit of the contest: the site's record keeps
+                // the contested position and the equivocating pairs,
+                // with the leaves the competition consumed, and the
+                // log's own entries stand
+                let mut record = committed_seed;
+                record.merge(&old_record);
+                record.merge(&competitor_leaves);
+                record.insert_contested(seqno, shared.clone());
+                self.consumed_one_time = record.export()?;
+                Err(LogError::Contested {
+                    position: seqno,
+                    pairs: shared,
+                }
+                .into())
+            }
+            ReplaceDecision::Replaces(replacement) => {
+                // the commit: the entry takes its position, every later
+                // entry of the log leaves the map, the head link
+                // advances, and the site's committed record keeps the
+                // leaves of the discarded entries
+                let mut record = committed_seed;
+                record.merge(&old_record);
+                record.merge(&replacement.record);
+                self.consumed_one_time = record.export()?;
+                let later: Vec<Cid> = self
+                    .entries
+                    .iter()
+                    .filter(|(_, later)| later.seqno().as_u64() >= seqno)
+                    .map(|(link, _)| link.clone())
+                    .collect();
+                for link in later {
+                    self.entries.remove(&link);
+                }
+                let link = entry.address().clone();
+                self.entries.insert(link.clone(), entry.clone());
+                self.head = link;
+                Ok(true)
+            }
         }
-        let link = entry.address().clone();
-        self.entries.insert(link.clone(), entry.clone());
-        self.head = link;
-        Ok(true)
     }
+}
+
+/// the decision of one try-replace comparison
+enum ReplaceDecision {
+    /// the incumbent outranks the competitor, and the log remains
+    Keeps,
+    /// the competitor outranks the incumbent, and it replaces it
+    Replaces(Box<ForkRun>),
+    /// every candidate of the position drops, and the position
+    /// contests: the equivocating pairs the competition shared, and
+    /// the competitor's own leaves the record keeps
+    Contested(Vec<(Vec<u8>, u64)>, OneTimePairs),
 }
 
 /// replay one log to its end, and report the threaded record and the
@@ -1857,7 +2352,15 @@ fn replay<F: ProviderFactory>(
     appended: &Entry,
     factory: F,
 ) -> Result<(OneTimePairs, Kvp), crate::Error> {
-    let mut pass = build_pass(log, committed_seed, Some(appended), factory, false);
+    let mut pass = build_pass(
+        log,
+        committed_seed,
+        Some(appended),
+        factory,
+        false,
+        false,
+        None,
+    );
     let appended_index = pass.appended;
     let mut state_before: Option<Kvp> = None;
     let mut previous_state: Option<Kvp> = None;

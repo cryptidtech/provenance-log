@@ -616,6 +616,39 @@ pub enum LogError {
         /// The sequence number of the entry with the link
         seqno: u64,
     },
+
+    /// The chain carries two entries at one position that share a
+    /// one-time leaf, and no rule can order them
+    ///
+    /// A competition whose candidates fall through every rung is one
+    /// entry offered under more than one proof set, and the fork rules
+    /// drop every candidate of the contest: the position stays open
+    /// and the log reports the contest. The verify reads the same
+    /// condition as the contested position of the chain it walks. The
+    /// pairs are the `(key, position)` one-time leaves the competing
+    /// entries consumed alike.
+    ///
+    /// **Recovery**: freeze the log at the contested position with
+    /// [`crate::Log::verify_until`], then read the pairs to name the
+    /// shared leaves, and re-close the position with one entry signed
+    /// over frozen history: the recovery re-uses the shared leaf, so
+    /// it carries the fresh rotations the recovery rules demand and
+    /// the standing keys accept no other entry at the position.
+    ///
+    /// # Security
+    ///
+    /// The contest is the equivocation of a key holder that signed
+    /// one entry under more than one proof set. The drop-all rule
+    /// keeps the first candidate in any call order from winning, and
+    /// the report keeps the contest from hiding behind a plain
+    /// duplicate-position rejection.
+    #[error("the chain carries a contest at position {position}")]
+    Contested {
+        /// the sequence number the competing entries share
+        position: u64,
+        /// the one-time `(key, position)` leaves the contest shared
+        pairs: Vec<(Vec<u8>, u64)>,
+    },
 }
 
 /// Errors created by this library
