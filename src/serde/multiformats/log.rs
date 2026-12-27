@@ -10,7 +10,7 @@
 //! framing code of this module is the wire the known-answer vectors
 //! pin, and it moves here out of the core type file untouched.
 
-use crate::entry::{Entry, SIGIL};
+use crate::entry::SIGIL;
 use crate::error::LogError;
 use crate::limits::MAX_ENTRIES_PER_LOG;
 use crate::log::Entries;
@@ -51,7 +51,7 @@ pub fn encode_into_buffer(log: &crate::log::Log, v: &mut Vec<u8>) {
 ///
 /// # Errors
 ///
-/// Reports the log framing, the cap, and the duplicate-entry
+/// Reports the log framing, the cap, and the canonical-entry-order
 /// rejections of the wire.
 pub fn parse(bytes: &[u8]) -> Result<(crate::log::Log, &[u8]), crate::Error> {
     // decode the sigil
@@ -85,25 +85,36 @@ pub fn parse(bytes: &[u8]) -> Result<(crate::log::Log, &[u8]), crate::Error> {
     } else {
         let mut entries = Entries::new();
         let mut p = ptr;
+        let mut previous: Option<Cid> = None;
         for _ in 0..*num_entries {
-            let (link, ptr) = Cid::try_decode_from(p)?;
-            let (entry, ptr) = Entry::try_decode_from(ptr)?;
-            if entries.insert(link.clone(), entry).is_some() {
-                return Err(LogError::DuplicateEntry(link).into());
+            let (link, entry_ptr) = Cid::try_decode_from(p)?;
+            // the canonical entry order of the map is the ascending
+            // link order: the wire carries the entries in the order
+            // the map iterates, so a link at or below the link before
+            // it rejects with the order rejection
+            if let Some(previous) = &previous
+                && &link <= previous
+            {
+                return Err(LogError::UnorderedLinks.into());
             }
-            p = ptr;
+            previous = Some(link.clone());
+            // the framed form of the entry: the complete decode of one
+            // entry frame, whose remainder carries the next entry
+            let (entry, entry_ptr) = crate::serde::multiformats::entry::parse(entry_ptr)?;
+            entries.insert(link, entry);
+            p = entry_ptr;
         }
         (entries, p)
     };
-    Ok((
-        crate::log::Log {
-            version,
-            vlad,
-            foot,
-            head,
-            entries,
-            consumed_one_time: Vec::new(),
-        },
-        ptr,
-    ))
+    let mut decoded = crate::log::Log {
+        version,
+        vlad,
+        foot,
+        head,
+        entries,
+        consumed_one_time: Vec::new(),
+        verified_chain: None,
+    };
+    decoded.rebuild_one_time_record()?;
+    Ok((decoded, ptr))
 }

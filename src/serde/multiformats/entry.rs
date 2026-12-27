@@ -24,6 +24,36 @@ use multi_trait::{EncodeIntoBuffer, Null as _, TryDecodeFrom};
 use multi_util::Varbytes;
 use multi_vlad::Vlad;
 use std::collections::BTreeMap;
+use unsigned_varint::decode::Error as VarintError;
+
+/// the canonical naming of the varuint rejection of one entry-frame read
+///
+/// The frame reads its fields and its counts through the checked
+/// varuint form, whose non-minimal form carries the bytes the canonical
+/// encoding would not write: the read names the canonical rejection of
+/// the entry instead of the generic wrap error, so the over-long count
+/// form rejects at the entry frame.
+///
+/// # Errors
+///
+/// Reports [`EntryError::NonCanonicalEncoding`] for the non-minimal
+/// form of a varuint read, and the wrap error of every other read
+/// failure.
+fn canonical_varint(error: multi_trait::Error) -> Error {
+    match error {
+        #[cfg(feature = "std")]
+        multi_trait::Error::UnsignedVarintDecode {
+            source: VarintError::NotMinimal,
+        } => EntryError::NonCanonicalEncoding.into(),
+        #[cfg(not(feature = "std"))]
+        multi_trait::Error::UnsignedVarintDecode { ref message }
+            if message.contains("not minimal") =>
+        {
+            EntryError::NonCanonicalEncoding.into()
+        }
+        other => other.into(),
+    }
+}
 
 /// the complete canonical wire of the entry: the body fields, and then
 /// the proofs, in ascending name order
@@ -95,14 +125,17 @@ pub fn encode_body_into(entry: &Entry, out: &mut Vec<u8>) {
 /// rejections of the wire.
 pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     // decode the sigil
-    let (sigil, ptr) = Codec::try_decode_from(bytes)?;
+    let (sigil, ptr) = Codec::try_decode_from(bytes).map_err(|error| match error {
+        multi_codec::Error::Multitrait(why) => canonical_varint(why),
+        other => other.into(),
+    })?;
     if sigil != crate::entry::SIGIL {
         return Err(EntryError::MissingSigil.into());
     }
     // decode the version: the wire of an earlier version carries a
     // different lock section, so every version outside the current
     // one rejects closed
-    let (version_raw, ptr) = u64::try_decode_from(ptr)?;
+    let (version_raw, ptr) = u64::try_decode_from(ptr).map_err(canonical_varint)?;
     let version = Version::new(version_raw);
     if !version.is_supported() {
         return Err(EntryError::InvalidVersion(version_raw as usize).into());
@@ -115,10 +148,10 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     let (lipmaa, ptr) = Cid::try_decode_from(ptr)?;
     crate::entry::check_link(&lipmaa)?;
     // decode the seqno
-    let (seqno, ptr) = u64::try_decode_from(ptr)?;
+    let (seqno, ptr) = u64::try_decode_from(ptr).map_err(canonical_varint)?;
     let seqno = SeqNo::new(seqno);
     // decode the number of ops and the ops
-    let (num_ops, rest) = u64::try_decode_from(ptr)?;
+    let (num_ops, rest) = u64::try_decode_from(ptr).map_err(canonical_varint)?;
     let num_ops = crate::entry::wire_len(num_ops, MAX_OPS_PER_ENTRY)
         .map_err(|count| EntryError::TooManyOps(count, MAX_OPS_PER_ENTRY))?;
     let mut ptr = rest;
@@ -134,7 +167,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     crate::serde::check_keys_ingest(&ops)?;
     // decode the number of lock bindings and the bindings, in
     // ascending path order
-    let (num_locks, rest) = u64::try_decode_from(ptr)?;
+    let (num_locks, rest) = u64::try_decode_from(ptr).map_err(canonical_varint)?;
     let num_locks = crate::entry::wire_len(num_locks, MAX_LOCKS_PER_ENTRY)
         .map_err(|count| EntryError::TooManyLocks(count, MAX_LOCKS_PER_ENTRY))?;
     let mut ptr = rest;
@@ -158,7 +191,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     }
     // decode the number of proofs and the proofs, in ascending name
     // order
-    let (num_proofs, rest) = u64::try_decode_from(ptr)?;
+    let (num_proofs, rest) = u64::try_decode_from(ptr).map_err(canonical_varint)?;
     let num_proofs = crate::entry::wire_len(num_proofs, crate::limits::MAX_PROOFS_PER_ENTRY)
         .map_err(|count| EntryError::TooManyProofs(count, crate::limits::MAX_PROOFS_PER_ENTRY))?;
     let mut ptr = rest;
@@ -210,8 +243,8 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     // multisig. The genesis entry runs the entry proof through the
     // signature check of its genesis lock, so the value at the entry
     // name decodes as a multisig. Every other entry keeps the proof
-    // form the op that reads it consumes: a raw preimage proof, a
-    // sealed decapsulation proof, and the MPCitH forms stay untyped,
+    // form the op that reads it consumes: a raw preimage proof and a
+    // sealed decapsulation proof stay untyped,
     // because the ops that read them consume those forms, and a
     // non-genesis entry proof rejects at the replay's signature check.
     if seqno == SeqNo::FIRST
@@ -231,5 +264,13 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
         entry.insert_proof(name, proof_bytes);
     }
     let entry = entry.seal()?;
+    // the decoded entry holds the wire to its canonical form: the
+    // span the parse consumed re-encodes to exactly its bytes, so the
+    // forms of one entry the counts and the fields carry outside the
+    // canonical rule reject with the canonical rejection
+    let consumed = bytes.len() - ptr.len();
+    if entry.encode_canonical().as_slice() != &bytes[..consumed] {
+        return Err(EntryError::NonCanonicalEncoding.into());
+    }
     Ok((entry, ptr))
 }

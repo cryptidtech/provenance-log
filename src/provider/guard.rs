@@ -17,13 +17,20 @@
 //! Both rules apply per key bytes: two signatures over two Multikey
 //! encodings of one key hold one shared consumption record.
 //!
-//! A failed verification rolls its tentatively recorded leaf back, so the
-//! ledger only holds leaves a check backed. The rollback restores exactly
-//! the removed index: entries the key earned before it stay, and an
-//! emptied key drops out of the ledger entirely. The stateless codecs
+//! The ledger holds the run's own consumption alone, beside the record
+//! the run shares: the record the replay hands every run of a pass by
+//! reference count, whose positions the run rejects like its own and
+//! whose bytes it holds none of.
+//!
+//! The record rides the verify of the stateful signature: the ledger
+//! takes the leaf the check named only after its verification passed,
+//! so a failed verify leaves no position behind, and the ledger only
+//! holds leaves a verified signature consumed. The stateless codecs
 //! never touch the ledger.
 
+use crate::pairs::OneTimePairs;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// the rejection a one-time leaf consumption earns from the ledger
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -40,40 +47,72 @@ pub enum LeafViolation {
 
 /// the one-time consumption ledger of one run
 ///
-/// The ledger maps the per-key leaf sets the run consumed. The record
-/// precedes the cryptographic verify of a stateful signature, and a
-/// failed verify rolls the unbacked entry back, so the ledger carries
-/// only entries a backed signature consumed.
+/// The ledger maps the per-key leaf sets the run consumed, over the
+/// shared record the run reads: the map holds the positions the run
+/// backs itself, and the shared record holds the positions the replay
+/// threads across the entries and the runs of one entry, whose
+/// positions the run rejects like its own. The record follows the
+/// cryptographic verify of a stateful signature, so the ledger carries
+/// only entries a verified signature consumed.
 #[derive(Debug, Default)]
 pub struct SignStateGuard {
     /// per key bytes: the ascending set of leaf indexes the run backed
     /// for that key, so the highest backed index is the last element
     consumed: BTreeMap<Vec<u8>, BTreeSet<u64>>,
+
+    /// the shared one-time record the run reads, whose positions the
+    /// run rejects beside its own and holds none of
+    seed: Arc<OneTimePairs>,
 }
 
 impl SignStateGuard {
-    /// an empty ledger
+    /// an empty ledger over an empty shared record
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             consumed: BTreeMap::new(),
+            seed: Arc::new(OneTimePairs::new()),
+        }
+    }
+
+    /// share the record the run reads
+    ///
+    /// The record joins the run by shared ownership: the run rejects a
+    /// leaf position the record carries the way it rejects a position
+    /// it backs itself, and the run's own ledger holds none of the
+    /// record's positions.
+    pub(crate) fn with_seed(&mut self, seed: Arc<OneTimePairs>) {
+        self.seed = seed;
+    }
+
+    /// record the leaf positions the entry's earlier runs consumed
+    ///
+    /// The carried positions join the run's own ledger, so the run
+    /// rejects a leaf position an earlier run of the entry consumed,
+    /// exactly like a position the run backs itself.
+    pub(crate) fn with_carry(&mut self, carry: &OneTimePairs) {
+        for (key, positions) in carry.pairs() {
+            self.consumed
+                .entry(key.to_vec())
+                .or_default()
+                .extend(positions.iter().copied());
         }
     }
 
     /// record a leaf consumption for one key's bytes
     ///
-    /// The ledger records the leaf index a signature consumed against the
-    /// key the signature speaks for. One record per key is the
-    /// reuse-rejection duty of the run: a second signature of the same
-    /// stateful handle inside one run rejects here before any
-    /// cryptographic work rides on the reused state.
+    /// The ledger records the leaf index a verified signature consumed
+    /// under the public key bytes the signature speaks for. One record
+    /// per key is the reuse-rejection duty of the run: a second verified
+    /// signature of the same stateful handle inside one run rejects
+    /// here.
     ///
     /// # Errors
     ///
-    /// Reports [`LeafViolation::Reuse`] when the ledger already recorded
-    /// the index for the key, and [`LeafViolation::Regression`] when the
-    /// index is not above the highest index recorded for the key. A
-    /// rejected leaf is not recorded.
+    /// Reports [`LeafViolation::Reuse`] when the ledger or the shared
+    /// record already carries the index for the key, and
+    /// [`LeafViolation::Regression`] when the index is not above the
+    /// highest index either carries. A rejected leaf is not recorded.
     pub(crate) fn record_leaf(&mut self, key: &[u8], leaf: u64) -> Result<(), LeafViolation> {
         let consumed = self.consumed.entry(key.to_vec()).or_default();
         if consumed.contains(&leaf) {
@@ -86,23 +125,22 @@ impl SignStateGuard {
         {
             return Err(LeafViolation::Regression(leaf));
         }
+        // the shared record the run reads beside its own ledger: the
+        // same two rules run over the record's positions, so a leaf
+        // position the pass seed carries rejects the way the run's own
+        // positions reject
+        let spent = self.seed.positions(key);
+        if spent.is_some_and(|spent| spent.contains(&leaf)) {
+            return Err(LeafViolation::Reuse(leaf));
+        }
+        if spent
+            .and_then(|spent| spent.iter().next_back())
+            .is_some_and(|&highest| leaf < highest)
+        {
+            return Err(LeafViolation::Regression(leaf));
+        }
         consumed.insert(leaf);
         Ok(())
-    }
-
-    /// roll a tentatively recorded leaf consumption back
-    ///
-    /// A failed verification leaves the tentatively recorded index backed
-    /// by nothing, so the entry drops out again. Removing the index
-    /// leaves the key's remaining entries untouched, and an emptied key
-    /// drops out of the ledger entirely.
-    pub(crate) fn rollback_leaf(&mut self, key: &[u8], leaf: u64) {
-        if let Some(consumed) = self.consumed.get_mut(key) {
-            consumed.remove(&leaf);
-            if consumed.is_empty() {
-                self.consumed.remove(key);
-            }
-        }
     }
 
     /// whether the key's bytes already carry a consumed leaf position
@@ -115,25 +153,27 @@ impl SignStateGuard {
         self.consumed
             .get(key)
             .is_some_and(|consumed| consumed.contains(&leaf))
+            || self
+                .seed
+                .positions(key)
+                .is_some_and(|spent| spent.contains(&leaf))
     }
 
     /// the consumed leaf sets of the run, one ascending set per public
     /// key bytes, in ascending key order
+    ///
+    /// The sets carry the positions the run backs itself: the carry the
+    /// run was built with and the leaves the run's checks and signs
+    /// consumed. The shared record the run reads beside them stays out.
     #[must_use]
     pub fn consumed(&self) -> &BTreeMap<Vec<u8>, BTreeSet<u64>> {
         &self.consumed
     }
 
-    /// seed the ledger with one persisted leaf set of one key's bytes
-    ///
-    /// The seeded positions join the key's consumed set, so the run
-    /// rejects a signature whose leaf the record already carries. The
-    /// seed never removes a position.
-    pub(crate) fn seed_leaf_set(&mut self, key: &[u8], positions: &BTreeSet<u64>) {
-        self.consumed
-            .entry(key.to_vec())
-            .or_default()
-            .extend(positions.iter().copied());
+    /// the shared record the run reads
+    #[must_use]
+    pub(crate) fn seed(&self) -> &OneTimePairs {
+        &self.seed
     }
 }
 
@@ -186,36 +226,6 @@ mod tests {
         assert!(ledger.leaf_is_used(KEY, 4));
     }
 
-    /// a rollback restores exactly the removed leaf: earlier entries
-    /// stay, and an emptied key drops out of the ledger entirely
-    #[test]
-    fn test_rollback_leaf_restores_the_removed_entry() {
-        let mut ledger = SignStateGuard::new();
-        ledger.record_leaf(KEY, 0).unwrap();
-        ledger.record_leaf(KEY, 3).unwrap();
-        ledger.rollback_leaf(KEY, 3);
-        assert!(ledger.leaf_is_used(KEY, 0));
-        assert!(!ledger.leaf_is_used(KEY, 3));
-        // after the rollback the former highest leaf records again
-        ledger.record_leaf(KEY, 3).unwrap();
-        assert!(ledger.leaf_is_used(KEY, 3));
-        // the last entry of a key rolls the whole key out of the ledger
-        ledger.rollback_leaf(KEY, 0);
-        ledger.rollback_leaf(KEY, 3);
-        assert!(!ledger.consumed().contains_key(KEY));
-    }
-
-    /// a rollback of an absent key or leaf changes nothing
-    #[test]
-    fn test_rollback_leaf_of_absent_entry_is_a_no_op() {
-        let mut ledger = SignStateGuard::new();
-        ledger.rollback_leaf(KEY, 0);
-        assert!(ledger.consumed().is_empty());
-        ledger.record_leaf(KEY, 0).unwrap();
-        ledger.rollback_leaf(KEY, 9);
-        assert!(ledger.leaf_is_used(KEY, 0));
-    }
-
     /// two keys hold independent consumption records
     #[test]
     fn test_records_isolate_per_key() {
@@ -224,8 +234,66 @@ mod tests {
         ledger.record_leaf(OTHER_KEY, 5).unwrap();
         assert!(ledger.leaf_is_used(KEY, 5));
         assert!(ledger.leaf_is_used(OTHER_KEY, 5));
-        ledger.rollback_leaf(OTHER_KEY, 5);
+        assert!(!ledger.leaf_is_used(KEY, 6));
+        assert!(!ledger.leaf_is_used(OTHER_KEY, 6));
+    }
+
+    /// a shared record the run was seeded over rejects like the run's
+    /// own ledger: its positions reject as reuse, the positions below
+    /// its highest reject as regression, and its positions stay out of
+    /// the sets the run backs itself
+    #[test]
+    fn test_seed_positions_reject_like_the_run_s_own() {
+        let mut ledger = SignStateGuard::new();
+        let mut seed = OneTimePairs::new();
+        seed.insert(KEY, 3);
+        seed.insert(KEY, 5);
+        ledger.with_seed(Arc::new(seed));
+        // the seed's positions reject as reuse
+        assert_eq!(ledger.record_leaf(KEY, 5), Err(LeafViolation::Reuse(5)));
+        // the positions below the seed's highest reject as regression
+        assert_eq!(
+            ledger.record_leaf(KEY, 4),
+            Err(LeafViolation::Regression(4))
+        );
+        // the leaf above the seed's highest backs fine, and the run's
+        // own ledger carries it alone
+        ledger.record_leaf(KEY, 7).unwrap();
+        assert_eq!(ledger.consumed().get(KEY).map(BTreeSet::len), Some(1));
         assert!(ledger.leaf_is_used(KEY, 5));
+        assert!(ledger.leaf_is_used(KEY, 7));
+        // a seed position stays out of the run's own ledger
+        assert!(
+            !ledger
+                .consumed()
+                .get(KEY)
+                .is_some_and(|set| set.contains(&5))
+        );
+        // another key's record reads beside the first key's
         assert!(!ledger.leaf_is_used(OTHER_KEY, 5));
+    }
+
+    /// the leaf positions an earlier run of the entry consumed ride the
+    /// run's own ledger: the run rejects them like its own, and their
+    /// leaf rules bind the run beside the shared record's
+    #[test]
+    fn test_carry_positions_reject_like_the_run_s_own() {
+        let mut ledger = SignStateGuard::new();
+        let mut carry = OneTimePairs::new();
+        carry.insert(KEY, 2);
+        carry.insert(OTHER_KEY, 0);
+        ledger.with_carry(&carry);
+        // the carried position rejects as reuse for its own key
+        assert_eq!(ledger.record_leaf(KEY, 2), Err(LeafViolation::Reuse(2)));
+        // the carried highest binds the regression below it
+        assert_eq!(
+            ledger.record_leaf(KEY, 1),
+            Err(LeafViolation::Regression(1))
+        );
+        // a leaf above the carried highest backs fine
+        ledger.record_leaf(KEY, 4).unwrap();
+        assert!(ledger.leaf_is_used(KEY, 4));
+        assert!(ledger.leaf_is_used(OTHER_KEY, 0));
+        assert!(!ledger.leaf_is_used(OTHER_KEY, 2));
     }
 }

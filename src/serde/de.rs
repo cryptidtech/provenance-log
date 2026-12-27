@@ -570,14 +570,19 @@ impl<'de> Visitor<'de> for LogVisitor {
                 ));
             }
         }
-        Ok(Log {
+        let mut rebuilt = Log {
             version,
             vlad,
             foot,
             head,
             entries,
             consumed_one_time: Vec::new(),
-        })
+            verified_chain: None,
+        };
+        rebuilt
+            .rebuild_one_time_record()
+            .map_err(|why| Error::custom(why.to_string()))?;
+        Ok(rebuilt)
     }
 }
 

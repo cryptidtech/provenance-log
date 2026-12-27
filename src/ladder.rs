@@ -29,10 +29,11 @@
 //!
 //! A competitor cannot use the proof of another competitor: each proof
 //! absorbs the entry it authorizes, so it verifies only for one entry.
-//! Two competitors with the same body and the same proofs are the same
-//! entry, and the rungs that fall through on every field keep that
-//! competitor in the position the call gave it, so the first candidate
-//! wins the full tie.
+//! Competitors whose rungs fall through on every field are
+//! indistinguishable to the ladder, and the ladder drops them all as
+//! equivocation: a full tie names no winner the rule can order, so
+//! [`crate::ladder::select_winner`] reports the
+//! [`LadderError::Equivocation`] every candidate carries to the caller.
 //!
 //! A leaf reuse never reaches a rung: the entry verification rejects a
 //! reused one-time position, and [`crate::ladder::select_winner`]
@@ -86,6 +87,10 @@ impl Candidate {
         state_position: Option<u64>,
     ) -> Result<Self, LadderError> {
         crate::serde::decode_multikey(key).map_err(|_| LadderError::NotMultikey)?;
+        // the ladder keeps the declared bytes of the detail, whose
+        // strict ingest pins them to the canonical re-encoding of the
+        // key, so the positions of the run ride the bytes the check
+        // named
         Ok(Self {
             check_count,
             scheme_class,
@@ -152,6 +157,24 @@ pub enum LadderError {
     /// form one multiformats `Multikey` frame carries.
     #[error("the candidate declares key material that decodes to no multikey")]
     NotMultikey,
+
+    /// every competitor of the position outranks and falls through on
+    /// every rung, so the list names no winner the rules can order
+    ///
+    /// A full tie is one entry proposed under more than one proof set,
+    /// and every candidate drops. The position is the bare rung tie's
+    /// `None`: the caller that knows the contested sequence number
+    /// enriches the report. The pairs are one `(key, position)` pair
+    /// per surviving candidate, their one-time state as the pass
+    /// detail carries it.
+    #[error("every competitor of the position falls through on every rung")]
+    Equivocation {
+        /// the contested sequence number, when the caller carries one
+        position: Option<u64>,
+        /// one pair per surviving candidate, its declared key and
+        /// one-time position
+        pairs: Vec<(Vec<u8>, u64)>,
+    },
 }
 
 /// resolve the winner of a set of fully valid competitors
@@ -161,11 +184,19 @@ pub enum LadderError {
 /// against the committed record of the log first, and a competitor whose
 /// position the record already carries rejects the whole call.
 ///
+/// The rungs can leave more than one candidate standing: a full tie
+/// across every rung is one entry proposed under more than one proof
+/// set, and every candidate of the tie drops. The call reports the
+/// [`LadderError::Equivocation`] of the surviving candidates instead of
+/// naming the first candidate in call order the winner, so the result
+/// never depends on the call order.
+///
 /// # Errors
 ///
-/// Reports [`LadderError::NoCompetitor`] for an empty list, and
+/// Reports [`LadderError::NoCompetitor`] for an empty list,
 /// [`LadderError::LeafReuse`] for a competitor whose one-time leaf
-/// position the record already holds.
+/// position the record already holds, and
+/// [`LadderError::Equivocation`] for a full tie.
 pub fn select_winner(
     candidates: &[Candidate],
     record: &OneTimePairs,
@@ -182,13 +213,31 @@ pub fn select_winner(
             return Err(LadderError::LeafReuse { index, position });
         }
     }
-    Ok(ladder(
-        candidates.iter().enumerate().collect::<Vec<_>>().as_slice(),
-    ))
+    let survivors = ladder(candidates.iter().enumerate().collect::<Vec<_>>().as_slice());
+    if survivors.len() > 1 {
+        // every rung fell through: the list is one entry offered under
+        // more than one proof set, and no candidate named itself the
+        // winner the rules can order
+        let pairs = survivors
+            .iter()
+            .filter_map(|index| {
+                let candidate = &candidates[*index];
+                candidate
+                    .state_position
+                    .map(|position| (candidate.declared_key.clone(), position))
+            })
+            .collect();
+        return Err(LadderError::Equivocation {
+            position: None,
+            pairs,
+        });
+    }
+    Ok(survivors[0])
 }
 
-/// the index of the candidate that no later candidate outranks
-fn ladder(candidates: &[(usize, &Candidate)]) -> usize {
+/// the indices of the candidates that no later candidate outranks, in
+/// call order
+fn ladder(candidates: &[(usize, &Candidate)]) -> Vec<usize> {
     // rung 1: the lowest check count wins
     let lowest_count = candidates
         .iter()
@@ -229,9 +278,9 @@ fn ladder(candidates: &[(usize, &Candidate)]) -> usize {
             candidates[*index].1.state_position.unwrap_or(u64::MIN) == highest_position
         });
     }
-    // every rung that falls through keeps the call order, so the first
-    // candidate of the surviving field wins the full tie
-    field.first().copied().unwrap_or(usize::MAX)
+    // every rung that falls through keeps the call order, so the full
+    // tie keeps the surviving field whole for the equivocation report
+    field
 }
 
 #[cfg(test)]
@@ -305,13 +354,65 @@ mod tests {
     }
 
     #[test]
-    fn test_the_first_candidate_wins_the_full_tie() {
+    fn test_a_full_tie_drops_every_candidate() {
         let record = crate::pairs::OneTimePairs::new();
         let candidates = [
             candidate(1, SchemeClass::SingleSigner, 3, Some(4)),
             candidate(1, SchemeClass::SingleSigner, 3, Some(4)),
         ];
-        assert_eq!(select_winner(&candidates, &record).unwrap(), 0);
+        // the rungs leave both candidates standing, so neither wins and
+        // the report names the equivocation of the shared one-time leaf
+        let why = select_winner(&candidates, &record).expect_err("the full tie names no winner");
+        assert!(
+            matches!(
+                &why,
+                LadderError::Equivocation {
+                    position: None,
+                    pairs,
+                } if pairs.len() == 2
+                    && pairs.iter().all(|(key, position)| *key == [3u8; 8][..] && *position == 4)
+            ),
+            "the full tie reports the equivocation: {why:?}"
+        );
+    }
+
+    #[test]
+    fn test_the_full_tie_report_keeps_the_call_order() {
+        let record = crate::pairs::OneTimePairs::new();
+        // the same tie offered in the reverse call order reports the
+        // same pairs in the survivor order the call gave, and still
+        // names no winner
+        let first = [
+            candidate(1, SchemeClass::SingleSigner, 3, Some(4)),
+            candidate(1, SchemeClass::SingleSigner, 3, Some(4)),
+        ];
+        let mut second = first.clone();
+        second.reverse();
+        for candidates in [&first, &second] {
+            let why = select_winner(candidates, &record)
+                .expect_err("the full tie names no winner either way");
+            assert!(
+                matches!(why, LadderError::Equivocation { position: None, .. }),
+                "the tie never names a winner: {why:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_the_call_order_never_decides_a_plain_ranking() {
+        let record = crate::pairs::OneTimePairs::new();
+        // a resolved ranking must hold in both call orders
+        let mut candidates = [
+            candidate(1, SchemeClass::SingleSigner, 9, None),
+            candidate(1, SchemeClass::SingleSigner, 3, None),
+        ];
+        for order in [0, 1] {
+            if order == 1 {
+                candidates.reverse();
+            }
+            let winner = select_winner(&candidates, &record).expect("a ranking resolves");
+            assert_eq!(candidates[winner].declared_key, vec![3u8; 8]);
+        }
     }
 
     #[test]

@@ -104,11 +104,10 @@ fn test_the_purpose_and_family_round_trip_postcard() {
         let decoded: Purpose = postcard::from_bytes(&bytes).expect("the purpose deserializes");
         assert_eq!(decoded, purpose);
     }
-    for family in [Family::Signature, Family::Mpcith] {
-        let bytes = postcard::to_allocvec(&family).expect("the family serializes");
-        let decoded: Family = postcard::from_bytes(&bytes).expect("the family deserializes");
-        assert_eq!(decoded, family);
-    }
+    let family = Family::Signature;
+    let bytes = postcard::to_allocvec(&family).expect("the family serializes");
+    let decoded: Family = postcard::from_bytes(&bytes).expect("the family deserializes");
+    assert_eq!(decoded, family);
 }
 
 #[test]

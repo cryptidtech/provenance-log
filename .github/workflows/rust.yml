@@ -7,6 +7,10 @@ on:
     branches: ["master"]
   workflow_dispatch:
 
+# XC-02: least privilege.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -14,12 +18,13 @@ jobs:
   msrv:
     name: Verify MSRV (1.99.1)
     runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Install Rust Toolchain (1.99.1)
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c
 
       - name: Check
         run: cargo check --all-features
@@ -35,13 +40,14 @@ jobs:
             rust: stable
             run-tests: true
     runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Install Rust Toolchain
         if: matrix.run-tests
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           components: rustfmt, clippy
 
@@ -62,6 +68,13 @@ jobs:
         # `pqc` profile: the suites gated behind fips, compat, and
         # slow-tests stay outside the jobs' budgets. Code Lint above
         # keeps --all-features, so the gated code stays lint-checked.
+        # The fork-equivocation suite runs under the default build since
+        # its fixtures mint the build's own provider rows. The
+        # fork-resolution suite keeps its `not(pqc)` gates: its leaf
+        # ladder rides depth-three trees, whose keys the `pqc` profile's
+        # VLAD gate refuses to mint, so the suite runs under the per-set
+        # jobs whose ladders carry the 256-bit rows. The per-set jobs
+        # cover the sets the defaults leave out.
         run: |
           cargo +${{ matrix.rust }} test --verbose --target ${{ matrix.target }}
 
@@ -79,12 +92,13 @@ jobs:
             rust: stable
             run-tests: true
     runs-on: [self-hosted, macos, arm64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           targets: ${{ matrix.target }}
           components: rustfmt, clippy
@@ -113,12 +127,13 @@ jobs:
     needs: msrv
     name: Test classic
     runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
 
       - name: Run tests
         # The classic set drops the default `pqc` profile: the provider
@@ -132,12 +147,13 @@ jobs:
     needs: msrv
     name: Test fips
     runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
 
       - name: Run tests
         # The fips build switches the transcript and address digests to
@@ -150,12 +166,13 @@ jobs:
     needs: msrv
     name: Test classic fips
     runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
 
       - name: Run tests
         # The classic fips set drops the default `pqc` profile and
@@ -164,16 +181,36 @@ jobs:
         # codec expectations per feature set.
         run: cargo test --no-default-features --features std,serde,multiformats,fips
 
+  compat:
+    needs: msrv
+    name: Test compat
+    runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+
+      - name: Run tests
+        # The compat build adds the compat codec rows over the default
+        # profile: the rows leave no trace while the `pqc` profile is
+        # on, and the suites bind their codec expectations per feature
+        # set, so the build runs the whole test tree on its own.
+        run: cargo test --features compat
+
   audit:
     needs: [build_linux, build_macos]
     name: Security Audit
     runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
 
       - name: Install cargo-audit
         run: command -v cargo-audit >/dev/null 2>&1 || cargo install cargo-audit

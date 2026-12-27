@@ -225,7 +225,7 @@ fn seed_log(log: &mut Log, factory: &FixtureProviders) {
         let report = record.expect("the clean fixture log verifies");
         consumed.merge(&report.consumed);
     }
-    log.consumed_one_time = consumed.export();
+    log.consumed_one_time = consumed.export().expect("the consumed record exports");
 }
 
 /// the first rejection of one verify walk over the fixture factory
@@ -246,6 +246,141 @@ fn expect_verify_reject(step: &str, rejection: Option<PlogError>) {
     assert!(
         matches!(why, PlogError::Log(LogError::VerifyFailed { .. })),
         "the {step} names the verify failure of the replay: {why:?}"
+    );
+}
+
+/// a failed verify records no leaf of the run
+///
+/// Two entries whose stateful checks speak for the same leaf state of
+/// the standing ride one replay: the first check verifies and consumes
+/// the leaf, and the second re-signs the leaf with a tampered wire.
+/// The check of the tampered sibling verifies first, and its verify
+/// failure ends the run without a success, so the failed verify leaves
+/// no consumption behind: the record of the run carries only the
+/// leaves a verified signature consumed.
+#[test]
+fn a_failed_verify_records_no_leaf_of_the_run() {
+    let (factory, vlad, log, committed, bindings) = genesis_site();
+    let primary_public = public_bytes(&standing_ring()[0]);
+    let ops = vec![value_op("/notes/hello", Value::Str(String::from("hello")))];
+    // the sound sibling: its entry-authorization check consumes the
+    // leaf state the standing ring holds, inside the run itself
+    let sound = appended_entry(
+        &log,
+        &vlad,
+        &committed,
+        &bindings,
+        &primary_public,
+        &FixtureProvider::new(standing_ring()),
+        &ops,
+    );
+    // the staged log carries the sound sibling without the record
+    // commitment, so the pair rides one replay whose seed is empty
+    let foot = log.entries[&log.foot].clone();
+    let staged = LogBuilder::new()
+        .with_vlad(&vlad)
+        .with_head(sound.address())
+        .append_entry(&foot)
+        .append_entry(&sound)
+        .try_build()
+        .expect("the staged log builds");
+    // the state after the sound sibling: the committed keys plus its op
+    let after_sound = committed;
+    // the tampered sibling: the same ring leaf state re-signed with a
+    // flipped entry signature byte
+    let tampered = appended_entry(
+        &staged,
+        &vlad,
+        &after_sound,
+        &bindings,
+        &primary_public,
+        &FixtureProvider::tampered_sign(standing_ring()),
+        &ops,
+    );
+    let staged = LogBuilder::new()
+        .with_vlad(&vlad)
+        .with_head(tampered.address())
+        .append_entry(&foot)
+        .append_entry(&sound)
+        .append_entry(&tampered)
+        .try_build()
+        .expect("the staged pair builds");
+
+    let why = first_error(&staged, &factory).expect("the tampered sibling rejects");
+    let PlogError::Log(LogError::VerifyFailed { msg, seqno, .. }) = &why else {
+        panic!("the tampered sibling names the verify failure of the replay: {why:?}");
+    };
+    assert_eq!(
+        msg.as_str(),
+        "the entry-authorization run ended without a success",
+        "the failed verify of the shared leaf ends the run: {why:?}",
+    );
+    assert_eq!(
+        *seqno,
+        Some(tampered.seqno().as_u64()),
+        "the rejection names the tampered sibling",
+    );
+}
+
+/// the fork competition and the replace call ride the caller's
+/// factory: the candidate runs the factory's provider answers
+#[test]
+fn the_fork_paths_ride_the_fixture_factory() {
+    let (factory, vlad, mut log, committed, bindings) = genesis_site();
+    let primary_public = public_bytes(&standing_ring()[0]);
+    let ops = vec![value_op("/notes/hello", Value::Str(String::from("hello")))];
+    let clean = appended_entry(
+        &log,
+        &vlad,
+        &committed,
+        &bindings,
+        &primary_public,
+        &FixtureProvider::new(standing_ring()),
+        &ops,
+    );
+    let tampered = appended_entry(
+        &log,
+        &vlad,
+        &committed,
+        &bindings,
+        &primary_public,
+        &FixtureProvider::tampered_sign(standing_ring()),
+        &ops,
+    );
+    seed_log(&mut log, &factory);
+    // the tampered competition rejects over the factory: the
+    // candidate's runs ride the factory's provider, whose check the
+    // tampered entry signature fails
+    let rejected = log.resolve_fork_with(std::slice::from_ref(&tampered), &factory);
+    assert!(
+        matches!(
+            &rejected,
+            Err(PlogError::Log(LogError::ForkUnresolvable { .. }))
+        ),
+        "the tampered candidate rejects over the factory: {rejected:?}",
+    );
+    // the clean competition names the sole candidate over the factory
+    let winner = log.resolve_fork_with(std::slice::from_ref(&clean), &factory);
+    assert_eq!(
+        winner.expect("the clean candidate resolves over the factory"),
+        0,
+    );
+    // the clean candidate appends over the factory, and the replace
+    // call over the factory rejects the tampered competitor
+    log.try_append_with(&clean, &factory)
+        .expect("the clean candidate rides the factory");
+    let head = log.head.clone();
+    let entries_before = log.entries.len();
+    let replaced = log.try_replace_with(&tampered, &factory);
+    assert!(
+        matches!(&replaced, Ok(false)),
+        "the tampered competitor loses: {replaced:?}"
+    );
+    assert_eq!(log.head, head, "the head of the log stays");
+    assert_eq!(
+        log.entries.len(),
+        entries_before,
+        "the entries of the log stay",
     );
 }
 

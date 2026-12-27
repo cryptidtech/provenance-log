@@ -48,7 +48,9 @@ fn main() {
     );
     println!(
         "foot: the genesis entry address {}",
-        Base::Base16Lower.encode(foot_bytes)
+        Base::Base16Lower
+            .encode(foot_bytes)
+            .expect("base16 encoding is valid")
     );
     println!(
         "recovery tier: {} shares of the {}-of-{} split",

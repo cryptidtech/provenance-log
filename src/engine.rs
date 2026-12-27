@@ -105,11 +105,12 @@ pub enum LockInstruction {
 impl LockInstruction {
     /// The wire tags of the set, in tag order
     ///
-    /// The table holds the tag of each variant exactly one time. The
-    /// tests of the engine pin the table, so a new variant without a
-    /// table entry fails the tag-list test.
-    pub const TAGS: [u64; 25] = [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 26, 27, 29, 30,
+    /// The table holds the tag of each variant whose tag the lock wire
+    /// carries exactly one time: the MPCitH pair of the tags 18 and 19
+    /// sits outside the set, and the tests of the engine pin the table,
+    /// so a variant without a table entry fails the tag-list test.
+    pub const TAGS: [u64; 23] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 26, 27, 29, 30,
     ];
 
     /// The wire tag of the instruction
@@ -166,10 +167,9 @@ impl LockInstruction {
 }
 
 impl InstructionSet for LockInstruction {
-    /// Convert one instruction of the full table. The instructions of
-    /// the tags 21 to 25 and 28 return `None`, as does each future tag
-    /// of the table, and the MPCitH pair of the tags 18 and 19 returns
-    /// `None` in a build without the `mpcith` feature.
+    /// Convert one instruction of the full table. The MPCitH pair of
+    /// the tags 18 and 19, the instructions of the tags 21 to 25 and
+    /// 28, and each future tag of the table return `None`.
     fn from_instruction(instruction: Instruction) -> Option<Self> {
         match instruction {
             Instruction::Push(index) => Some(Self::Push(index)),
@@ -190,14 +190,6 @@ impl InstructionSet for LockInstruction {
             Instruction::CheckDetachedSignatureVerify => Some(Self::CheckDetachedSignatureVerify),
             Instruction::CheckPreimage => Some(Self::CheckPreimage),
             Instruction::CheckPreimageVerify => Some(Self::CheckPreimageVerify),
-            // the MPCitH pair of the table rides the `mpcith` feature: a
-            // build without it rejects the two tags at the set
-            // conversion, and every wire of a lock over them fails
-            // closed at its decode
-            #[cfg(feature = "mpcith")]
-            Instruction::CheckMpcith => Some(Self::CheckMpcith),
-            #[cfg(feature = "mpcith")]
-            Instruction::CheckMpcithVerify => Some(Self::CheckMpcithVerify),
             Instruction::CheckEqVerify => Some(Self::CheckEqVerify),
             Instruction::CheckThreshold(minimum, signers) => {
                 Some(Self::CheckThreshold(minimum, signers))
@@ -207,8 +199,9 @@ impl InstructionSet for LockInstruction {
             }
             Instruction::ProvePossession => Some(Self::ProvePossession),
             Instruction::CheckPossessionVerify => Some(Self::CheckPossessionVerify),
-            // the instructions of the tags 21 to 25 and 28, and each
-            // future tag of the table
+            // the MPCitH pair of the tags 18 and 19, the instructions
+            // of the tags 21 to 25 and 28, and each future tag of the
+            // table
             _ => None,
         }
     }
@@ -273,6 +266,23 @@ mod tests {
         ValueIndex,
     };
 
+    /// the MPCitH pair of the full table rejects at every build
+    ///
+    /// The engine maps no lock instruction to the two tags of the full
+    /// table, so no lock engine plays the MPCitH checks, and every wire
+    /// of a lock over them fails closed at its decode.
+    #[test]
+    fn the_mpcith_pair_of_the_table_is_cleared() {
+        assert_eq!(
+            LockInstruction::from_instruction(Instruction::CheckMpcith),
+            None
+        );
+        assert_eq!(
+            LockInstruction::from_instruction(Instruction::CheckMpcithVerify),
+            None
+        );
+    }
+
     /// builds the minimum/signer pair the test table names
     fn pair(minimum: u64, signers: u64) -> (ThresholdMinimum, ThresholdSigners) {
         ThresholdMinimum::pair(minimum, signers).expect("every test pair obeys the rule")
@@ -323,31 +333,26 @@ mod tests {
         .collect()
     }
 
-    /// the tag table of the set holds exactly the tags 0 to 19, 20, 26,
-    /// 27, 29, and 30
+    /// the tag table of the set holds exactly the tags 0 to 17, 20,
+    /// 26, 27, 29, and 30
     #[test]
     fn test_tag_table() {
         assert_eq!(
             LockInstruction::TAGS,
             [
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 26, 27,
-                29, 30
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 26, 27, 29, 30
             ]
         );
         assert_eq!(MAX_THRESHOLD_SIGNERS, 32);
     }
 
-    /// the set holds 25 tags, and each selected one keeps the tag of
+    /// the set holds 23 tags, and each selected one keeps the tag of
     /// the full table; every other tag of the table rejects, and the
-    /// MPCitH pair of the table rejects with it in a build without the
-    /// `mpcith` feature
+    /// MPCitH pair of the table rejects with it
     #[test]
     fn test_set_selection() {
         let table = full_table();
-        #[cfg(not(feature = "mpcith"))]
         let outside = [18u64, 19, 21, 22, 23, 24, 25, 28];
-        #[cfg(feature = "mpcith")]
-        let outside = [21u64, 22, 23, 24, 25, 28];
         let mut selected = Vec::new();
         for instruction in &table {
             match LockInstruction::from_instruction(*instruction) {

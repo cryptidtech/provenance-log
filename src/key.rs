@@ -95,7 +95,6 @@ impl Key {
     /// true if this path is a branch and the passed in path is achild of it
     /// treu if this path is a leaf and the passed in path is the same path
     pub fn parent_of(&self, other: &Self) -> bool {
-        //println!("\t{} is a {}", self, if self.is_leaf() { "leaf" } else { "branch" });
         if self.is_leaf() {
             self == other
         } else {
@@ -119,7 +118,6 @@ impl Key {
                 }
             }
 
-            //println!("\t{:?} {} with {:?}", other_parts, if other_parts.starts_with(&self_parts) { "starts" } else { "does not start" }, self_parts);
             other_parts.starts_with(&self_parts)
         }
     }
@@ -234,7 +232,10 @@ impl<'a> TryFrom<&'a [u8]> for Key {
     type Error = Error;
 
     fn try_from(bytes: &'a [u8]) -> Result<Self, Error> {
-        let (key, _) = Self::try_decode_from(bytes)?;
+        let (key, rest) = Self::try_decode_from(bytes)?;
+        if !rest.is_empty() {
+            return Err(KeyError::TrailingOctets(rest.len()).into());
+        }
         Ok(key)
     }
 }
@@ -266,6 +267,39 @@ impl TryFrom<String> for Key {
             return Err(KeyError::EmptyKey.into());
         }
 
+        // the doubled separator is the empty segment of the name path,
+        // whose decode would re-encode to the single form, so the
+        // decode rejects it closed: one name sits between two
+        // separators, and the branch form keeps its trailing separator
+        let mut previous_separator = false;
+        for c in s.chars() {
+            let separator = c == KEY_SEPARATOR;
+            if separator && previous_separator {
+                return Err(KeyError::EmptyPathSegment(s).into());
+            }
+            previous_separator = separator;
+        }
+
+        // the control character of the name path muddles the name the
+        // segment carries: the printable text the canonical form reads
+        // and the byte class the control carries disagree, so the
+        // parse rejects every path that carries one closed
+        for c in s.chars() {
+            if c.is_control() {
+                return Err(KeyError::ControlCharacter(s).into());
+            }
+        }
+
+        // the dot segment of the name path names the segment itself or
+        // the parent, whose resolution the state holds no name for: one
+        // name sits per segment, and the parse rejects both dot
+        // segments closed
+        for segment in s.split(KEY_SEPARATOR).skip(1) {
+            if segment == "." || segment == ".." {
+                return Err(KeyError::DotSegment(s).into());
+            }
+        }
+
         // Check path length
         if s.len() > crate::limits::MAX_KEY_PATH_LENGTH {
             return Err(KeyError::PathTooLong(s.len(), crate::limits::MAX_KEY_PATH_LENGTH).into());
@@ -277,37 +311,13 @@ impl TryFrom<String> for Key {
             return Err(KeyError::PathTooDeep(depth, crate::limits::MAX_KEY_PATH_DEPTH).into());
         }
 
-        let filtered = {
-            let mut prev = KEY_SEPARATOR;
-            let mut filtered = String::default();
-            for (i, c) in s.chars().enumerate() {
-                match i {
-                    0 => {
-                        if c != KEY_SEPARATOR {
-                            return Err(KeyError::MissingRootSeparator(s).into());
-                        }
-                        filtered.push(c);
-                    }
-                    // eliminate runs of the separator char '///' becomes '/'
-                    _ if c == KEY_SEPARATOR => {
-                        if c != prev {
-                            filtered.push(c);
-                            prev = c;
-                        }
-                    }
-                    _ => {
-                        filtered.push(c);
-                        prev = c;
-                    }
-                }
-            }
-            filtered
-        };
-        let parts = filtered
+        if !s.starts_with(KEY_SEPARATOR) {
+            return Err(KeyError::MissingRootSeparator(s).into());
+        }
+        let parts = s
             .split(KEY_SEPARATOR)
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        let s = parts.join(&KEY_SEPARATOR.to_string());
         Ok(Self { parts, s })
     }
 }
@@ -430,9 +440,11 @@ mod tests {
             Key::try_from("/foo").unwrap(),
         ];
         v.sort();
-        for k in v {
-            println!("{}", k);
-        }
+        assert_eq!(
+            v.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["/", "/bar/", "/bar/", "/foo"],
+            "the keys sort in the name order of the store"
+        );
     }
 
     #[test]

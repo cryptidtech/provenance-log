@@ -339,24 +339,54 @@ fn big_endian_sub(minuend: &[u8], subtrahend: &[u8]) -> Vec<u8> {
 
 /// the leaf index a stateful signature consumed
 ///
-/// The XMSS codecs carry the consumed leaf index as their `sig-index`
-/// attribute. The Lamport-Merkle codecs frame it as the second byte of
-/// the signature-data form `[depth, index, ...]`.
+/// The XMSS codecs carry the consumed leaf index as the four-octet
+/// big-endian header of their signature data, the form the
+/// cryptographic verify opens around, and their unauthenticated
+/// `sig-index` attribute must name it: an XMSS signature whose
+/// attribute names a leaf the data does not carry rejects instead of
+/// spending the attribute's leaf. The Lamport-Merkle codecs frame it
+/// as the second byte of the signature-data form `[depth, index, ...]`.
 ///
 /// # Errors
 ///
-/// Reports [`ProviderError::Signature`] for a stateful signature without
-/// its index: an XMSS signature without the index attribute, or a Merkle
-/// signature shorter than its framed header.
+/// Reports [`ProviderError::Signature`] for a stateful signature whose
+/// index does not read: an XMSS signature without the index attribute,
+/// with a body shorter than its framed header, or whose attribute and
+/// its bytes name different leaves, and a Merkle signature shorter
+/// than its framed header.
 pub fn stateful_leaf_index(codec: Codec, ms: &Multisig) -> Result<u64, ProviderError> {
     if matches!(
         codec,
         Codec::XmssSha210256Msig | Codec::XmssSha216256Msig | Codec::XmssSha220256Msig
     ) {
-        let index = ms.sig_index().ok_or_else(|| {
-            ProviderError::Signature("stateful signature without its leaf index".to_string())
-        })?;
-        return Ok(u64::from(index));
+        // the leaf index the signature carries is the four-octet
+        // big-endian header of the signature data, whose bytes the proof
+        // binds: the cryptographic verify opens the form around the
+        // index the bytes carry, and the ledger reads that index alone.
+        // The SigIndex attribute is an unauthenticated attribute, so the
+        // check holds it to equality with the index the bytes name: an
+        // attribute whose leaf the bytes do not name rejects instead of
+        // spending a leaf the proof never covered
+        let Some(signed) = ms.sig_index() else {
+            return Err(ProviderError::Signature(
+                "stateful signature without its leaf index".to_string(),
+            ));
+        };
+        let data = sig_data(ms)?;
+        let Some(header) = data.get(0..4) else {
+            return Err(ProviderError::Signature(
+                "xmss signature is shorter than its framed header".to_string(),
+            ));
+        };
+        let index = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        if u64::from(signed) != index {
+            return Err(ProviderError::Signature(
+                "stateful signature whose leaf index rides outside its bytes".to_string(),
+            ));
+        }
+        return Ok(index);
     }
     let data = sig_data(ms)?;
     let Some(&index) = data.get(1) else {

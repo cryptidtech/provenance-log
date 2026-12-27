@@ -124,10 +124,13 @@ pub(crate) enum RunAuthority {
     /// the lock of the binding at `/` of the governing list
     Authorization(Multiproof),
     /// the verifier-only genesis lock of the VLAD, decoded from the
-    /// VLAD's message and held to the canonical genesis table and the
-    /// VLAD signature before the run. A genesis entry runs its verifier
+    /// VLAD's message and held to the canonical genesis table, the VLAD
+    /// signature, and the leaf-0 rule of the identity commit before the
+    /// run, with the canonical handle bytes of the ephemeral identity key
+    /// the ledger seeds: the leaf the identity commit spent rides the
+    /// ledger the genesis run reads. A genesis entry runs its verifier
     /// transcript, and its binding list carries the standing lock at `/`
-    Genesis(Multiproof),
+    Genesis(Multiproof, Vec<u8>),
 }
 
 /// whether one binding path sits in the collection of one target path
@@ -179,7 +182,7 @@ pub(crate) fn key_publication(op: &Op) -> Option<&Key> {
 /// possession of the published keys, so a `Multikey` at the branch name
 /// alone can never bypass the possession proof.
 #[must_use]
-fn under_keys_path(path: &Key) -> bool {
+pub(crate) fn under_keys_path(path: &Key) -> bool {
     path.as_str().starts_with("/keys/")
 }
 
@@ -398,22 +401,28 @@ fn is_root_path(path: &Key) -> bool {
     path == &Key::default()
 }
 
-/// the binding list checks of rule 3 and rule 8
+/// the binding list checks of rule 2, rule 3, rule 4, and rule 8
 ///
-/// The canonical form of the binding list of one entry
+/// The canonical form of the binding list of one entry binds the list
+/// to the root rule and the grant rule: the list carries the binding at
+/// `/` whose lock names the `EventAuthorization` purpose and a grant,
+/// every binding of the list carries a grant, and on a genesis entry
+/// the root lock is the standing entry-authorization lock of the log,
+/// whose content address the binding must carry, because a foreign root
+/// lock would approve its own installation.
 ///
-/// The check holds the binding list to one binding per path in
-/// ascending path order: the list carries the binding at `/` whose lock
-/// names the `EventAuthorization` purpose and a grant, and on a genesis
-/// entry the root lock is the standing entry-authorization lock of the
-/// log, whose content address the binding must carry, because a foreign
-/// root lock would approve its own installation.
+/// The grant rule of the every-binding check binds the collections the
+/// binding list carries: the binding at `/` sits in every collection,
+/// so the collection check alone leaves the other bindings the grant
+/// rule never reaches, and the check holds every binding of the list to
+/// one.
 ///
 /// # Errors
 ///
 /// Reports [`ProposalError::MissingRootBinding`],
 /// [`ProposalError::RootBindingNotEventAuthorization`],
-/// [`ProposalError::RootBindingNotGrant`], and
+/// [`ProposalError::RootBindingNotGrant`],
+/// [`ProposalError::BindingNotGrant`], and
 /// [`ProposalError::RootNotEntryAuthorizationLock`].
 ///
 pub(crate) fn check_binding_list(entry: &Entry) -> Result<(), crate::Error> {
@@ -427,6 +436,14 @@ pub(crate) fn check_binding_list(entry: &Entry) -> Result<(), crate::Error> {
     }
     if !crate::lock::is_grant(lock) {
         return Err(ProposalError::RootBindingNotGrant.into());
+    }
+    for binding in entry.locks() {
+        if !crate::lock::is_grant(binding.lock()) {
+            return Err(ProposalError::BindingNotGrant {
+                path: binding.path().as_str().to_string(),
+            }
+            .into());
+        }
     }
     if entry.is_genesis() && lock != &*crate::transcripts::ENTRY_AUTHORIZATION_LOCK {
         return Err(ProposalError::RootNotEntryAuthorizationLock.into());
@@ -658,7 +675,31 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
                 why: why.to_string(),
             },
         )?;
-        RunAuthority::Genesis(genesis)
+        // the leaf-0 rule of the identity commit: the commitment rides a
+        // stateful one-time key whose two-leaf pool the ceremony spends
+        // over the container bytes and the entry proof, and the leaf the
+        // signature data carries reads as the identity commit's leaf. A
+        // re-wrapped commit whose signature rides the next leaf of the
+        // pool rejects here, ahead of any run of the entry, and the leaf
+        // the commit spent rides the ledger seed of the genesis run
+        let codec = commitment.codec();
+        if crate::provider::is_stateful_codec(codec) {
+            let leaf = crate::provider::stateful_leaf_index(codec, commitment).map_err(|why| {
+                crate::Error::from(ProposalError::VladSignatureInvalid {
+                    why: why.to_string(),
+                })
+            })?;
+            if leaf != 0 {
+                return Err(ProposalError::VladSignatureInvalid {
+                    why: format!(
+                        "the identity commit of the VLAD rides leaf {leaf}, and \
+                         the commit rides leaf 0"
+                    ),
+                }
+                .into());
+            }
+        }
+        RunAuthority::Genesis(genesis, Vec::from(&ephemeral))
     } else {
         let root = Key::default();
         let lock = governing

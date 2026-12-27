@@ -235,8 +235,21 @@ fn key_op(path: &str, wire: &[u8]) -> provenance_log::Op {
 }
 
 /// the recording verdict of the transcript provider
-#[derive(Debug, Clone, Copy)]
-struct Recorded;
+///
+/// Every check the provider answers passes, and the grant checks of the
+/// set answer with the detail of the key they spoke for: the log holds
+/// the pass of every grant check to its detail, so the verifier run of
+/// a lock whose grant check closes it carries the key the check names.
+/// The detail rides nothing the spans pin, and the recordings stay
+/// byte-identical across the builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Recorded {
+    /// the verdict of a check that names no detail
+    Plain,
+    /// the verdict of a combined or a detached check, whose detail
+    /// names the key the check spoke for
+    Signature(PassDetail),
+}
 
 impl Verdict for Recorded {
     fn passed(&self) -> bool {
@@ -246,7 +259,21 @@ impl Verdict for Recorded {
 
 impl PassDetailled for Recorded {
     fn pass_detail(&self) -> Option<&PassDetail> {
-        None
+        match self {
+            Self::Plain => None,
+            Self::Signature(detail) => Some(detail),
+        }
+    }
+}
+
+/// the detail of one signature check verdict: the key the check spoke
+/// for, the single-signer class, and no one-time leaf
+#[must_use]
+fn recorded_detail(key: &[u8]) -> PassDetail {
+    PassDetail {
+        key: key.to_vec(),
+        class: provenance_log::provider::registry::SchemeClass::SingleSigner,
+        leaf: None,
     }
 }
 
@@ -336,20 +363,20 @@ impl CryptoProvider for Recorder {
         _expected: &[u8],
         _key_handle: &[u8],
     ) -> Result<Recorded, Self::Error> {
-        Ok(Recorded)
+        Ok(Recorded::Plain)
     }
 
     fn check_combined_signature(
         &self,
         _signature: &[u8],
         expected_msg: &[u8],
-        _public_key: &[u8],
+        public_key: &[u8],
     ) -> Result<Recorded, Self::Error> {
         self.checks
             .lock()
             .expect("the record locks")
             .push(expected_msg.to_vec());
-        Ok(Recorded)
+        Ok(Recorded::Signature(recorded_detail(public_key)))
     }
 
     fn check_detached_signature(
@@ -357,21 +384,21 @@ impl CryptoProvider for Recorder {
         _context: &[u8],
         _signature: &[u8],
         msg: &[u8],
-        _public_key: &[u8],
+        public_key: &[u8],
     ) -> Result<Recorded, Self::Error> {
         self.checks
             .lock()
             .expect("the record locks")
             .push(msg.to_vec());
-        Ok(Recorded)
+        Ok(Recorded::Signature(recorded_detail(public_key)))
     }
 
     fn check_preimage(&self, _preimage: &[u8], _digest: &[u8]) -> Result<Recorded, Self::Error> {
-        Ok(Recorded)
+        Ok(Recorded::Plain)
     }
 
     fn check_mpcith(&self, _inputs: &MpcithInputs<'_>) -> Result<Recorded, Self::Error> {
-        Ok(Recorded)
+        Ok(Recorded::Plain)
     }
 
     fn prove_possession(
@@ -398,7 +425,7 @@ impl CryptoProvider for Recorder {
             .lock()
             .expect("the record locks")
             .push(message.to_vec());
-        Ok(Recorded)
+        Ok(Recorded::Plain)
     }
 }
 

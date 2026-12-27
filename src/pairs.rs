@@ -52,14 +52,31 @@ use std::collections::{BTreeMap, BTreeSet};
 /// the site's reuse rejection: a position a declared key already carries
 /// is a reuse.
 ///
+/// The record also carries the contested positions the fork rules
+/// recorded: one sequence number per contested position, with the
+/// `(key, position)` pairs two or more entries of the contest consumed
+/// alike. The contested positions are provenance the restore only adds
+/// and never removes.
+///
 /// The record parses the canonical byte form the stateful-key guard
 /// serializes: the varuint count of the keys, then per key in ascending
 /// key-byte order the varbytes key, the varuint count of the consumed
-/// positions, and the positions as ascending varuints.
+/// positions, and the positions as ascending varuints. A record that
+/// carries contested positions exports the same pairs form framed by the
+/// null tag byte: the tag, the varuint length of the pairs blob, the
+/// pairs blob, and the contested blob of the form the varuint count of
+/// positions, then per position in ascending sequence-number order the
+/// varuint seqno, the varuint count of the pairs, and per pair the
+/// varbytes key and the varuint position. A record with no contested
+/// position exports the plain guard form alone, so the guard's own
+/// readers keep their byte form.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OneTimePairs {
     /// the consumed positions, one ascending set per key material
     pairs: BTreeMap<Vec<u8>, BTreeSet<u64>>,
+    /// the contested positions the fork rules recorded, one shared-pair
+    /// set per sequence number
+    contested: BTreeMap<u64, BTreeSet<(Vec<u8>, u64)>>,
 }
 
 impl OneTimePairs {
@@ -78,6 +95,12 @@ impl OneTimePairs {
     /// or position segment is truncated, a key material or a position
     /// repeats, or the blob carries trailing bytes.
     pub fn parse(export: &[u8]) -> Result<Self, ProposalError> {
+        // the framed form of a record with contested positions: the tag
+        // byte is the null varuint, which no plain guard export with more
+        // bytes can carry, for a zero key count leaves no trailing bytes
+        if export.len() > 1 && export[0] == 0 {
+            return Self::parse_framed(export);
+        }
         let mut pairs = BTreeMap::new();
         for (key, positions) in guard_pairs(export)? {
             if pairs.contains_key(&key) {
@@ -91,7 +114,75 @@ impl OneTimePairs {
             }
             pairs.insert(key, consumed);
         }
-        Ok(Self { pairs })
+        Ok(Self {
+            pairs,
+            contested: BTreeMap::new(),
+        })
+    }
+
+    /// parse the tagged byte form of a record with contested positions
+    ///
+    /// The tag is the null byte, the varuint byte length of the pairs
+    /// blob, the pairs blob itself in the plain guard form, and the
+    /// contested blob. No byte may sit after the contested blob.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`ProposalError::ConsumedState`] when the framing does not
+    /// decode, the pairs blob does not parse in the plain guard form, a
+    /// contested entry repeats, or the blob carries trailing bytes.
+    fn parse_framed(export: &[u8]) -> Result<Self, ProposalError> {
+        let rest = export.get(1..).ok_or_else(malformed_record)?;
+        let (pairs_len, mut rest) =
+            Varuint::<u64>::try_decode_from(rest).map_err(|_| malformed_record())?;
+        let pairs_len = usize::try_from(pairs_len.to_inner()).map_err(|_| malformed_record())?;
+        let pairs_blob = rest.get(..pairs_len).ok_or_else(malformed_record)?;
+        rest = rest.get(pairs_len..).ok_or_else(malformed_record)?;
+        let mut pairs = BTreeMap::new();
+        for (key, positions) in guard_pairs(pairs_blob)? {
+            if pairs.contains_key(&key) {
+                return Err(malformed_record());
+            }
+            let mut consumed = BTreeSet::new();
+            for position in positions {
+                if !consumed.insert(position) {
+                    return Err(malformed_record());
+                }
+            }
+            pairs.insert(key, consumed);
+        }
+        let (contested_count, mut rest) =
+            Varuint::<u64>::try_decode_from(rest).map_err(|_| malformed_record())?;
+        let mut contested = BTreeMap::new();
+        for _ in 0..*contested_count {
+            let (seqno, tail) =
+                Varuint::<u64>::try_decode_from(rest).map_err(|_| malformed_record())?;
+            rest = tail;
+            let seqno = seqno.to_inner();
+            if contested.contains_key(&seqno) {
+                return Err(malformed_record());
+            }
+            let (pair_count, tail) =
+                Varuint::<u64>::try_decode_from(rest).map_err(|_| malformed_record())?;
+            rest = tail;
+            let mut shared = BTreeSet::new();
+            for _ in 0..*pair_count {
+                let (key, tail) =
+                    Varbytes::try_decode_from(rest).map_err(|_| malformed_record())?;
+                rest = tail;
+                let (position, tail) =
+                    Varuint::<u64>::try_decode_from(rest).map_err(|_| malformed_record())?;
+                rest = tail;
+                if !shared.insert((key.to_inner(), position.to_inner())) {
+                    return Err(malformed_record());
+                }
+            }
+            contested.insert(seqno, shared);
+        }
+        if !rest.is_empty() {
+            return Err(malformed_record());
+        }
+        Ok(Self { pairs, contested })
     }
 
     /// whether no key material carries a consumed position
@@ -131,36 +222,148 @@ impl OneTimePairs {
         self.pairs.entry(key.to_vec()).or_default().insert(position);
     }
 
+    /// an iterator over the consumed records, one ascending position
+    /// set per key material, in ascending key order
+    pub fn iter(&self) -> impl Iterator<Item = (&Vec<u8>, &BTreeSet<u64>)> {
+        self.pairs.iter()
+    }
+
+    /// the pairs two records hold alike, one pair per shared key
+    /// position
+    ///
+    /// A `(key, position)` pair both records carry is the leaf two
+    /// entries of one position consumed alike, and the pairs the
+    /// contests of the log name. The list ascends by key and position.
+    #[must_use]
+    pub fn shared_with(&self, other: &Self) -> Vec<(Vec<u8>, u64)> {
+        let mut shared = Vec::new();
+        for (key, positions) in &self.pairs {
+            if let Some(theirs) = other.pairs.get(key) {
+                for position in positions.intersection(theirs) {
+                    shared.push((key.clone(), *position));
+                }
+            }
+        }
+        shared
+    }
+
+    /// the canonical byte form of the record
+    ///
+    /// The export is the form [`OneTimePairs::parse`] reads back. A
+    /// record with no contested positions exports the plain guard form
+    /// alone: the varuint count of the keys, then per key in ascending
+    /// key-byte order the varbytes key, the varuint count of the consumed
+    /// positions, and the positions as ascending varuints. A record with
+    /// contested positions exports the null tag, the varuint length of
+    /// that pairs blob, the pairs blob, and the contested blob.
+    ///
+    /// # Errors
+    ///
+    /// Reports the [`crate::Error::Multiutil`] rejection when a key
+    /// material sits outside the varbytes cap the record carries.
+    pub fn export(&self) -> Result<Vec<u8>, crate::Error> {
+        let mut out = Vec::new();
+        self.pairs.len().encode_into_buffer(&mut out);
+        for (key, positions) in &self.pairs {
+            out.extend(Varbytes::try_new(key.clone())?.encode_into());
+            positions.len().encode_into_buffer(&mut out);
+            for position in positions {
+                position.encode_into_buffer(&mut out);
+            }
+        }
+        if self.contested.is_empty() {
+            return Ok(out);
+        }
+        // the tagged form: the null tag, the varuint byte length of the
+        // pairs blob, the pairs blob, and the contested blob
+        let mut framed = Vec::new();
+        framed.push(0);
+        u64::try_from(out.len())
+            .map_err(|_| malformed_record())?
+            .encode_into_buffer(&mut framed);
+        framed.extend(&out);
+        self.contested.len().encode_into_buffer(&mut framed);
+        for (seqno, shared) in &self.contested {
+            seqno.encode_into_buffer(&mut framed);
+            shared.len().encode_into_buffer(&mut framed);
+            for (key, position) in shared {
+                framed.extend(Varbytes::try_new(key.clone())?.encode_into());
+                position.encode_into_buffer(&mut framed);
+            }
+        }
+        Ok(framed)
+    }
+
+    /// record one contested position and the pairs the contest shared
+    ///
+    /// Contested state only grows: the position joins the record, and
+    /// every pair the contest shared joins position's shared set.
+    pub fn insert_contested(&mut self, seqno: u64, pairs: Vec<(Vec<u8>, u64)>) {
+        let shared = self.contested.entry(seqno).or_default();
+        for (key, position) in pairs {
+            shared.insert((key, position));
+        }
+    }
+
+    /// an iterator over the contested positions the record carries, in
+    /// ascending sequence-number order, one shared-pair set per position
+    pub fn contested(&self) -> impl Iterator<Item = (u64, &BTreeSet<(Vec<u8>, u64)>)> {
+        self.contested
+            .iter()
+            .map(|(seqno, shared)| (*seqno, shared))
+    }
+
     /// merge another record into this one
     ///
     /// Consumed state only grows: every key material and position the
-    /// other record carries joins this record's sets.
+    /// other record carries joins this record's sets, and every
+    /// contested position and pair the other record carries joins this
+    /// record's contested sets.
     pub fn merge(&mut self, other: &Self) {
         for (key, positions) in other.pairs.iter() {
             for position in positions {
                 self.insert(key, *position);
             }
         }
+        for (seqno, shared) in other.contested.iter() {
+            self.insert_contested(
+                *seqno,
+                shared
+                    .iter()
+                    .map(|(key, position)| (key.clone(), *position))
+                    .collect(),
+            );
+        }
     }
 
-    /// the canonical guard-export byte form of the record
+    /// the un-recording of one contested position
     ///
-    /// The export is the form [`OneTimePairs::parse`] reads back: the
-    /// varuint count of the keys, then per key in ascending key-byte
-    /// order the varbytes key, the varuint count of the consumed
-    /// positions, and the positions as ascending varuints.
-    #[must_use]
-    pub fn export(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        self.pairs.len().encode_into_buffer(&mut out);
-        for (key, positions) in &self.pairs {
-            out.extend(Varbytes::new(key.clone()).encode_into());
-            positions.len().encode_into_buffer(&mut out);
-            for position in positions {
-                position.encode_into_buffer(&mut out);
+    /// The contested sets of the record lose the sequence number: the
+    /// resubmission the freeze lets through replaced the position,
+    /// whose contest the commit resolves, and the record keeps its
+    /// consumed pairs.
+    pub fn un_contest(&mut self, seqno: u64) {
+        self.contested.remove(&seqno);
+    }
+
+    /// the exclusion of one record's pairs from this record
+    ///
+    /// Consumed state loses every key position the other record carries:
+    /// a pair the other record consumes leaves this record's sets, whose
+    /// emptied sets leave the record. The contested sets stay, for a
+    /// contested pair rides its recorded position and no pair exclusion
+    /// un-records it.
+    pub fn exclude(&mut self, other: &Self) {
+        for (key, positions) in other.pairs.iter() {
+            if let Some(consumed) = self.pairs.get_mut(key) {
+                for position in positions {
+                    consumed.remove(position);
+                }
+                if consumed.is_empty() {
+                    self.pairs.remove(key);
+                }
             }
         }
-        out
     }
 }
 
@@ -308,6 +511,44 @@ impl Kvp {
             }
         }
         self.undo.push(batch);
+        Ok(())
+    }
+
+    /// apply the ops of one entry, and record no undo batch
+    ///
+    /// The quiet form serves the replay pass, whose state no caller
+    /// rewinds: the batch the entry's ops would record rides no stack,
+    /// so a store whose entries the replay applies in order carries no
+    /// history, and the copies the pass makes of its state carry no
+    /// history either. The applied ops of a rejected entry restore the
+    /// pairs they replaced in the reverse order, so the store a
+    /// rejection leaves holds the pairs the entry touched before.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`KvpError`] when one op rejects, with the pairs the
+    /// entry's earlier ops applied restored.
+    pub fn apply_entry_ops_quiet(&mut self, entry: &Entry) -> Result<(), KvpError> {
+        let mut applied = Vec::new();
+        for op in entry.ops() {
+            match self.apply_one(op) {
+                Ok(undo) => applied.push(undo),
+                Err(why) => {
+                    for record in applied.into_iter().rev() {
+                        let Undo::Set(key, prior) = record;
+                        match prior {
+                            Some(value) => {
+                                self.pairs.insert(key, value);
+                            }
+                            None => {
+                                self.pairs.remove(&key);
+                            }
+                        }
+                    }
+                    return Err(why);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -474,7 +715,9 @@ mod tests {
             .iter()
             .map(|(key, positions)| (key.to_vec(), positions.clone()))
         {
-            out.extend_from_slice(&Vec::from(Varbytes::new(key_material)));
+            out.extend_from_slice(&Vec::from(
+                Varbytes::try_new(key_material).expect("the key material fits the varbytes cap"),
+            ));
             out.extend_from_slice(&Vec::from(Varuint(u64::try_from(positions.len()).unwrap())));
             positions.sort_unstable();
             for position in positions {
@@ -779,10 +1022,14 @@ mod tests {
         // a blob that declares two keys and repeats one
         let mut duplicate_key = Vec::new();
         duplicate_key.extend_from_slice(&Vec::from(Varuint(2u64)));
-        duplicate_key.extend_from_slice(&Vec::from(Varbytes::new([7u8; 4].to_vec())));
+        duplicate_key.extend_from_slice(&Vec::from(
+            Varbytes::try_new([7u8; 4].to_vec()).expect("the filler fits"),
+        ));
         duplicate_key.extend_from_slice(&Vec::from(Varuint(1u64)));
         duplicate_key.extend_from_slice(&Vec::from(Varuint(0u64)));
-        duplicate_key.extend_from_slice(&Vec::from(Varbytes::new([7u8; 4].to_vec())));
+        duplicate_key.extend_from_slice(&Vec::from(
+            Varbytes::try_new([7u8; 4].to_vec()).expect("the filler fits"),
+        ));
         duplicate_key.extend_from_slice(&Vec::from(Varuint(1u64)));
         duplicate_key.extend_from_slice(&Vec::from(Varuint(1u64)));
         assert!(OneTimePairs::parse(&duplicate_key).is_err());
@@ -790,7 +1037,9 @@ mod tests {
         // a blob that repeats one position of a key
         let mut duplicate_position = Vec::new();
         duplicate_position.extend_from_slice(&Vec::from(Varuint(1u64)));
-        duplicate_position.extend_from_slice(&Vec::from(Varbytes::new([7u8; 4].to_vec())));
+        duplicate_position.extend_from_slice(&Vec::from(
+            Varbytes::try_new([7u8; 4].to_vec()).expect("the filler fits"),
+        ));
         duplicate_position.extend_from_slice(&Vec::from(Varuint(2u64)));
         duplicate_position.extend_from_slice(&Vec::from(Varuint(0u64)));
         duplicate_position.extend_from_slice(&Vec::from(Varuint(0u64)));
@@ -826,10 +1075,15 @@ mod tests {
         pairs.insert(&[1u8; 4], 0);
         pairs.insert(&[2u8; 4], 1);
         pairs.insert(&[2u8; 4], 7);
-        let record = pairs.export();
+        let record = pairs.export().expect("the record exports");
         assert_eq!(OneTimePairs::parse(&record).unwrap(), pairs);
         assert_eq!(
-            OneTimePairs::parse(&OneTimePairs::new().export()).unwrap(),
+            OneTimePairs::parse(
+                &OneTimePairs::new()
+                    .export()
+                    .expect("the empty record exports")
+            )
+            .unwrap(),
             OneTimePairs::new()
         );
     }

@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 /// the multibase string of one byte string of the readable form
 fn encode_multibase(bytes: &[u8]) -> String {
-    encode(Base::Base58Btc, bytes)
+    encode(Base::Base58Btc, bytes).expect("base58btc encoding is valid")
 }
 
 /// the readable value of one value

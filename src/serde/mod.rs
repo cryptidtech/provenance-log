@@ -82,13 +82,24 @@ pub(crate) fn decode_multibase<E: serde::de::Error>(encoded: &str) -> Result<Vec
 /// the multikey of one key wire
 ///
 /// The outer key wire of [the multikey](multi_key::Multikey) rides the
-/// multiformats sigil frame, which the frame conversion decodes.
+/// multiformats sigil frame, which the frame conversion decodes, and
+/// the decode mirrors [the provider decode](serde::decode_multisig)
+/// byte for byte: the multikey decodes completely, and the decoded
+/// object re-encodes to exactly the input bytes.
 ///
 /// # Errors
 ///
-/// Reports the key error of the frame decode.
+/// Reports the key error of the frame decode: the sigil frame, the
+/// trailing octets, and the non-canonical re-encoding.
 pub(crate) fn decode_multikey(bytes: &[u8]) -> Result<multi_key::Multikey, multi_key::Error> {
-    multi_key::Multikey::try_from(bytes)
+    let mk = multi_key::Multikey::try_from(bytes)?;
+    if Vec::<u8>::from(&mk) != bytes {
+        return Err(multi_util::Error::custom(
+            "the multikey framing carries the non-canonical encoding",
+        )
+        .into());
+    }
+    Ok(mk)
 }
 
 /// the decoded multisig of one proof value that a signature check consumes

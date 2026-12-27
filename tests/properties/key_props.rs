@@ -259,16 +259,21 @@ fn test_key_ordering_consistent() {
 }
 
 #[test]
-fn test_key_equality_ignores_redundant_separators() {
-    // Property: keys with redundant separators should be normalized
-    let k1 = Key::try_from("/foo/bar").unwrap();
-    let k2 = Key::try_from("/foo//bar").unwrap(); // Double separator
-    let k3 = Key::try_from("/foo///bar").unwrap(); // Triple separator
+fn test_key_rejects_redundant_separators() {
+    // Property: the redundant separator forms of a name reject with
+    // their own error, whose decode would re-encode to the single form,
+    // and the single form of the name decodes
+    use provenance_log::error::{Error, KeyError};
 
-    // Property: normalized keys should be equal
-    assert_eq!(k1, k2);
-    assert_eq!(k2, k3);
-    assert_eq!(k1.to_string(), k2.to_string());
+    for form in ["/foo//bar", "/foo///bar", "/foo/bar//"] {
+        let why = Key::try_from(form.to_string()).unwrap_err();
+        assert!(
+            matches!(why, Error::Key(KeyError::EmptyPathSegment(_))),
+            "the redundant separators of {form} reject: {why:?}"
+        );
+    }
+    let canonical = Key::try_from("/foo/bar").unwrap();
+    assert_eq!(canonical.to_string(), "/foo/bar");
 }
 
 #[test]

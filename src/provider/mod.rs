@@ -57,9 +57,6 @@
 //! run reports an error, and a check that ran reports its cryptographic
 //! outcome in the [`crate::provider::Check`] result.
 
-#[cfg(feature = "mpcith")]
-mod mpcith;
-
 pub mod allowlist;
 pub mod guard;
 pub mod registry;
@@ -77,9 +74,9 @@ use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
 use multi_proof::provider::{CryptoProvider, MpcithInputs, Verdict};
 use multi_trait::{EncodeInto, TryDecodeFrom};
 use multi_util::{CodecInfo, Varbytes};
-pub(crate) use signature::signing_codec_for_public_key;
+pub(crate) use signature::{is_stateful_codec, signing_codec_for_public_key, stateful_leaf_index};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The AEAD codec of the provider's sealings
 ///
@@ -151,7 +148,9 @@ impl Verdict for Check {
 ///
 /// The interpreter of the log binds the check type of the provider to
 /// this trait, so the passed plain check of a run records the detail of
-/// its verdict. A verdict type without signature details exposes none.
+/// its verdict. A verdict type without signature details exposes none,
+/// and the passed grant checks of the transcript set speak for nobody
+/// when their verdicts name none: the run of one rejects at the check.
 pub trait PassDetailled {
     /// the detail of the passed signature check
     ///
@@ -270,10 +269,10 @@ pub enum ProviderError {
 
     /// the codec carries no proof of possession this build makes
     ///
-    /// The ML-KEM suites prove possession through the KKW18 run of the
-    /// `mpcith` feature, and the signature keys through their own
-    /// signature form. Every other registered KEM codec carries no
-    /// implemented proof of possession, so its publication fails closed.
+    /// The ML-KEM suites and every other registered KEM codec carry no
+    /// implemented proof of possession, and the signature keys prove
+    /// possession through their own signature form. A KEM key's
+    /// publication therefore fails closed.
     #[error("the {codec} key carries no proof of possession this build makes")]
     PossessionUnsupported {
         /// the codec of the key whose possession could not be proved
@@ -313,9 +312,8 @@ pub struct PlogProvider {
     /// the check methods receive, so the handle alone rides every
     /// disclosure. The map value is the full key form the run holds in
     /// place: the sign methods pass the held key by reference to the
-    /// codec machinery of its family (`signature`, `xeddsa`, the stateful
-    /// sign view, and the `mpcith` proof machinery, whose witness wraps
-    /// the derived secret material in `Zeroizing`), and the provider
+    /// codec machinery of its family (`signature`, `xeddsa`, and the
+    /// stateful sign view), and the provider
     /// itself copies, extracts, and emits no secret byte of it.
     keys: BTreeMap<Vec<u8>, Multikey>,
 
@@ -364,38 +362,64 @@ impl PlogProvider {
         self
     }
 
-    /// seeds the run ledger with the persisted one-time consumption of
-    /// the site
+    /// shares the persisted one-time consumption of the site with the
+    /// run
     ///
-    /// The seeded positions join the ledger's consumed sets, so the run
-    /// rejects a signature whose one-time state position the record
-    /// already carries. The seed never removes a position: consumed
-    /// state only grows.
+    /// The record joins the run by shared ownership, so the run rejects
+    /// a signature whose one-time state position the record already
+    /// carries, the same rule the run applies to the positions its
+    /// checks and signs consume. The seed never removes a position:
+    /// consumed state only grows. The run holds none of the record's
+    /// bytes and none of the record's positions in its own ledger: the
+    /// record rides the pass's runs by reference count, and a copy per
+    /// run would turn a replay over many entries quadratic.
     #[must_use]
-    pub fn with_seed(self, seed: &OneTimePairs) -> Self {
-        {
-            let mut ledger = lock(&self.guard);
-            for (key, positions) in seed.pairs() {
-                ledger.seed_leaf_set(key, positions);
-            }
-        }
+    pub fn with_seed(self, seed: Arc<OneTimePairs>) -> Self {
+        lock(&self.guard).with_seed(seed);
+        self
+    }
+
+    /// records the leaf positions the entry's earlier runs consumed
+    ///
+    /// The carried positions join the run's own ledger, so a later run
+    /// of one entry rejects a leaf position an earlier run of the same
+    /// entry consumed. The positions ride the run beside the shared
+    /// seed, whose share the run also reads.
+    #[must_use]
+    pub fn with_carry(self, carry: &OneTimePairs) -> Self {
+        lock(&self.guard).with_carry(carry);
         self
     }
 
     /// one record of the consumption this run collected
     ///
-    /// The record carries the seeded consumption and every position the
-    /// run's checks and signs consumed, so a thread-of-runs caller
-    /// snapshots the record between the runs of one entry.
+    /// The record carries the shared consumption the run was seeded
+    /// over and every position the run's checks and signs consumed, so
+    /// a caller reads the whole ledger view the run holds.
     #[must_use]
     pub fn consumed_snapshot(&self) -> OneTimePairs {
         let ledger = lock(&self.guard);
-        let mut record = OneTimePairs::new();
-        for (key, positions) in ledger.consumed().iter() {
+        let mut record = additions_of(&ledger);
+        for (key, positions) in ledger.seed().iter() {
             for position in positions {
                 record.insert(key, *position);
             }
         }
+        drop(ledger);
+        record
+    }
+
+    /// one record of the positions this run collected over its seed
+    ///
+    /// The record holds the carry the run was built with and every
+    /// position the run's checks and signs consumed, and the shared
+    /// record the run was seeded over stays out, so a thread-of-runs
+    /// caller carries the entry's own additions across the runs without
+    /// replaying the shared seed.
+    #[must_use]
+    pub fn consumed_additions(&self) -> OneTimePairs {
+        let ledger = lock(&self.guard);
+        let record = additions_of(&ledger);
         drop(ledger);
         record
     }
@@ -407,8 +431,9 @@ impl PlogProvider {
     /// the codec allowlist of the run's purpose admits the signing
     /// codec, a combined form carries exactly the expected message, the
     /// low-s bound holds for the ECDSA codecs that carry one, and a
-    /// stateful form consumes its leaf through the run ledger before a
-    /// failed verify rolls the record back.
+    /// stateful form takes its leaf into the run ledger after its verify
+    /// passed: a failed verify records none of the positions it named,
+    /// so the ledger carries only leaves a verified signature consumed.
     ///
     /// # Errors
     ///
@@ -444,17 +469,15 @@ impl PlogProvider {
                 .map(|passed| signed_check(passed, public_key, algorithm, None));
         }
         signature::reject_high_s(algorithm, &ms)?;
-        if signature::is_stateful_codec(algorithm) {
-            let leaf = signature::stateful_leaf_index(algorithm, &ms)?;
-            let mut ledger = lock(&self.guard);
-            ledger
-                .record_leaf(public_key, leaf)
-                .map_err(|_| ProviderError::StatefulGuardViolation)?;
+        if is_stateful_codec(algorithm) {
+            let leaf = stateful_leaf_index(algorithm, &ms)?;
             let result = signature::crypto_verify(&public, &ms, message);
-            if matches!(result, Ok(false) | Err(_)) {
-                ledger.rollback_leaf(public_key, leaf);
+            if result == Ok(true) {
+                let mut ledger = lock(&self.guard);
+                ledger
+                    .record_leaf(public_key, leaf)
+                    .map_err(|_| ProviderError::StatefulGuardViolation)?;
             }
-            drop(ledger);
             return result.map(|passed| signed_check(passed, public_key, algorithm, Some(leaf)));
         }
         signature::crypto_verify(&public, &ms, message)
@@ -514,7 +537,7 @@ impl CryptoProvider for PlogProvider {
             let signed = xeddsa::sign(key, challenge)?;
             return Ok(signature::multisig_wire_bytes(&signed));
         }
-        if !signature::is_stateful_codec(signing) {
+        if !is_stateful_codec(signing) {
             let signed = signature::sign(key, challenge)?;
             return Ok(signature::multisig_wire_bytes(&signed));
         }
@@ -533,7 +556,7 @@ impl CryptoProvider for PlogProvider {
             .sign_advance(challenge, false, None)
             .map_err(|e| ProviderError::Signature(e.to_string()))?;
         persist_key(&self.persist, &advanced);
-        let leaf = signature::stateful_leaf_index(signing, &signed)?;
+        let leaf = stateful_leaf_index(signing, &signed)?;
         lock(&self.guard)
             .record_leaf(key_handle, leaf)
             .map_err(|_| ProviderError::StatefulGuardViolation)?;
@@ -600,14 +623,9 @@ impl CryptoProvider for PlogProvider {
         if signature::signing_codec_for_secret_key(key.codec()).is_some() {
             return self.sign(context, challenge, key_handle);
         }
-        // every other codec proves possession through the proof
-        // machinery this build carries: the ML-KEM suites under the
-        // `mpcith` feature through the KKW18 run of the key-generation
-        // circuit, and every other codec fails closed
-        #[cfg(not(feature = "mpcith"))]
-        return Err(ProviderError::PossessionUnsupported { codec: key.codec() });
-        #[cfg(feature = "mpcith")]
-        return mpcith::prove_kem_possession(key, key_handle, challenge);
+        // every other codec carries no proof of possession this build
+        // makes, and its publication fails closed
+        Err(ProviderError::PossessionUnsupported { codec: key.codec() })
     }
 
     fn check_possession(
@@ -619,12 +637,9 @@ impl CryptoProvider for PlogProvider {
     ) -> Result<Self::Check, Self::Error> {
         let recipient = crate::serde::decode_multikey(public_key)
             .map_err(|_| ProviderError::CodecDecode("possession public key"))?;
-        // a KEM public key checks through the proof machinery this build
-        // carries, and a signature key through its own signature form
+        // a KEM key carries no proof of possession this build makes, and
+        // its check fails closed before the signature form
         if allowlist::is_kem_codec(recipient.codec()) {
-            #[cfg(feature = "mpcith")]
-            return mpcith::check_kem_possession(proof, message, public_key);
-            #[cfg(not(feature = "mpcith"))]
             return Err(ProviderError::PossessionUnsupported {
                 codec: recipient.codec(),
             });
@@ -632,27 +647,28 @@ impl CryptoProvider for PlogProvider {
         self.check_signature(proof, public_key, Some(message), false)
     }
 
-    #[cfg(not(feature = "mpcith"))]
+    /// the MPCitH check of the provider set, whose family the set keeps
+    /// outside: every check fails closed, and the text names the family
+    /// the provider does not serve
     fn check_mpcith(&self, _inputs: &MpcithInputs) -> Result<Self::Check, Self::Error> {
         Err(ProviderError::Mpcith(
-            "the mpcith feature is not enabled in this build".to_string(),
+            "the mpcith family is outside the provider set of this build".to_string(),
         ))
-    }
-
-    #[cfg(feature = "mpcith")]
-    fn check_mpcith(&self, inputs: &MpcithInputs) -> Result<Self::Check, Self::Error> {
-        mpcith::check_mpcith(inputs)
     }
 }
 
 /// The factory of the run providers of a log
 ///
-/// A log replay builds one provider per lock run, seeded on the
-/// one-time ledger the pass threads, and snapshots the record the run
-/// collected back into the ledger. The factory is the seam the caller
-/// plugs its own crypto provider into: [`PlogProviders`] reproduces the
-/// default provider construction exactly, and a custom factory serves
-/// its own [`CryptoProvider`] for the same calls.
+/// A log replay builds one provider per lock run over the one-time
+/// record the pass threads, and takes the positions the run collected
+/// back. The record rides the factory in two parts: the `seed` the
+/// replay shares with every run of the pass by reference count alone,
+/// and the `carry` of the positions the entry's earlier runs consumed,
+/// which stays as small as the entry's own consumption. The factory is
+/// the seam the caller plugs its own crypto provider into:
+/// [`PlogProviders`] reproduces the default provider construction
+/// exactly, and a custom factory serves its own [`CryptoProvider`] for
+/// the same calls.
 ///
 /// The factory carries no behavior of its own: the shape of the run —
 /// the order of the runs, the purposes, and the providers' calls — the
@@ -665,20 +681,30 @@ pub trait ProviderFactory {
     /// [`PlogProvider`] carries.
     type Provider: CryptoProvider<Check: PassDetailled>;
 
-    /// one provider for one run of the purpose, seeded on the ledger
+    /// one provider for one run of the purpose
     ///
-    /// The seeded leaf positions join the provider's consumed state, so
-    /// a run rejects a leaf position the record already holds, the same
-    /// rule the default provider runs with
-    /// [`PlogProvider::with_seed`].
-    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider;
+    /// The `seed` is the shared one-time record the pass threads, whose
+    /// leaf positions the run rejects the way it rejects the positions
+    /// it backs itself. The `carry` holds the positions the entry's
+    /// earlier runs consumed, so a later run of one entry rejects a
+    /// leaf an earlier run consumed. A run must not copy the seed into
+    /// its own state: the replay hands the same seed to every run of
+    /// the pass, and a copy per run turns a replay over many entries
+    /// quadratic.
+    fn for_run(
+        &self,
+        purpose: Purpose,
+        seed: Arc<OneTimePairs>,
+        carry: &OneTimePairs,
+    ) -> Self::Provider;
 
-    /// the record the run's provider collected
+    /// the record the run collected
     ///
-    /// The record carries the seeded consumption and every position the
-    /// run's checks and signs consumed, so the ledger the replay
-    /// threads across the runs and the entries never loses a consumed
-    /// position.
+    /// The record holds the `carry` the run was built with and every
+    /// position the run's checks and signs consumed, and the positions
+    /// the shared seed carries stay out: the seed rides the runs of the
+    /// pass by shared ownership, and the replay merges the entry's own
+    /// additions alone.
     fn consumed(provider: &Self::Provider) -> OneTimePairs;
 }
 
@@ -688,8 +714,13 @@ where
 {
     type Provider = F::Provider;
 
-    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider {
-        (*self).for_run(purpose, seed)
+    fn for_run(
+        &self,
+        purpose: Purpose,
+        seed: Arc<OneTimePairs>,
+        carry: &OneTimePairs,
+    ) -> Self::Provider {
+        (**self).for_run(purpose, seed, carry)
     }
 
     fn consumed(provider: &Self::Provider) -> OneTimePairs {
@@ -700,9 +731,10 @@ where
 /// The default provider factory of the log
 ///
 /// A unit struct whose every run builds [`PlogProvider::new`] over the
-/// run purpose with an empty keyring seeded on the ledger, and whose
-/// record snapshot is [`PlogProvider::consumed_snapshot`]. The wrapper
-/// entry points [`crate::log::Log::verify`] and
+/// run purpose with an empty keyring, seeded on the shared record the
+/// pass threads and the carried additions of the entry's earlier runs,
+/// and whose collect is the run's own additions over the seed. The
+/// wrapper entry points [`crate::log::Log::verify`] and
 /// [`crate::log::Log::try_append`] pin it, and the default
 /// [`crate::genesis::run`] threads it through the validation replay,
 /// so the default behavior of the log stays byte-compatible with the
@@ -713,12 +745,19 @@ pub struct PlogProviders;
 impl ProviderFactory for PlogProviders {
     type Provider = PlogProvider;
 
-    fn for_run(&self, purpose: Purpose, seed: &OneTimePairs) -> Self::Provider {
-        PlogProvider::new(purpose, Vec::new()).with_seed(seed)
+    fn for_run(
+        &self,
+        purpose: Purpose,
+        seed: Arc<OneTimePairs>,
+        carry: &OneTimePairs,
+    ) -> Self::Provider {
+        PlogProvider::new(purpose, Vec::new())
+            .with_seed(seed)
+            .with_carry(carry)
     }
 
     fn consumed(provider: &Self::Provider) -> OneTimePairs {
-        provider.consumed_snapshot()
+        additions_of(&lock(&provider.guard))
     }
 }
 
@@ -748,6 +787,22 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// one record of the leaf sets a run ledger holds
+///
+/// The record carries the ledger's own positions alone: the carry the
+/// run was built with and the leaves the run's checks and signs
+/// consumed, in ascending key and position order. The shared record the
+/// run reads beside them stays out.
+fn additions_of(ledger: &SignStateGuard) -> OneTimePairs {
+    let mut record = OneTimePairs::new();
+    for (key, positions) in ledger.consumed().iter() {
+        for position in positions {
+            record.insert(key, *position);
+        }
+    }
+    record
+}
+
 /// delivers one successor state to the registered persister
 ///
 /// The provider calls the persister at every stateful sign, so the state
@@ -772,8 +827,7 @@ fn persist_key(persist: &Mutex<Option<PersistClosure>>, key: &Multikey) {
 ///
 /// Reports [`ProviderError::CodecDecode`] for a malformed codec framing,
 /// [`ProviderError::UnknownCodec`] for a codec the hash engine does not
-/// serve, [`ProviderError::DigestLength`] for a codec whose output the
-/// `pqc` build does not serve, and [`ProviderError::Hash`] when the
+/// serve, and [`ProviderError::Hash`] when the
 /// hashing itself fails.
 fn hash_data(data: &[u8], codec: &[u8]) -> Result<Vec<u8>, ProviderError> {
     let (hash_codec, rest) = multi_codec::Codec::try_decode_from(codec)
@@ -818,9 +872,9 @@ fn framed_multihash(bytes: &[u8]) -> Result<Multihash, ProviderError> {
 /// the preimage check over one multihash-framed digest
 ///
 /// The digest carries its codec in the multihash framing. The codec must
-/// be a served fixed-output function, its digest length must equal the
-/// output length of the function, and the check result compares the
-/// digest with the hash of the preimage.
+/// be a served fixed-output function, whose digest framing the family
+/// decode holds to the output policy length, and the check result
+/// compares the digest with the hash of the preimage.
 ///
 /// # Errors
 ///
@@ -922,8 +976,12 @@ fn encapsulate(
         .seal(plaintext, SEAL_AEAD_CODEC, &[])
         .map_err(|e| ProviderError::Encapsulation(e.to_string()))?;
     let mut out = match ephemeral {
-        None => Varbytes::new(Vec::new()).encode_into(),
-        Some(ephemeral) => Varbytes::new(Vec::<u8>::from(ephemeral)).encode_into(),
+        None => Varbytes::try_new(Vec::new())
+            .map_err(|e| ProviderError::Encapsulation(e.to_string()))?
+            .encode_into(),
+        Some(ephemeral) => Varbytes::try_new(Vec::<u8>::from(ephemeral))
+            .map_err(|e| ProviderError::Encapsulation(e.to_string()))?
+            .encode_into(),
     };
     out.extend_from_slice(&sealed);
     Ok(out)
@@ -1042,8 +1100,9 @@ mod tests {
 
     /// `hash` and `check_preimage` reject the extendable-output shake
     /// codecs through the unknown-codec error, and `check_preimage`
-    /// rejects a digest whose bytes are shorter than the output length
-    /// of the codec its framing names
+    /// rejects a digest whose framing the family decode holds outside
+    /// the forms the served hash codecs run, and a blake3 digest whose
+    /// length the served blake3 output does not run
     #[test]
     fn test_the_hash_rules_reject_the_shake_codecs_and_a_short_digest() {
         // one multihash framing of raw digest bytes: the multiformats
@@ -1077,9 +1136,21 @@ mod tests {
                 "expected the shake rejection for {codec:?}"
             );
         }
-        // one sha2-512 framing of 16 digest bytes is shorter than the
-        // 64 bytes the codec produces, in either build the test runs
+        // one sha2-512 framing of 16 digest bytes rejects at the
+        // framing: the family decode binds the fixed-output codecs to
+        // their policy length, ahead of the preimage check
         let digest = framed_digest_bytes(multi_codec::Codec::Sha2512, &[0x00u8; 16]);
+        let error = PlogProvider::new(Purpose::EventAuthorization, vec![])
+            .check_preimage(b"data", &digest)
+            .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::CodecDecode(_)),
+            "expected the digest framing rejection, got {error:?}"
+        );
+        // one blake3 framing of 40 digest bytes carries a digest the
+        // served blake3 output does not run, whose length gate of the
+        // check rejects it, in either build the test runs
+        let digest = framed_digest_bytes(multi_codec::Codec::Blake3, &[0x00u8; 40]);
         let error = PlogProvider::new(Purpose::EventAuthorization, vec![])
             .check_preimage(b"data", &digest)
             .unwrap_err();
@@ -1087,8 +1158,8 @@ mod tests {
             matches!(
                 error,
                 ProviderError::DigestLength {
-                    expected: 64,
-                    got: 16,
+                    expected: 32 | 64,
+                    got: 40,
                     ..
                 }
             ),

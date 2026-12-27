@@ -183,8 +183,7 @@ pub enum EntryError {
     /// check, and a proof value whose bytes decode to no `Multisig`
     /// rejects at decode and at the build. The other proof values keep
     /// the form the op that reads them consumes, so a preimage proof
-    /// stays raw, a decapsulation proof stays sealed, and an MPCitH
-    /// proof stays its current form.
+    /// stays raw, and a decapsulation proof stays sealed
     ///
     /// **Recovery**: carry the signature bytes the check consumes.
     #[error("the proof {name:?} a signature check consumes does not decode as a multisig")]
@@ -195,6 +194,39 @@ pub enum EntryError {
     /// Too many proofs in entry
     #[error("entry has {0} proofs, maximum allowed is {1}")]
     TooManyProofs(usize, usize),
+
+    /// The entry frame carries trailing octets after the wire body
+    ///
+    /// The complete decoding form of the entry reads the frame and
+    /// rejects the bytes after it, so two byte forms of one entry never
+    /// decode.
+    ///
+    /// **Recovery**: decode a wire the complete encoding wrote.
+    #[error("the entry wire carries {0} trailing octets after the frame")]
+    TrailingOctets(usize),
+
+    /// The lock container frame of an entry carries bytes after the
+    /// Multiproof
+    ///
+    /// The varbytes envelope of a binding bounds the lock container, and
+    /// the container decodes completely inside the envelope: bytes after
+    /// the Multiproof reject.
+    ///
+    /// **Recovery**: frame the container the canonical encoding wrote.
+    #[error("the lock container frame of an entry carries {0} trailing octets")]
+    LockContainerTail(usize),
+
+    /// The entry wire re-encodes to bytes outside the wire
+    ///
+    /// The decode holds the wire to its canonical form: a wire whose
+    /// fields carry the non-canonical forms — an over-long count is the
+    /// standing example — decodes to an entry whose canonical encoding
+    /// differs from the wire, and the wire rejects closed, so two byte
+    /// forms of one entry never decode.
+    ///
+    /// **Recovery**: decode a wire the canonical encoding wrote.
+    #[error("the entry wire carries the non-canonical encoding")]
+    NonCanonicalEncoding,
 }
 
 /// Key errors created by this library
@@ -216,6 +248,49 @@ pub enum KeyError {
     /// Key path too deep
     #[error("key path depth {0} exceeds maximum {1}")]
     PathTooDeep(usize, usize),
+    /// The name path carries an empty segment
+    ///
+    /// The name-path rule of the spec holds one name between two
+    /// separators, so the decode rejects every form whose separators sit
+    /// side by side: a doubled separator is the empty segment, and the
+    /// decode of the path would re-encode to a different canonical form.
+    /// The branch form keeps its trailing separator.
+    ///
+    /// **Recovery**: write one name between two separators.
+    #[error("the name path {0:?} carries an empty segment")]
+    EmptyPathSegment(String),
+
+    /// The name path carries a dot segment
+    ///
+    /// The name-path rule of the spec carries one name per segment, and
+    /// a `.` or a `..` segment names the segment itself or the parent,
+    /// whose resolution the state holds no name for. The parse rejects
+    /// both dot segments closed.
+    ///
+    /// **Recovery**: name one key per segment.
+    #[error("the name path {0:?} carries the dot segment")]
+    DotSegment(String),
+
+    /// The name path carries a control character
+    ///
+    /// The name-path rule of the spec carries one name per segment,
+    /// whose text the canonical parse reads: a control character whose
+    /// separator class and printable form disagree muddles the name the
+    /// segment carries, so the parse rejects every path that carries
+    /// one closed.
+    ///
+    /// **Recovery**: write the segment in printable text alone.
+    #[error("the name path {0:?} carries a control character")]
+    ControlCharacter(String),
+
+    /// The key frame carries trailing octets after the wire body
+    ///
+    /// The complete decoding form of the name path reads the frame to
+    /// the end, so two byte forms of one key never decode.
+    ///
+    /// **Recovery**: decode a wire the canonical encoding wrote.
+    #[error("the key wire carries {0} trailing octets")]
+    TrailingOctets(usize),
 }
 
 /// Errors the name-value state of the log reports
@@ -291,6 +366,79 @@ pub enum LogError {
     /// Duplicate log entry
     #[error("duplicate log entry")]
     DuplicateEntry(multi_cid::Cid),
+
+    /// The verify reads a foot link that names no genesis entry of the log
+    ///
+    /// The entry chain of the log anchors the foot link at the address of
+    /// the genesis entry, and the verify reads the link against that
+    /// anchor: a foot link that names no entry of the chain rejects.
+    ///
+    /// **Recovery**: build the log so its foot link carries the address
+    /// of the first entry, or the null link for an empty log.
+    #[error("the foot link does not name the genesis entry of the log")]
+    FootLinkMismatch,
+
+    /// The verify reads a head link that names no entry at the highest
+    /// sequence number
+    ///
+    /// The entry chain of the log anchors the head link at the address
+    /// of the entry at the highest sequence number, and the verify reads
+    /// the link against that anchor: a head link that names another
+    /// entry rejects.
+    ///
+    /// **Recovery**: build the log so its head link carries the address
+    /// of the last entry, or the null link for an empty log.
+    #[error("the head link does not name the entry at the highest sequence number")]
+    HeadLinkMismatch,
+
+    /// The sequence number of an entry sits above the lipmaa range
+    ///
+    /// The lipmaa arithmetic of the crate computes the backlink target
+    /// over powers of three that reach beyond the u64 range: an entry
+    /// whose sequence number sits above the highest sequence number the
+    /// arithmetic carries rejects before the lipmaa path runs.
+    ///
+    /// **Recovery**: keep the sequence numbers of a log inside the
+    /// lipmaa range the crate documents.
+    #[error("the sequence number {seqno} sits above the lipmaa range")]
+    SeqnoBeyondLipmaa {
+        /// the sequence number above the range
+        seqno: u64,
+    },
+
+    /// A fork candidate at the first position is no genesis entry
+    ///
+    /// The continuity rule of the fork is silent at the first position,
+    /// so the candidate set closes the position to the genesis entry: a
+    /// candidate that is no genesis entry rejects before any run.
+    ///
+    /// **Recovery**: propose a genesis entry for the first position.
+    #[error("the fork candidate at {seqno} is no genesis entry")]
+    ForkNotGenesis {
+        /// the sequence number of the rejected candidate
+        seqno: u64,
+    },
+
+    /// The log decode carries the entry links outside the ascending order
+    ///
+    /// The entries of the log ride the wire in the ascending content
+    /// order of the entry map the log runtime stores, so a link that
+    /// falls below the link before it rejects at decode: two byte forms
+    /// of one log never decode.
+    ///
+    /// **Recovery**: encode the entries in the ascending link order of
+    /// the map.
+    #[error("the log carries the entry links outside the ascending order")]
+    UnorderedLinks,
+
+    /// The log frame carries trailing octets after the wire body
+    ///
+    /// The complete decoding form of the log reads the frame and rejects
+    /// the bytes after it, so two byte forms of one log never decode.
+    ///
+    /// **Recovery**: decode a wire the complete encoding wrote.
+    #[error("the log wire carries {0} trailing octets after the frame")]
+    TrailingOctets(usize),
     /// Verify failed
     #[error("log verify failed: {msg}")]
     VerifyFailed {
@@ -436,6 +584,32 @@ pub enum LogError {
         entry_link: Option<multi_cid::Cid>,
     },
 
+    /// An entry put key bytes a past entry retired back under the key
+    /// tree
+    ///
+    /// The key-return rule of the walk retires the bytes of every key
+    /// publication a former entry replaces at a `/keys/` path, and the
+    /// bytes of every key publication a former entry deletes: a later
+    /// entry of the walk whose op puts those bytes back under `/keys/`,
+    /// at the path the key retired from or at any other, returns a key
+    /// the walk retired, and rejects. A publish-what-past-replaced
+    /// republish of one retired key reruns the key management decision
+    /// the retired key would carry no proof for, so the walk holds the
+    /// retired bytes out of the tree instead of ranking proofs it
+    /// cannot re-open.
+    ///
+    /// **Recovery**: publish a fresh key the log carries no retirement
+    /// of, with its possession proof.
+    #[error("the entry put a retired key back under the key tree: {path}")]
+    KeyReturned {
+        /// the key path of the op that put the retired bytes back
+        path: String,
+        /// The sequence number of the entry that failed verification, if known
+        seqno: Option<u64>,
+        /// The content address of the entry that failed verification, if known
+        entry_link: Option<multi_cid::Cid>,
+    },
+
     /// The candidates of a fork resolution disagree on the fields the
     /// fork rule holds them to
     ///
@@ -490,6 +664,73 @@ pub enum LogError {
     UnexpectedLipmaaLink {
         /// The sequence number of the entry with the link
         seqno: u64,
+    },
+
+    /// The chain carries two entries at one position that share a
+    /// one-time leaf, and no rule can order them
+    ///
+    /// A competition whose candidates fall through every rung is one
+    /// entry offered under more than one proof set, and the fork rules
+    /// drop every candidate of the contest: the position stays open
+    /// and the log reports the contest. The verify reads the same
+    /// condition as the contested position of the chain it walks. The
+    /// pairs are the `(key, position)` one-time leaves the competing
+    /// entries consumed alike.
+    ///
+    /// **Recovery**: freeze the log at the contested position with
+    /// [`crate::Log::verify_until`], then read the pairs to name the
+    /// shared leaves, and re-close the position with one entry signed
+    /// over frozen history: the recovery re-uses the shared leaf, so
+    /// it carries the fresh rotations the recovery rules demand and
+    /// the standing keys accept no other entry at the position.
+    ///
+    /// # Security
+    ///
+    /// The contest is the equivocation of a key holder that signed
+    /// one entry under more than one proof set. The drop-all rule
+    /// keeps the first candidate in any call order from winning, and
+    /// the report keeps the contest from hiding behind a plain
+    /// duplicate-position rejection.
+    #[error("the chain carries a contest at position {position}")]
+    Contested {
+        /// the sequence number the competing entries share
+        position: u64,
+        /// the one-time `(key, position)` leaves the contest shared
+        pairs: Vec<(Vec<u8>, u64)>,
+    },
+
+    /// An entry-authorization run re-runs a consumed one-time leaf
+    ///
+    /// The pass detail of the entry-authorization run names a key and a
+    /// leaf state whose pair the seed of the run carries before the
+    /// entry's runs: the entry re-runs a leaf the log's record already
+    /// keeps. The provider's own guard reports the same spend when the
+    /// factory of the append seeds the run, and the in-log check keeps
+    /// the rejection when the factory ignores the seed the run was
+    /// handed.
+    ///
+    /// **Recovery**: build the entry over the current leaf state of the
+    /// key, and hand the append a factory that seeds the runs with the
+    /// log's own record.
+    ///
+    /// # Security
+    ///
+    /// A key holder that re-signs a spent leaf state re-spends the
+    /// one-time key, and the fork rules treat every entry that names
+    /// the pair as an equivocation. The in-log check keeps a blind
+    /// factory from committing the spend the seed carries.
+    #[error("the entry-authorization run re-runs a consumed one-time leaf: {msg}")]
+    StaleLeafSpent {
+        /// Error message describing the stale leaf the run re-runs
+        msg: String,
+        /// The sequence number of the entry whose run re-ran the leaf, if known
+        seqno: Option<u64>,
+        /// The content address of the entry whose run re-ran the leaf, if known
+        entry_link: Option<multi_cid::Cid>,
+        /// The one-time key the pass detail names
+        key: Vec<u8>,
+        /// The leaf state the pass detail re-runs
+        leaf: u64,
     },
 }
 
@@ -570,6 +811,22 @@ pub enum ProposalError {
     /// carries a signature, threshold, or possession check.
     #[error("the binding at the root carries no grant in its verifier transcript")]
     RootBindingNotGrant,
+
+    /// A binding of the list carries no grant in its verifier transcript
+    ///
+    /// The grant rule of the lock rules holds every binding of every
+    /// collection to a grant, and the binding at `/` sits in every
+    /// collection, so the check of the binding list holds every binding
+    /// to one: a lock whose verifier transcript carries a plain check
+    /// alone is a permission the gate proves nothing for.
+    ///
+    /// **Recovery**: build the binding over a transcript that carries a
+    /// signature, threshold, or possession check.
+    #[error("the binding at {path} carries no grant in its verifier transcript")]
+    BindingNotGrant {
+        /// the name path the binding sits at
+        path: String,
+    },
 
     /// The genesis entry carries a root binding other than the standing
     /// entry-authorization lock

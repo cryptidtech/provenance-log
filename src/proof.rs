@@ -5,7 +5,7 @@
 //! One Multiproof of the log carries a purpose and a family. The purpose
 //! says what the container authorizes: an update event, or the publication
 //! of a new key. The family says what the proof material is: a signature
-//! over a derived challenge, or a framed MPC-in-the-head proof. Both types
+//! over a derived challenge. Both types
 //! carry the generic bounds that the [`crate::proof::Multiproof`]
 //! container names, so
 //! they ride its wire, its serde forms, and its multibase string form.
@@ -158,14 +158,11 @@ impl<'de> Deserialize<'de> for Purpose {
 
 /// the proof family of one Multiproof of the log
 ///
-/// The wire id of `Signature` is `0`, and the wire id of `Mpcith` is `1`.
-/// Any other id rejects at decode.
+/// The wire id of `Signature` is `0`. Any other id rejects at decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Family {
     /// a signature over a challenge that the run derives
     Signature,
-    /// a framed MPC-in-the-head proof over a circuit
-    Mpcith,
 }
 
 impl Family {
@@ -174,7 +171,6 @@ impl Family {
     pub const fn as_u64(&self) -> u64 {
         match self {
             Self::Signature => 0,
-            Self::Mpcith => 1,
         }
     }
 
@@ -183,7 +179,6 @@ impl Family {
     pub const fn as_name(&self) -> &'static str {
         match self {
             Self::Signature => "signature",
-            Self::Mpcith => "mpcith",
         }
     }
 
@@ -191,11 +186,10 @@ impl Family {
     ///
     /// # Errors
     ///
-    /// Any name outside the two names of the set rejects.
+    /// Any name outside the name of the set rejects.
     pub fn try_from_name(name: &str) -> Result<Self, InvalidTypeError> {
         match name {
             "signature" => Ok(Self::Signature),
-            "mpcith" => Ok(Self::Mpcith),
             other => Err(InvalidTypeError {
                 kind: "family",
                 name: other.to_owned(),
@@ -217,7 +211,6 @@ impl<'a> TryDecodeFrom<'a> for Family {
         let (id, rest) = u64::try_decode_from(bytes)?;
         match id {
             0 => Ok((Self::Signature, rest)),
-            1 => Ok((Self::Mpcith, rest)),
             other => Err(multi_trait::Error::InvalidEncoding {
                 reason: format!("family wire id {other} is outside the set"),
             }),
@@ -375,13 +368,23 @@ mod tests {
 
     #[test]
     fn test_family_wire_round_trip() {
-        for (family, id) in [(Family::Signature, 0u64), (Family::Mpcith, 1)] {
-            assert_eq!(family.encode_into(), vec![u8::try_from(id).unwrap()]);
-            let wire = family.encode_into();
-            let (decoded, rest) = Family::try_decode_from(&wire).unwrap();
-            assert_eq!(decoded, family);
-            assert_eq!(rest.len(), 0);
-        }
+        let family = Family::Signature;
+        assert_eq!(family.encode_into(), vec![u8::try_from(0).unwrap()]);
+        let wire = family.encode_into();
+        let (decoded, rest) = Family::try_decode_from(&wire).unwrap();
+        assert_eq!(decoded, family);
+        assert_eq!(rest.len(), 0);
+    }
+
+    #[test]
+    fn test_family_wire_rejects() {
+        // the wire id of the removed MPCitH family sits under the
+        // rejection: the decode read the varuint before it named the
+        // family unknown
+        assert!(
+            Family::try_decode_from([1u8].as_slice()).is_err(),
+            "the removed family wire id rejects"
+        );
     }
 
     #[test]

@@ -5,6 +5,112 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [10.0.0] - 2026-12-27
+
+The hardening release. The MPC-in-the-head proof family is removed,
+the fork resolution treats a reused one-time leaf as equivocation and
+freezes the log at the contested position, the log decode takes the
+canonical strict forms, and the shared run seed carries the one-time
+record so the verify pass stops re-copying it for every run.
+
+### Security
+
+- **The MPCitH removal.** The `mpcith` feature, the `multi-mpcith`
+  dependency, the proof family, the engine arms, the provider
+  implementation, and the mpcith wire identifier are gone. A lock and
+  a run whose check instructions carry the MPC-in-the-head pair
+  reject at the decode in every build, the possession path of the
+  one-time key encryption stays fail-closed, and the trait-required
+  `check_mpcith` pair resolves to a structured rejection.
+- **The fork equivocation rule.** The resolution collects the
+  consumed key and leaf pairs of every candidate and of the incumbent
+  at the position: a pair held by two of them makes the position
+  contested. Every candidate drops, the incumbent and the later
+  entries stay readable as read-only history, and `Log::verify`
+  returns the structured `Contested { position, pairs }` while
+  `verify_until` keeps the trusted state before the position. While
+  the log is contested, one entry alone may land at the contested
+  sequence number: the recovery-signed entry, which replaces the
+  position, truncates the frozen history, and owes fresh
+  `/keys/primary` and `/keys/recovery` keys. The resolution of the
+  candidates does not depend on their order, and no rung compares a
+  content identifier.
+- **The strict decode.** Entries, logs, and keys reject trailing
+  bytes and require `encode(decode(x)) == x`; the log decode requires
+  the ascending link order; the lock frame rejects bytes after the
+  multiproof; the `.` and `..` segments reject; a name segment
+  rejects control characters.
+- **The strict multikey publication.** The decode of a multikey
+  publication takes the canonical re-encoding alone: it rejects an
+  extension of a canonical key, and the one-time ledger keys itself
+  on the canonical bytes.
+- **The chain anchors.** Verification requires `foot` to be the
+  genesis address and `head` to be the address of the highest
+  sequence number; `try_append` rejects an existing link, requires
+  `prev` to be the head, and requires the next sequence number; a
+  fork candidate above the lipmaa range rejects, checked arithmetic
+  guards the lipmaa walk, a candidate at the first position requires
+  the genesis, and `try_append` enforces the entry count of the log.
+- **The one-time rules.** A leaf is recorded only after a
+  verification passed, under the key that matched. The fork and
+  replace candidates validate against the site record minus the
+  consumption of the incumbent. A run whose consumed pair is not in
+  its seed rejects with the structured `StaleLeafSpent` error.
+- **The grant rule.** Every binding is a grant, and every grant check
+  carries its detail.
+- **The rotation rules.** A key that a past entry replaced or retired
+  at any `/keys/*` path cannot return at any `/keys/*` path; a key
+  that stays unchanged at its path is not a return; a primary key
+  outside the ceremony suite owes its rotation.
+- **The signature rules.** The XMSS leaf index is read from the
+  signature bytes and the `SigIndex` attribute must equal it; a
+  combined signature over a foreign message rejects before a leaf
+  records; a run with no pass rejects; and a verify form after a
+  plain check cannot authorize.
+- **The genesis leaf rule.** The VLAD signature of the genesis
+  ceremony sits at leaf 0, the ceremony seeds the one-time ledger
+  with the ephemeral leaf 0 pair, and the genesis pass uses leaf 1.
+
+### Added
+
+- `resolve_fork_with` and `try_replace_with` take the caller's
+  provider factory.
+- `Log::one_time_record` and `Log::restore_one_time_record` carry the
+  site record of consumed pairs and contested positions. The decode
+  rebuilds the record from the log's own entries, and the restore is
+  add-only: an old record cannot un-spend a leaf the log shows.
+- `PlogProvider::with_carry` and `PlogProvider::consumed_additions`
+  carry the run seed and read the run's own additions.
+- The `SEMANTICS.md` document carries the run-completion and grant
+  rules of the run layer.
+- The fuzz crate carries the targets of the entry decode, the log
+  decode, and the log decode plus the bounded verify walk.
+- The CI adds the `compat` test job and the scheduled audit and fuzz
+  workflows, the committed `deny.toml` policy of the advisory and
+  source gates, the SHA-pinned action references, the fork-PR guard
+  of every self-hosted job, the `github-actions` scans of Dependabot,
+  and the tracked corpus of the fuzz smoke.
+
+### Changed
+
+- **Breaking:** `ProviderFactory::for_run` now takes the shared
+  one-time record as `Arc<OneTimePairs>` plus the run's carry, and
+  `ProviderFactory::consumed` reports the run's own additions.
+  `PlogProvider::with_seed` shares the seed by reference count.
+- **Performance:** the replay shares the one-time record of a run
+  instead of re-copying it for every run. A 10k-entry chain now
+  verifies in about six seconds, and the 1k to 10k growth is linear
+  (10.7x). The replay keeps no per-entry undo
+  history, indexes the entries by sequence number, and appends
+  against a cached verified state.
+- The `Cargo.lock` is tracked, and the `.gitignore` no longer
+  excludes it.
+
+### Removed
+
+- The `mpcith` feature and the `multi-mpcith` dependency.
+- The `lipmaa` binary target and the `src/bin` tree.
+
 ## [9.0.0] - 2026-12-23
 
 The verifier-only genesis release. The log reads wire version 8

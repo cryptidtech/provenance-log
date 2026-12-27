@@ -65,8 +65,9 @@ use multi_proof::Context;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, Null, TryDecodeFrom};
 use multi_util::{BaseEncoded, CodecInfo as CodecInfoTrait, EncodingInfo};
 use multi_vlad::Vlad;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt as core_fmt;
+use std::sync::Arc;
 
 /// The entry map of a log
 pub type Entries = BTreeMap<Cid, Entry>;
@@ -132,6 +133,45 @@ pub struct Log {
     /// canonical ledger export form the append rules seed the appended
     /// entry's runs from
     pub consumed_one_time: Vec<u8>,
+    /// the verified chain facts the append fast path reads: the replay
+    /// state, the threaded record, the governing list, and the seqno
+    /// links of the last fully verified head chain, and nothing while
+    /// the facts are absent. The crate's own append, replace, fork, and
+    /// rebuild paths keep the facts; the fields the caller drives
+    /// directly give no such promise, and a log whose caller mutates
+    /// the entry map by hand must call `rebuild_one_time_record` to
+    /// restore the facts
+    pub(crate) verified_chain: Option<VerifiedChain>,
+}
+
+/// the verified chain facts the append fast path reads
+///
+/// The facts of one fully verified head chain: the replay state after
+/// the head entry, whose undo stack the quiet applies leave empty, the
+/// threaded one-time record, the governing binding list the next entry's
+/// runs read, the seqno-indexed links the lipmaa check reads, and the
+/// retired key bytes. The append fast path checks a follow-up entry
+/// against these facts alone, and every fast path success renews them.
+#[derive(Clone)]
+pub(crate) struct VerifiedChain {
+    /// the replay state the entries the chain carried leave
+    pub(crate) committed: Kvp,
+    /// the one-time record the entries and their runs threaded, whose
+    /// share the appended entries' runs read beside the site's
+    /// committed record
+    pub(crate) record: Arc<OneTimePairs>,
+    /// the governing binding list the next entry's runs read
+    pub(crate) governing: Vec<LockBinding>,
+    /// the seqno-addressed links of the chain, the index the lipmaa
+    /// check reads
+    pub(crate) links: BTreeMap<u64, Cid>,
+    /// the retired key bytes the entries of the chain left
+    pub(crate) retired: BTreeSet<Vec<u8>>,
+    /// the sequence number of the head entry
+    pub(crate) previous: u64,
+    /// the address the head entry carries, the link the next entry's
+    /// previous link rides
+    pub(crate) previous_link: Cid,
 }
 
 impl Default for Log {
@@ -145,6 +185,7 @@ impl Default for Log {
             head: Cid::null(),
             entries: Entries::default(),
             consumed_one_time: Vec::new(),
+            verified_chain: None,
         }
     }
 }
@@ -224,9 +265,15 @@ impl<'a> TryDecodeFrom<'a> for Log {
     type Error = crate::Error;
 
     /// The decoder reads the canonical multiformats sigil frame, whose
-    /// sigil varuint opens the frame.
+    /// sigil varuint opens the frame, and the complete form rejects
+    /// the bytes after the log: the log decodes as one whole frame,
+    /// so two byte forms of one log never decode.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        crate::serde::multiformats::log::parse(bytes)
+        let (log, rest) = crate::serde::multiformats::log::parse(bytes)?;
+        if !rest.is_empty() {
+            return Err(LogError::TrailingOctets(rest.len()).into());
+        }
+        Ok((log, rest))
     }
 }
 
@@ -279,6 +326,9 @@ impl<'a> Iterator for EntryIter<'a> {
 struct VerifyIter<'a, F> {
     /// the entries of the pass with their alleged links, in entry order
     entries: Vec<(Cid, &'a Entry)>,
+    /// the anchor rejection the pass carries before any entry, when the
+    /// foot and the head links sit outside the chain
+    anchor: Option<crate::Error>,
     /// the number of entries the pass validated
     count: usize,
     /// the sequence number of the last validated entry
@@ -296,16 +346,51 @@ struct VerifyIter<'a, F> {
     committed_seed: Option<OneTimePairs>,
     /// the position of the appended entry in the pass
     appended: Option<usize>,
-    /// the record the pass threads across the entries
-    record: OneTimePairs,
+    /// the record the pass threads across the entries, which the
+    /// entries' runs share by reference count alone
+    record: Arc<OneTimePairs>,
     /// the factory the pass builds each run's provider from
     factory: F,
+    /// the shared pairs of the map's contested positions, one list per
+    /// duplicated sequence number, and empty when the pass collects
+    /// none
+    contested_pairs: BTreeMap<u64, Vec<(Vec<u8>, u64)>>,
+    /// the unresolved contested positions the log's committed record
+    /// keeps, one pair list per position
+    record_contested: BTreeMap<u64, Vec<(Vec<u8>, u64)>>,
+    /// the sequence number the pass stops before
+    limit: Option<u64>,
+    /// the retired key bytes the pass threads: the bytes of every key
+    /// publication a validated entry replaced or deleted at a `/keys/`
+    /// path, which no later entry of the pass may put back under the
+    /// tree
+    retired: BTreeSet<Vec<u8>>,
+    /// the seqno-addressed links of the pass, the index the lipmaa
+    /// check reads
+    links: BTreeMap<u64, Cid>,
 }
 
 impl<'a, F: ProviderFactory> Iterator for VerifyIter<'a, F> {
     type Item = Result<ReportedEntry, crate::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // the anchor rules of the pass run before any entry: the foot
+        // and the head links name the chain the log carries, and a
+        // link outside the chain ends the pass at its first item
+        if let Some(anchor) = self.anchor.take() {
+            self.count = self.entries.len();
+            return Some(Err(anchor));
+        }
+        // the limit the pass stops before: the entries at and above the
+        // limit are the caller's subject past the pass, and no item
+        // after the last one below the limit carries them
+        if let Some(limit) = self.limit
+            && let Some((_, entry)) = self.entries.get(self.count)
+            && entry.seqno().as_u64() >= limit
+        {
+            self.count = self.entries.len();
+            return None;
+        }
         // the next entry of the pass, with its alleged link
         let (alleged_link, entry) = self.entries.get(self.count)?;
         let alleged_link = alleged_link.clone();
@@ -367,7 +452,34 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         // last validated entry plus one, so a gap and a duplicate
         // sequence number reject alike
         if self.count > 0 && entry.seqno().as_u64() != self.previous + 1 {
+            // the duplicated position is the contested position the map
+            // carries: two entries at one position hold the contest no
+            // winner rule can settle, and the shared pairs the isolated
+            // validations collected name it
+            let seqno = entry.seqno().as_u64();
+            if seqno <= self.previous
+                && let Some(pairs) = self.contested_pairs.get(&seqno)
+            {
+                return Err(LogError::Contested {
+                    position: seqno,
+                    pairs: pairs.clone(),
+                }
+                .into());
+            }
             return Err(LogError::InvalidSeqno.into());
+        }
+
+        // the frozen position the site's committed record keeps. The
+        // resubmission the freeze lets through replaces the position in
+        // the append the contested map rejects every other time, and
+        // for every other entry of the log the position ends the pass
+        // at the contest's report.
+        if let Some(pairs) = self.record_contested.get(&entry.seqno().as_u64()) {
+            return Err(LogError::Contested {
+                position: entry.seqno().as_u64(),
+                pairs: pairs.clone(),
+            }
+            .into());
         }
 
         // the previous link is the exact address of the previous entry,
@@ -388,52 +500,80 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         // the lipmaa rules of the chain: a link at a lipmaa position
         // names the exact address of its target, and a link at a
         // position that is not a lipmaa position is the null form
-        check_lipmaa(entry, &self.entries)?;
+        check_lipmaa_indexed(entry, &self.links)?;
 
         // the proposed state: a copy of the replay state with the ops of
-        // the entry applied, which the state rules of the store enforce
+        // the entry applied, which the state rules of the store enforce.
+        // The quiet applies record no undo batch, so no copy the pass
+        // makes of its state carries the undo history the batch stack of
+        // every entry grown
         let mut proposed = self.state.clone();
         proposed
-            .apply_entry_ops(entry)
+            .apply_entry_ops_quiet(entry)
             .map_err(|why| LogError::UpdateKvpFailed {
                 msg: why.to_string(),
                 seqno: Some(entry.seqno().as_u64()),
                 entry_link: Some(entry.address().clone()),
             })?;
-        let committed = self.state.clone();
 
         // the seed the entry's runs read. The appended entry seeds from
         // the site's committed record in addition, so every leaf
-        // position the record holds rejects the entry's runs.
-        let record_seed = self.record.clone();
-        let mut seed = record_seed.clone();
-        if self.appended == Some(self.count)
+        // position the record holds rejects the entry's runs: the
+        // committed merge rides the appended seed alone, whose copy the
+        // appended entry of the pass pays, and every other entry of the
+        // pass shares the threaded record by reference count alone
+        let merged: Option<Arc<OneTimePairs>> = if self.appended == Some(self.count)
             && let Some(committed) = &self.committed_seed
         {
+            let mut seed = (*self.record).clone();
             seed.merge(committed);
-        }
+            Some(Arc::new(seed))
+        } else {
+            None
+        };
 
-        // the runs, the rules of the locks, and the applied replay state
-        let run = Self::run_entry(
-            entry,
-            &committed,
-            &proposed,
-            &self.governing,
-            &seed,
-            &record_seed,
-            &self.factory,
-        )?;
+        // the runs, the rules of the locks, and the applied replay state.
+        // The seed leaves this block when the runs end, so the record
+        // below is the Arc the pass holds alone, and the entry's own
+        // additions join it in place
+        let run = {
+            let seed = merged.clone().unwrap_or_else(|| Arc::clone(&self.record));
+            Self::run_entry(
+                entry,
+                &self.state,
+                &proposed,
+                &self.governing,
+                &seed,
+                &self.record,
+                &self.retired,
+                &self.factory,
+            )?
+        };
 
         // the replay state applies the ops of the validated entry, and
         // the pass advances over the entry
         self.state
-            .apply_entry_ops(entry)
+            .apply_entry_ops_quiet(entry)
             .map_err(|why| LogError::UpdateKvpFailed {
                 msg: why.to_string(),
                 seqno: Some(entry.seqno().as_u64()),
                 entry_link: Some(entry.address().clone()),
             })?;
-        self.record = run.record;
+        // the record the entry's runs grew joins the threaded record in
+        // place: the runs' providers dropped with the seed above, so
+        // this Arc holds the record alone, and the join pays the
+        // entry's own additions alone
+        if let Some(record) = Arc::get_mut(&mut self.record) {
+            record.merge(&run.consumed);
+        } else {
+            // a holder outside the pass kept the record: the join pays
+            // one copy of the threaded record where the shared form
+            // paid none
+            let mut record = (*self.record).clone();
+            record.merge(&run.consumed);
+            self.record = Arc::new(record);
+        }
+        self.retired.extend(run.retired);
         self.previous = entry.seqno().as_u64();
         self.previous_link = entry.address().clone();
         self.governing = entry.locks().to_vec();
@@ -464,8 +604,9 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         committed: &Kvp,
         proposed: &Kvp,
         governing: &[LockBinding],
-        seed: &OneTimePairs,
-        record_seed: &OneTimePairs,
+        seed: &Arc<OneTimePairs>,
+        record_seed: &Arc<OneTimePairs>,
+        retired: &BTreeSet<Vec<u8>>,
         factory: &F,
     ) -> Result<EntryRun, crate::Error> {
         // the governing list the runs index into: a genesis entry
@@ -480,7 +621,13 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         // the rejection order the tampered-genesis fixtures pin, and no
         // scheduled run reads a rule verdict the resolve has not staged
         crate::proposal::check_gate_rules(entry, governing)?;
-        Self::run_scheduled(
+        // the key-return rule runs after the gate rules and before the
+        // first run opens: the state rule reads committed bytes alone,
+        // whose values no run writes, so the check is leaf-safe, and
+        // the retired set it returns threads across the pass only
+        // after the entry's runs pass
+        let retired = key_return_rule(entry, committed, retired)?;
+        let mut run = Self::run_scheduled(
             entry,
             committed,
             proposed,
@@ -490,7 +637,9 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
             &runs.authorization,
             &runs.bindings,
             factory,
-        )
+        )?;
+        run.retired = retired;
+        Ok(run)
     }
 
     /// run the locks of one entry over one resolved schedule
@@ -503,8 +652,10 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
     /// name. One provider run serves one run, and the ledger threads
     /// across them, so a leaf position one run consumed rejects every
     /// later run of the same entry. The entry-authorization pass carries
-    /// the detail of the check that passed; the other runs are count-only
-    /// and carry their passes in the report.
+    /// the detail of the check that passed, and a pass every other run
+    /// records carries the detail of the grant check that passed them,
+    /// whose verdict a passed grant check of the set answers: a run
+    /// whose grant check answers with no detail rejects the entry.
     ///
     /// The schedule is the only part of the evaluation whose order a
     /// caller may choose, and the choice is canonical: every run reads
@@ -522,7 +673,11 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
     /// own ledger across the same runs and rejects a double assignment,
     /// and a log that carries one rejects under every order: one run
     /// consumes the position first and the other fails after it, so the
-    /// failing run differs and the decision does not.
+    /// failing run differs and the decision does not. A competition of
+    /// one position whose candidates consumed one leaf alike contests
+    /// the position altogether, which the fork rules and the verify
+    /// report instead of ranking, and the call order names no winner
+    /// the report depends on.
     ///
     /// The governing list is the locks list of the previous entry, and a
     /// genesis entry governs itself: its schedule runs over the binding
@@ -535,8 +690,8 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         committed: &Kvp,
         proposed: &Kvp,
         governing: &[LockBinding],
-        seed: &OneTimePairs,
-        record_seed: &OneTimePairs,
+        seed: &Arc<OneTimePairs>,
+        record_seed: &Arc<OneTimePairs>,
         authorization: &crate::proposal::RunAuthority,
         schedule: &[crate::proposal::RequiredRun],
         factory: &F,
@@ -556,14 +711,18 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         }
         // the schedule is the sole authority for the order of the op and
         // binding runs of the target, and the entry-authorization run
-        // goes first
-        let mut ledger = seed.clone();
+        // goes first. The ledger the runs thread starts empty, and each
+        // run's own record replaces it wholesale, so the next run's
+        // carry joins the shared seed the runs read: the pass copies no
+        // threaded record over the runs, and the ledger stays as small
+        // as the entry's own consumption
+        let mut ledger = OneTimePairs::new();
 
         // the entry-authorization run, whose pass must carry the detail
         // of the check that passed
         let pass = match authorization {
             crate::proposal::RunAuthority::Authorization(lock) => {
-                let provider = factory.for_run(*lock.purpose(), &ledger);
+                let provider = factory.for_run(*lock.purpose(), Arc::clone(seed), &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::EntryContext::new(
                     &mut stack,
@@ -580,12 +739,38 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 ledger = F::consumed(&provider);
                 let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
                 let pass = authorization_pass(pass, entry)?;
+                if let Some(detail) = pass.detail.as_ref()
+                    && let Some(leaf) = detail.leaf
+                    && seed
+                        .positions(&detail.key)
+                        .is_some_and(|spent| spent.contains(&leaf))
+                {
+                    return Err(LogError::StaleLeafSpent {
+                        msg: format!(
+                            "the pass detail of the entry re-runs the leaf {} the seed carries",
+                            leaf
+                        ),
+                        seqno: Some(entry.seqno().as_u64()),
+                        entry_link: Some(entry.address().clone()),
+                        key: detail.key.clone(),
+                        leaf,
+                    }
+                    .into());
+                }
                 recovery_rotation_rule(committed, &pass, entry)?;
                 primary_rotation_rule(committed, &pass, entry)?;
                 pass
             }
-            crate::proposal::RunAuthority::Genesis(lock) => {
-                let provider = factory.for_run(Purpose::EventAuthorization, &ledger);
+            crate::proposal::RunAuthority::Genesis(lock, ephemeral) => {
+                // the leaf the identity commit spent is spent: the run's
+                // own ledger carries the commit's leaf 0 ahead of any
+                // run, so the detached genesis proof whose one-time
+                // signature re-runs the commit's leaf rejects at the
+                // run's own ledger, and the two-leaf pool of the
+                // identity key leaves leaf 1 the pass spends alone
+                ledger.insert(ephemeral, 0);
+                let provider =
+                    factory.for_run(Purpose::EventAuthorization, Arc::clone(seed), &ledger);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::GenesisContext::new(
                     &mut stack,
@@ -602,6 +787,46 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 ledger = F::consumed(&provider);
                 let pass = run_pass_of(outcome, "the entry-authorization run", entry)?;
                 let pass = authorization_pass(pass, entry)?;
+                if let Some(detail) = pass.detail.as_ref()
+                    && let Some(leaf) = detail.leaf
+                    && (seed
+                        .positions(&detail.key)
+                        .is_some_and(|spent| spent.contains(&leaf))
+                        || (detail.key.as_slice() == ephemeral && leaf == 0))
+                {
+                    return Err(LogError::StaleLeafSpent {
+                        msg: format!(
+                            "the pass detail of the entry re-runs the leaf {} the seed carries",
+                            leaf
+                        ),
+                        seqno: Some(entry.seqno().as_u64()),
+                        entry_link: Some(entry.address().clone()),
+                        key: detail.key.clone(),
+                        leaf,
+                    }
+                    .into());
+                }
+                // the leaf-1 rule of the genesis pass: the depth-one pool of
+                // the identity key rides one leaf per signature, the commit's
+                // leaf 0 rode the seeds, and the pass whose detail names the
+                // identity key names leaf 1 alone
+                if let Some(detail) = pass.detail.as_ref()
+                    && detail.key.as_slice() == ephemeral
+                    && let Some(leaf) = detail.leaf
+                    && leaf != 1
+                {
+                    return Err(LogError::StaleLeafSpent {
+                        msg: format!(
+                            "the genesis pass of the entry rides leaf {leaf}, the \
+                             leaf the identity commit spent"
+                        ),
+                        seqno: Some(entry.seqno().as_u64()),
+                        entry_link: Some(entry.address().clone()),
+                        key: detail.key.clone(),
+                        leaf,
+                    }
+                    .into());
+                }
                 recovery_rotation_rule(committed, &pass, entry)?;
                 pass
             }
@@ -616,7 +841,7 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         let mut reported: Vec<(&str, usize, ReportedRun)> = Vec::with_capacity(schedule.len());
         for run in schedule {
             let lock = governing[run.binding].lock();
-            let provider = factory.for_run(*lock.purpose(), &ledger);
+            let provider = factory.for_run(*lock.purpose(), Arc::clone(seed), &ledger);
             let mut stack = multi_proof::Stack::new();
             let op = run.op.and_then(|index| entry.ops().get(index));
             let seat = run.seat(governing, entry.locks());
@@ -670,12 +895,23 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         // the exact-proofs rule over the carried proof names
         crate::proposal::check_exact_proofs(entry, governing)?;
 
-        let consumed = consume_delta(&ledger, record_seed);
+        // the positions the entry's runs consumed over the record the
+        // pass threads. The runs whose seed reads over the record — the
+        // appended entry's merged seed — add the positions their seed
+        // carries beside the record, whose walk the entry of the pass
+        // pays once
+        let mut consumed = consume_delta(&ledger, record_seed);
+        if !Arc::ptr_eq(seed, record_seed) {
+            consumed.merge(&consume_delta(seed, record_seed));
+        }
         Ok(EntryRun {
             pass,
             runs: targets,
-            record: ledger,
             consumed,
+            // the newly retired key bytes the key-return rule of the
+            // entry leaves, which the pass extends its threaded set
+            // with after the entry passes
+            retired: BTreeSet::new(),
         })
     }
 
@@ -710,10 +946,13 @@ struct EntryRun {
     pass: Pass,
     /// the target runs of the pass, in the canonical report order
     runs: Vec<ReportedRun>,
-    /// the record the pass holds after the entry
-    record: OneTimePairs,
-    /// the positions the entry's runs consumed over the seed
+    /// the positions the entry's runs consumed over the record the
+    /// pass threads
     consumed: OneTimePairs,
+    /// the newly retired key bytes the entry's key-return rule leaves,
+    /// which the pass extends its threaded set with after the entry
+    /// passes
+    retired: BTreeSet<Vec<u8>>,
 }
 
 /// the pass of one entry-authorization run, with the detail rule
@@ -1040,6 +1279,83 @@ fn primary_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<
     Ok(())
 }
 
+/// the key-return rule of the key management
+///
+/// A key publication a former entry replaces at a `/keys/` path retires
+/// its bytes, and a key publication a former entry deletes retires its
+/// bytes: every later entry of the walk carries the retired bytes out
+/// of the tree, and an op of one whose bytes were put back at one
+/// `/keys/` path of the tree, at the path the key retired from or at
+/// any other, rejects on [`LogError::KeyReturned`]. A key that returns
+/// at a fresh publication reruns the key management decision the
+/// retired key would still have to answer for, whose proofs the walk
+/// cannot re-open, so the walk holds the retired bytes out of the tree
+/// instead of ranking them.
+///
+/// The rule holds the retired set per op of the entry in order: an
+/// entry whose op replaces a key and whose later op puts the replaced
+/// bytes back under the tree rejects on its own ops, with no second
+/// entry to blame. A publication whose value is the committed value of
+/// its path retires nothing and returns nothing, which keeps the
+/// rotation entries whose ops re-publish a standing key alongside the
+/// fresh one, and a publication at a path the committed state carries
+/// no value at retires nothing. A delete op under the tree would
+/// retire the bytes it removes: the gate rejects a delete at a
+/// `/keys/` path before the walk, so the branch is the walk's own
+/// defense, and no appended entry reads it.
+///
+/// The rule reads the committed state alone, whose key values no run
+/// writes, and it opens no run: the check is leaf-safe, and the newly
+/// retired bytes it returns join the set the walk threads across the
+/// entries after the entry, whose threaded set the rule reads without
+/// a copy. The pass builds the set
+/// deterministically in every replay of the log, so the record rides
+/// the walk and not the log, and the genesis entries seed the set
+/// clean, because a genesis state carries no key value.
+///
+/// # Errors
+///
+/// Reports [`LogError::KeyReturned`] when an op of the entry puts
+/// bytes back under `/keys/` that a former entry of the walk retired.
+fn key_return_rule(
+    entry: &Entry,
+    committed: &Kvp,
+    retired: &BTreeSet<Vec<u8>>,
+) -> Result<BTreeSet<Vec<u8>>, crate::Error> {
+    let returned = |path: &Key| LogError::KeyReturned {
+        path: path.to_string(),
+        seqno: Some(entry.seqno().as_u64()),
+        entry_link: Some(entry.address().clone()),
+    };
+    // the keys the entry retires itself: the ops of the entry read the
+    // committed bytes alone, whose values no run writes, so one local
+    // set beside the threaded set answers the return checks of the
+    // entry's own ops without a copy of the threaded set
+    let mut fresh: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for op in entry.ops() {
+        match op {
+            Op::Update(path, Value::Data(bytes)) if crate::proposal::under_keys_path(path) => {
+                if retired.contains(bytes) || fresh.contains(bytes) {
+                    return Err(returned(path).into());
+                }
+                match committed.get_value(path) {
+                    Some(Value::Data(past)) if past != bytes => {
+                        fresh.insert(past.clone());
+                    }
+                    _ => {}
+                }
+            }
+            Op::Delete(path) if crate::proposal::under_keys_path(path) => {
+                if let Some(Value::Data(past)) = committed.get_value(path) {
+                    fresh.insert(past.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(fresh)
+}
+
 /// the data bytes of one key value of the committed state, if it reads
 fn committed_value(committed: &Kvp, path: &Key) -> Option<Vec<u8>> {
     match committed.get_value(path) {
@@ -1171,6 +1487,13 @@ fn consume_delta(after: &OneTimePairs, before: &OneTimePairs) -> OneTimePairs {
 /// carries no entry of, and [`LogError::UnexpectedLipmaaLink`] for a
 /// link at a position that is not a lipmaa position.
 fn check_lipmaa(entry: &Entry, entries: &[(Cid, &Entry)]) -> Result<(), crate::Error> {
+    // the checked arithmetic of the backlink: a sequence number whose
+    // certificate walk leaves the u64 range rejects before any lipmaa
+    // computation runs
+    let raw_seqno = entry.seqno().as_u64();
+    if crate::lipmaa::checked_lipmaa(raw_seqno).is_none() {
+        return Err(LogError::SeqnoBeyondLipmaa { seqno: raw_seqno }.into());
+    }
     if entry.seqno().is_lipmaa() {
         let expected = entry.seqno().lipmaa();
         let target = entries
@@ -1209,7 +1532,64 @@ fn check_lipmaa(entry: &Entry, entries: &[(Cid, &Entry)]) -> Result<(), crate::E
     Ok(())
 }
 
+/// the indexed lipmaa rules of the chain
+///
+/// The check reads its target from the seqno-indexed links the pass
+/// built once, whose lookup the lipmaa positions carry one log-n time
+/// over the whole pass: a link at a lipmaa position names the exact
+/// address of its target, and a link at a position that is not a lipmaa
+/// position is the null form.
+///
+/// # Errors
+///
+/// Reports [`LogError::InvalidLipmaaLink`] for a link that names
+/// another target, [`LogError::VerifyFailed`] for a target the chain
+/// carries no entry of, and [`LogError::UnexpectedLipmaaLink`] for a
+/// link at a position that is not a lipmaa position.
+fn check_lipmaa_indexed(entry: &Entry, links: &BTreeMap<u64, Cid>) -> Result<(), crate::Error> {
+    // the checked arithmetic of the backlink: a sequence number whose
+    // certificate walk leaves the u64 range rejects before any lipmaa
+    // computation runs
+    let raw_seqno = entry.seqno().as_u64();
+    if crate::lipmaa::checked_lipmaa(raw_seqno).is_none() {
+        return Err(LogError::SeqnoBeyondLipmaa { seqno: raw_seqno }.into());
+    }
+    if entry.seqno().is_lipmaa() {
+        let expected = entry.seqno().lipmaa();
+        match links.get(&expected.as_u64()) {
+            Some(target) => {
+                if entry.lipmaa() != target {
+                    return Err(LogError::InvalidLipmaaLink {
+                        seqno: entry.seqno().as_u64(),
+                        expected_target: expected.as_u64(),
+                        actual_link: None,
+                    }
+                    .into());
+                }
+            }
+            None => {
+                return Err(LogError::VerifyFailed {
+                    msg: format!(
+                        "the lipmaa target entry at seqno {} is not in the log",
+                        expected.as_u64()
+                    ),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                }
+                .into());
+            }
+        }
+    } else if !entry.lipmaa().is_null() {
+        return Err(LogError::UnexpectedLipmaaLink {
+            seqno: entry.seqno().as_u64(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// the committed state one fork position fixes
+#[derive(Clone)]
 struct ForkState {
     /// the entry position of the fork in the pass order, which carries
     /// none for a fork before the first entry
@@ -1217,10 +1597,13 @@ struct ForkState {
     /// the replay state the entries before the fork leave, which the
     /// candidates verify against
     committed: Kvp,
+    /// the retired key bytes the entries before the fork leave, which
+    /// the candidates' key-return checks read
+    retired: BTreeSet<Vec<u8>>,
     /// the one-time record the entries before the fork leave, which the
-    /// candidates' runs seed from and none of the leaves the entries at
-    /// and after the fork consumed carry
-    seed: OneTimePairs,
+    /// candidates' runs share by reference count, and none of the
+    /// leaves the entries at and after the fork consumed carry
+    seed: Arc<OneTimePairs>,
     /// the sequence number of the last entry before the fork
     previous: u64,
     /// the address form the candidates carry in their previous link
@@ -1238,8 +1621,12 @@ struct ForkState {
 /// # Errors
 ///
 /// Reports the first replay failure of the prefix.
-fn fork_state(log: &Log, seqno: u64) -> Result<ForkState, crate::Error> {
-    let mut pass = build_pass(log, None, None, PlogProviders);
+fn fork_state<F: ProviderFactory>(
+    log: &Log,
+    seqno: u64,
+    factory: F,
+) -> Result<ForkState, crate::Error> {
+    let mut pass = build_pass(log, None, None, factory, false, false, None);
     let position = pass
         .entries
         .partition_point(|(_, entry)| entry.seqno().as_u64() < seqno);
@@ -1254,10 +1641,36 @@ fn fork_state(log: &Log, seqno: u64) -> Result<ForkState, crate::Error> {
     Ok(ForkState {
         position,
         committed: pass.state.clone(),
-        seed: pass.record.clone(),
+        retired: pass.retired.clone(),
+        seed: Arc::clone(&pass.record),
         previous,
         previous_link,
     })
+}
+
+/// the threshold recovery resubmission of one frozen position
+///
+/// The freeze of a contested position lets one entry through: the one
+/// whose entry-authorization run gave the threshold recovery check at
+/// the count-zero check over the committed recovery key the state
+/// before the position carries. The detail of a primary-authorized
+/// entry of the frozen history names the primary, and every other
+/// key's detail re-opens no frozen position.
+///
+/// The rotation rules the shared entry verification runs force the
+/// fresh standing set on the entry the tier authorizes, so the shape
+/// is the whole freeze exception the append reads.
+fn is_recovery_resubmission(fork: &ForkState, run: &ForkRun) -> bool {
+    if run.reported.pass.count.as_u32() != 0 {
+        return false;
+    }
+    let Some(detail) = run.reported.pass.detail.as_ref() else {
+        return false;
+    };
+    let Ok(recovery) = Key::try_from(RECOVERY_KEY_PATH) else {
+        return false;
+    };
+    committed_value(&fork.committed, &recovery).is_some_and(|committed| committed == detail.key)
 }
 
 /// one verified competing entry of a fork
@@ -1276,20 +1689,22 @@ struct ForkRun {
 /// continuity against the previous sequence number, the previous link,
 /// and the lipmaa rules come first, then the lock runs over a fresh
 /// provider of the candidate alone. Seed and record seed are the same
-/// record, for there is no committed site seed in a fork: the seed
-/// carries none of the leaves the entries at and after the fork
-/// position consumed, and no state passes from one candidate to the
-/// next.
+/// caller-chosen record, and no state passes from one candidate to the
+/// next: the append arms replay the record the entries before the fork
+/// position leave, whose plain form carries none of the leaves the
+/// entries at and after the fork position consumed, and the candidate
+/// arms overlay the site's committed record of the spent leaves.
 ///
 /// # Errors
 ///
 /// Reports the rejections of the chain checks and the runs of the
 /// candidate.
-fn validate_fork_candidate(
+fn validate_fork_candidate<F: ProviderFactory>(
     entry: &Entry,
     vlad_bytes: &[u8],
     fork: &ForkState,
     entries: &[(Cid, &Entry)],
+    factory: F,
 ) -> Result<ForkRun, crate::Error> {
     // the log identity: the candidate identifies the log's own VLAD, in
     // the canonical byte form of the VLAD
@@ -1353,15 +1768,21 @@ fn validate_fork_candidate(
         &governing,
         &fork.seed,
         &fork.seed,
-        &PlogProviders,
+        &fork.retired,
+        &factory,
     )?;
     let EntryRun {
         pass,
         runs,
-        record,
         consumed,
+        ..
     } = run;
     let count = pass.count;
+    // the record the candidate's replay holds: the seed of the fork
+    // with the leaves the candidate's runs consumed, a copy the
+    // candidate pays over the seed it shared
+    let mut record = (*fork.seed).clone();
+    record.merge(&consumed);
     Ok(ForkRun {
         reported: ReportedEntry {
             count,
@@ -1405,17 +1826,167 @@ fn pass_entries(log: &Log) -> Vec<(Cid, &Entry)> {
     entries
 }
 
+/// the seqno-addressed links of one entry map, the index the lipmaa
+/// check and the chain facts read
+fn pass_links(entries: &Entries) -> BTreeMap<u64, Cid> {
+    entries
+        .iter()
+        .map(|(link, entry)| (entry.seqno().as_u64(), link.clone()))
+        .collect()
+}
+
+/// the anchor rejection of one pass over the entries of a log
+///
+/// The foot and the head links name the chain: an empty log carries the
+/// null links alone, and a log that carries entries anchors its foot at
+/// the genesis entry and its head at the entry at the highest sequence
+/// number. A link outside the chain rejects the pass at its first item.
+fn anchor_error(log: &Log, entries: &[(Cid, &Entry)]) -> Option<crate::Error> {
+    let first = entries.first()?;
+    if log.foot != first.0 {
+        return Some(LogError::FootLinkMismatch.into());
+    }
+    let last = entries.last().expect("the pass carries its first entry");
+    if log.head != last.0 {
+        return Some(LogError::HeadLinkMismatch.into());
+    }
+    None
+}
+
+/// the one-time pairs two or more of the records hold alike
+///
+/// The contested-position pairs of a competition: a `(key, position)`
+/// pair two entries of one position consumed alike is the leaf the
+/// same check signed twice, and the pair names the position's
+/// contest. The list ascends by key and position, so the report is a
+/// pure function of the sets.
+fn shared_over(sets: &[&OneTimePairs]) -> Vec<(Vec<u8>, u64)> {
+    let mut counts: BTreeMap<(Vec<u8>, u64), usize> = BTreeMap::new();
+    for &set in sets {
+        for (key, positions) in set.iter() {
+            for position in positions {
+                *counts.entry((key.clone(), *position)).or_default() += 1;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|((key, position), count)| (count >= 2).then_some((key, position)))
+        .collect()
+}
+
+/// the contested positions the log's committed record keeps, one pair
+/// list per position
+///
+/// The record parse is the best effort read of the markers: a record
+/// that does not decode carries no markers for the pass, whose
+/// rejection rides the record's own parse at the append instead. The
+/// markers stay unresolved until the resubmission the freeze lets
+/// through un-records the position at its commit: no shape of the map
+/// resolves a marker the record keeps.
+fn record_contests(log: &Log) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
+    match OneTimePairs::parse(&log.consumed_one_time) {
+        Ok(record) => record
+            .contested()
+            .map(|(seqno, shared)| (seqno, shared.iter().cloned().collect()))
+            .collect(),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+/// the shared pairs of every duplicated position of the map
+///
+/// Every position two entries of the map carry names a fork, and the
+/// isolated validations of its entries over the state before the
+/// position give the pairs the entries consumed alike. A position
+/// whose validations share one pair contests: the shared pairs name
+/// the contest, and the freeze rejects every entry the freeze holds
+/// the log to. A position whose validations share no pair, or whose
+/// entries validate none, stays the plain fork the continuity checks
+/// reject: no pair, no contest.
+///
+/// The helper stands on its own replay builds, which collect no
+/// contested report of their own: the map the helper walks and the
+/// map the caller walks are the same, so the collection nests no
+/// further. The isolated validations are the detection's diagnostic
+/// pass, and they ride the default provider set: the pairs the map
+/// shape holds are a property of the entries, and the site policy the
+/// caller carries rides the fork calls
+/// ([`Log::resolve_fork_with`], [`Log::try_replace_with`]) and the
+/// append's resubmission instead.
+fn map_contested_pairs(log: &Log, entries: &[(Cid, &Entry)]) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
+    let mut contested = BTreeMap::new();
+    let vlad_bytes = log.vlad.encode_into();
+    // the duplicated positions of the seqno-ascending list are
+    // adjacent, so one scan groups them
+    let mut start = 0;
+    while start < entries.len() {
+        let seqno = entries[start].1.seqno().as_u64();
+        let mut end = start + 1;
+        while end < entries.len() && entries[end].1.seqno().as_u64() == seqno {
+            end += 1;
+        }
+        if end - start > 1
+            && let Ok(fork) = fork_state(log, seqno, PlogProviders)
+        {
+            // the isolated validations of the duplicates over the
+            // state the position's predecessor leaves
+            let mut sets: Vec<OneTimePairs> = Vec::new();
+            for (_, duplicate) in &entries[start..end] {
+                if let Ok(run) =
+                    validate_fork_candidate(duplicate, &vlad_bytes, &fork, entries, PlogProviders)
+                {
+                    sets.push(run.reported.consumed);
+                }
+            }
+            let refs: Vec<&OneTimePairs> = sets.iter().collect();
+            let shared = shared_over(&refs);
+            if !shared.is_empty() {
+                contested.insert(seqno, shared);
+            }
+        }
+        start = end;
+    }
+    contested
+}
+
+/// the contested positions a log carries, one pair list per position
+///
+/// The map shape holds every position two entries of the map carry,
+/// and the contested section the log's committed record keeps holds
+/// every position whose frozen incumbent still stands. The shared
+/// pairs of the map shape come from the isolated validations of its
+/// entries, and the record carries its own.
+fn contested_map(log: &Log) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
+    let mut contested = map_contested_pairs(log, &pass_entries(log));
+    let record_contested = record_contests(log);
+    for (seqno, pairs) in record_contested {
+        contested.entry(seqno).or_insert(pairs);
+    }
+    contested
+}
+
 /// build the verification pass over the entries of one log
 ///
 /// The entries sort by sequence number under a stable sort, so equal
 /// sequence numbers keep the ascending link order of the map and every
 /// sequence-number competition rejects in the continuity checks before
-/// any run reads it.
+/// any run reads it. A pass whose `collect_contested` flag stands
+/// reports the duplicated positions of the map as the contested
+/// positions whose shared pairs the isolated validations name, over
+/// the state before each position; a pass that collects none keeps the
+/// plain continuity rejection and serves the internal replays, whose
+/// contested maps the gates reject ahead of them. The limit stops the
+/// pass before its first entry at or above the sequence number, and
+/// carries none for an unbounded pass.
 fn build_pass<'a, F: ProviderFactory>(
     log: &'a Log,
     committed_seed: Option<&OneTimePairs>,
     appended: Option<&Entry>,
     factory: F,
+    anchors: bool,
+    collect_contested: bool,
+    limit: Option<u64>,
 ) -> VerifyIter<'a, F> {
     let entries = pass_entries(log);
     let appended = appended.and_then(|appended| {
@@ -1423,8 +1994,24 @@ fn build_pass<'a, F: ProviderFactory>(
             .iter()
             .position(|(link, _)| link == appended.address())
     });
+    let anchor = if anchors {
+        anchor_error(log, &entries)
+    } else {
+        None
+    };
+    let contested_pairs = if collect_contested {
+        map_contested_pairs(log, &entries)
+    } else {
+        BTreeMap::new()
+    };
+    let record_contested = record_contests(log);
+    let links: BTreeMap<u64, Cid> = entries
+        .iter()
+        .map(|(link, entry)| (entry.seqno().as_u64(), link.clone()))
+        .collect();
     VerifyIter {
         entries,
+        anchor,
         count: 0,
         previous: 0,
         previous_link: Cid::null(),
@@ -1433,8 +2020,13 @@ fn build_pass<'a, F: ProviderFactory>(
         vlad_bytes: log.vlad.encode_into(),
         committed_seed: committed_seed.cloned(),
         appended,
-        record: OneTimePairs::new(),
+        record: Arc::new(OneTimePairs::new()),
         factory,
+        contested_pairs,
+        record_contested,
+        limit,
+        retired: BTreeSet::new(),
+        links,
     }
 }
 
@@ -1452,25 +2044,55 @@ impl Log {
     /// verify every entry of the log, in sequence number order
     ///
     /// The pass replays from an empty state and an empty ledger, and the
-    /// site's committed record plays no role: every entry re-owns the
-    /// leaves its own runs consumed. Each item carries the pass of the
-    /// entry-authorization run, the entry, the state the entry's
-    /// ops leave, and the one-time positions the entry's runs consumed.
-    /// The first failure ends the pass.
+    /// site's committed record plays no role in the leaf rule: every
+    /// entry re-owns the leaves its own runs consumed. The anchor rules
+    /// of the chain run before any entry: the foot and the head links
+    /// name the genesis entry and the entry at the highest sequence
+    /// number, and a link outside the chain ends the pass at its first
+    /// item. Each item carries the pass of the entry-authorization run,
+    /// the entry, the state the entry's ops leave, and the one-time
+    /// positions the entry's runs consumed. The first failure ends the
+    /// pass.
+    ///
+    /// The contested positions the log carries end the pass at their
+    /// report: the position two entries of the map carry, and the
+    /// position the site's committed record keeps while the frozen
+    /// incumbent stands. The report names the one-time pairs the
+    /// competition consumed alike, and the entries before the position
+    /// are the state the pass left behind it
+    /// ([`Log::verify_until`] carries them alone).
     pub fn verify(&self) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + '_ {
         self.verify_with(PlogProviders)
+    }
+
+    /// verify the entries of the log before one sequence number
+    ///
+    /// The pass replays exactly as [`Log::verify`] does over the
+    /// entries below `position`, and stops before the first entry at
+    /// or above the sequence number: the state the items leave is the
+    /// trusted state before the position, which the recovery
+    /// resubmission of a contested position builds over. The failures
+    /// of the entries below the limit report the same way
+    /// [`Log::verify`] reports them, so a contest below the position
+    /// still ends the pass at its report.
+    pub fn verify_until(
+        &self,
+        position: u64,
+    ) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + '_ {
+        build_pass(self, None, None, PlogProviders, true, true, Some(position))
     }
 
     /// verify every entry of the log over a caller's provider factory
     ///
     /// The pass replays exactly as [`Log::verify`] does, except that
     /// every run's provider comes from `factory`: one provider per run
-    /// built by [`ProviderFactory::for_run`] over the run's purpose and
-    /// the threaded ledger, and one
-    /// [`ProviderFactory::consumed`] snapshot per run back into the
-    /// ledger. A provider whose check verdicts carry pass detail serves
-    /// the pass fully; a provider the caller owns serves its own schemes
-    /// under the wire the log fixes.
+    /// built by [`ProviderFactory::for_run`] over the run's purpose,
+    /// the record the pass threads — which the runs share by reference
+    /// count — and the carry of the entry's earlier runs, and one
+    /// [`ProviderFactory::consumed`] record of the run's own additions
+    /// back. A provider whose check verdicts carry pass detail serves
+    /// the pass fully; a provider the caller owns serves its own
+    /// schemes under the wire the log fixes.
     ///
     /// The factory moves into the pass, so the caller passes an owned
     /// factory or a reference to one it holds: a reference type
@@ -1480,7 +2102,90 @@ impl Log {
         &self,
         factory: F,
     ) -> impl Iterator<Item = Result<ReportedEntry, crate::Error>> + use<'_, F> {
-        build_pass(self, None, None, factory)
+        build_pass(self, None, None, factory, true, true, None)
+    }
+
+    /// Reports the rejection [`ProposalError::ConsumedState`] for a
+    /// site record that does not decode.
+    pub fn one_time_record(&self) -> Result<OneTimePairs, crate::Error> {
+        let record = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
+            ProposalError::ConsumedState {
+                msg: why.to_string(),
+            }
+        })?;
+        Ok(record)
+    }
+
+    /// restore a persisted one-time record over the log's own
+    ///
+    /// The restore merges the persisted record into the site's
+    /// committed record, and the merge only adds: every leaf position,
+    /// contested position, and contested pair the persisted record
+    /// holds joins the site's record, and the restore removes none. A
+    /// missing or old persisted record therefore cannot un-spend a
+    /// leaf the log holds: the positions the site's record keeps stay
+    /// consumed across the restore, and the append keeps rejecting
+    /// every leaf position the merged record carries.
+    ///
+    /// The caller persists the bytes of [`Log::one_time_record`]
+    /// beside the log's wire form and restores them over the decoded
+    /// log, whose record the decode rebuilds from the log's own
+    /// entries. The rebuild carries none of the leaves the foreign
+    /// fork candidates consumed, for the log's entries name their own
+    /// runs alone, and the persisted record is the only place the
+    /// foreign leaves stay spent.
+    ///
+    /// # Errors
+    ///
+    /// Reports the rejection [`ProposalError::ConsumedState`] for a
+    /// site record that does not decode, and the record export
+    /// rejection for a merged record the canonical export form
+    /// rejects.
+    pub fn restore_one_time_record(&mut self, record: &OneTimePairs) -> Result<(), crate::Error> {
+        let mut merged = self.one_time_record()?;
+        merged.merge(record);
+        self.consumed_one_time = merged.export()?;
+        Ok(())
+    }
+
+    /// rebuild the site's one-time record from the log's own entries
+    ///
+    /// The decode of a log carries none of the record the site keeps,
+    /// and the decode rebuilds it from the log's own entries: the
+    /// entries replay over the chain rules, whose threaded ledger names
+    /// the leaves the entries' runs consumed, and the record the replay
+    /// threads becomes the site's record. The leaves the foreign fork
+    /// candidates consumed stay out of the rebuild, for the log's
+    /// entries name their own runs alone, and the caller's persisted
+    /// record is the only place they stay spent. The rebuild fails
+    /// closed: a log whose entries fail the replay decodes to no log.
+    ///
+    /// # Errors
+    ///
+    /// Reports the first replay failure of the entries, and the record
+    /// export rejection for a replay record the canonical export form
+    /// rejects.
+    pub(crate) fn rebuild_one_time_record(&mut self) -> Result<(), crate::Error> {
+        let mut pass = build_pass(self, None, None, PlogProviders, false, false, None);
+        for item in &mut pass {
+            item?;
+        }
+        // the pass left the verified chain facts, and the decode the
+        // rebuild serves seizes them: the appends of the decoded log
+        // check against the verified state alone. The facts leave the
+        // pass ahead of the site writes, so the pass borrow ends first
+        let verified = VerifiedChain {
+            committed: pass.state,
+            record: pass.record,
+            governing: pass.governing,
+            links: pass.links,
+            retired: pass.retired,
+            previous: pass.previous,
+            previous_link: pass.previous_link,
+        };
+        self.consumed_one_time = verified.record.export()?;
+        self.verified_chain = Some(verified);
+        Ok(())
     }
 
     /// try to add one entry to the log
@@ -1494,13 +2199,26 @@ impl Log {
     /// commit only after every step passes, so a rejected append leaves
     /// the log unchanged.
     ///
+    /// While the log carries a contested position, every entry rejects
+    /// on the report the position carries, except the recovery
+    /// resubmission the freeze lets through at the contested position,
+    /// which replaces the contested history
+    /// ([`Log::try_append`]'s freeze rules and its resubmission stand on
+    /// [`Log::verify_until`]'s trusted state).
+    ///
     /// # Errors
     ///
-    /// Reports [`EntryError::InvalidVersion`] for an entry whose version
-    /// differs from the current entry version, the import failure
-    /// [`ProposalError::ConsumedState`] for a malformed committed
-    /// record, the replay failure of the log, and the gate rejections of
-    /// [`crate::proposal::gate`].
+    /// Reports the malformed-record rejection
+    /// [`ProposalError::ConsumedState`] for a site record that does not
+    /// decode, [`LogError::Contested`] for every entry the contested
+    /// freeze rejects and for a resubmission the recovery tier did not
+    /// authorize, [`EntryError::InvalidVersion`] for an entry whose
+    /// version differs from the current entry version, the count
+    /// rejection [`LogError::TooManyEntries`] for an append whose log
+    /// already carries the entry count of the cap, the link rejection
+    /// [`LogError::DuplicateEntry`] for a re-append of a link the map
+    /// already carries, the replay failure of the log, and the gate
+    /// rejections of [`crate::proposal::gate`].
     pub fn try_append(&mut self, entry: &Entry) -> Result<(), crate::Error> {
         self.try_append_with(entry, PlogProviders)
     }
@@ -1510,12 +2228,15 @@ impl Log {
     /// The append re-verifies the whole log exactly as
     /// [`Log::try_append`] does, except that every run's provider comes
     /// from `factory`: the replay seeds the appended entry's runs from
-    /// the threaded ledger and the site's committed record, the runs
-    /// build their providers through [`ProviderFactory::for_run`], and
+    /// the threaded record and the site's committed record — shared
+    /// beside the runs, not copied per run — the runs build their
+    /// providers through [`ProviderFactory::for_run`], and
     /// the structural acceptance gate runs once more over the committed
     /// state the entry lands on. The entry, the head link, and the grown
     /// one-time record commit only after every step passes, so a
-    /// rejected append leaves the log unchanged.
+    /// rejected append leaves the log unchanged. The contested freeze of
+    /// the log and its resubmission ride this append the same way they
+    /// ride [`Log::try_append`].
     ///
     /// # Errors
     ///
@@ -1527,9 +2248,14 @@ impl Log {
         entry: &Entry,
         factory: F,
     ) -> Result<(), crate::Error> {
-        // the log plays only its own current entry version
-        if entry.version() != Version::CURRENT {
-            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+        // the entry-count cap of the log: the map carries one entry per
+        // link, and an append at the cap would carry the count of the
+        // log outside its limit, whose rejection the replay never
+        // reaches. The cap rejects before the contested gate, whose
+        // diagnostics pass never runs on a full log
+        let count = self.entries.len();
+        if count >= crate::limits::MAX_ENTRIES_PER_LOG {
+            return Err(LogError::TooManyEntries(count, crate::limits::MAX_ENTRIES_PER_LOG).into());
         }
         // the site's committed record, which seeds the appended entry
         let committed_seed = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
@@ -1537,30 +2263,299 @@ impl Log {
                 msg: why.to_string(),
             }
         })?;
-        // the fail-closed replay of the proposed log
+        // the contested gate of the log: while the log carries a
+        // contested position, every entry rejects on the report the
+        // position carries, except the recovery resubmission the freeze
+        // lets through at the contested position
+        if let Some((position, shared)) = contested_map(self).iter().next() {
+            return self.replace_contested(
+                *position,
+                shared.clone(),
+                &committed_seed,
+                entry,
+                factory,
+            );
+        }
+        // the log plays only its own current entry version
+        if entry.version() != Version::CURRENT {
+            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+        }
+        // the link the entry carries its content address at: a link the
+        // map already carries re-appends the same entry, and the anchor
+        // rule of the chain rejects the re-append before any replay
         let link = entry.address().clone();
+        if self.entries.contains_key(&link) {
+            return Err(LogError::DuplicateEntry(link).into());
+        }
+        // the fast path: the log's own append, replace, and rebuild
+        // paths keep the chain facts current, so a follow-up entry whose
+        // chain the facts hold checks against the verified state alone:
+        // the chain rules and the runs of the entry run like the replay
+        // runs them, and the replay of the entries the entry rides never
+        // runs twice
+        let quick = match self.verified_chain.as_ref() {
+            Some(chain) => {
+                chain.previous_link == self.head
+                    && chain.links.len() == self.entries.len()
+                    && chain.previous + 1 == entry.seqno().as_u64()
+                    && &chain.previous_link == entry.prev()
+                    && entry.vlad_bytes() == self.vlad.encode_into()
+                    && committed_seed.contested().next().is_none()
+            }
+            None => false,
+        };
+        if quick {
+            // the facts check out: the entry checks against the verified
+            // state alone, and the replay of the entries the entry rides
+            // never runs twice. The facts leave the log for the check,
+            // and a rejection restores them
+            let chain = self.verified_chain.take().expect("the chain facts hold");
+            let attempt = self.append_checked(entry, &chain, &committed_seed, factory);
+            if attempt.is_err() {
+                self.verified_chain = Some(chain);
+            }
+            return attempt;
+        }
+
+        // the fail-closed replay of the proposed log
         let mut pending = self.clone();
         pending.entries.insert(link.clone(), entry.clone());
-        let (mut record, committed_state) =
-            replay(&pending, Some(&committed_seed), entry, factory)?;
+        let seeds = replay(&pending, Some(&committed_seed), entry, factory)?;
 
         // the gate re-checks the structural duties over the state the
         // entry lands on: the well-formed log plays by them
         crate::proposal::gate(
             entry,
-            &committed_state,
+            &seeds.state_before,
             &governing_of(self, entry.seqno().as_u64()),
         )?;
 
         // the commit: the entry joins the map, the links advance, and
-        // the record grows in the pass record over the committed seed
+        // the record grows in the pass record over the committed seed.
+        // The chain facts the replay left renew in place, so the next
+        // follow-up entry rides the fast path
+        if self.entries.is_empty() {
+            self.foot = link.clone();
+        }
+        self.entries.insert(link.clone(), entry.clone());
+        self.head = link.clone();
+        let mut record = seeds.record.clone();
+        record.merge(&committed_seed);
+        self.consumed_one_time = record.export()?;
+        self.verified_chain = Some(VerifiedChain {
+            committed: seeds.state_after,
+            record: Arc::new(seeds.record),
+            governing: entry.locks().to_vec(),
+            links: pass_links(&pending.entries),
+            retired: seeds.retired,
+            previous: entry.seqno().as_u64(),
+            previous_link: link,
+        });
+        Ok(())
+    }
+
+    /// the fast-path append the chain facts hold
+    ///
+    /// The chain rules of the follow-up entry run over the verified
+    /// chain facts like the replay runs them over the entries it walks:
+    /// the seqno and the previous link are the facts the entry rides,
+    /// the lipmaa check reads the indexed links, and the runs, the
+    /// state, and the record apply over the verified committed state.
+    /// A rejection leaves the facts and the log unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Reports the rejections [`Log::try_append_with`] reports.
+    fn append_checked<F: ProviderFactory>(
+        &mut self,
+        entry: &Entry,
+        chain: &VerifiedChain,
+        committed_seed: &OneTimePairs,
+        factory: F,
+    ) -> Result<(), crate::Error> {
+        // the log plays only its own current entry version, which the
+        // append checks ahead of the chain rules
+        if entry.version() != Version::CURRENT {
+            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+        }
+        // the lipmaa rules of the chain: the seqno and the previous link
+        // are the facts the verified chain carried, and the lipmaa rules
+        // read the indexed links
+        check_lipmaa_indexed(entry, &chain.links)?;
+        let link = entry.address().clone();
+        let mut proposed = chain.committed.clone();
+        proposed
+            .apply_entry_ops_quiet(entry)
+            .map_err(|why| LogError::UpdateKvpFailed {
+                msg: why.to_string(),
+                seqno: Some(entry.seqno().as_u64()),
+                entry_link: Some(entry.address().clone()),
+            })?;
+        // the seed the entry's runs read: the threaded record and the
+        // site's committed record in addition, so every leaf position
+        // the record holds rejects the entry's runs. The merged seed is
+        // the one copy the entry pays, which its runs share by
+        // reference count
+        let seed = {
+            let mut seed = (*chain.record).clone();
+            seed.merge(committed_seed);
+            Arc::new(seed)
+        };
+        let run = VerifyIter::<F>::run_entry(
+            entry,
+            &chain.committed,
+            &proposed,
+            &chain.governing,
+            &seed,
+            &chain.record,
+            &chain.retired,
+            &factory,
+        )?;
+        // the gate re-checks the structural duties over the state the
+        // entry lands on
+        crate::proposal::gate(entry, &chain.committed, &chain.governing)?;
+        // the commit: the entry joins the map, the links advance, the
+        // record grows in the pass record over the additions the
+        // entry's runs consumed and the committed seed, and the chain
+        // facts renew in place
         if self.entries.is_empty() {
             self.foot = link.clone();
         }
         self.entries.insert(link.clone(), entry.clone());
         self.head = link;
-        record.merge(&committed_seed);
-        self.consumed_one_time = record.export();
+        let mut exported = (*chain.record).clone();
+        exported.merge(&run.consumed);
+        exported.merge(committed_seed);
+        self.consumed_one_time = exported.export()?;
+        let links = {
+            let mut links = chain.links.clone();
+            links.insert(entry.seqno().as_u64(), self.head.clone());
+            links
+        };
+        // the retired set the entry leaves: the set the chain threaded
+        // over the additions the entry's key-return rule leaves
+        let retired = {
+            let mut retired = chain.retired.clone();
+            retired.extend(run.retired);
+            retired
+        };
+        self.verified_chain = Some(VerifiedChain {
+            committed: proposed,
+            record: Arc::new(exported),
+            governing: entry.locks().to_vec(),
+            links,
+            retired,
+            previous: entry.seqno().as_u64(),
+            previous_link: self.head.clone(),
+        });
+        Ok(())
+    }
+
+    /// replace the entry at one contested position with the recovery
+    /// resubmission the freeze lets through
+    ///
+    /// While the log carries a contested position, the only entry the
+    /// append accepts is the one at the contested position whose
+    /// authorization run gives the threshold recovery check at count
+    /// zero over the committed recovery key before the position, whose
+    /// previous link names the entry before the position, and whose key
+    /// management the recovery rotation rules force fresh. The entry's
+    /// verification runs over the state and the frozen leaves the
+    /// position's predecessor leaves, so the leaves the site already
+    /// holds reject its runs like every other append. When the entry
+    /// passes, the entries at and after the position leave the map,
+    /// whose consumed leaves join the site's committed record, the
+    /// entry takes the position over the state the entries before it
+    /// leave, and the head link advances to the entry.
+    ///
+    /// Every other entry of a contested log rejects on the report the
+    /// position carries, and a resubmission whose pass the recovery
+    /// tier did not speak for rejects on the report too: the freeze
+    /// holds until the tier re-opens the log.
+    ///
+    /// # Errors
+    ///
+    /// Reports the replay failure of the log's own prefix, the
+    /// verification rejection of the entry, and
+    /// [`LogError::Contested`] for every entry of the log the freeze
+    /// rejects, including the resubmission the recovery tier did not
+    /// authorize.
+    fn replace_contested<F: ProviderFactory>(
+        &mut self,
+        position: u64,
+        shared: Vec<(Vec<u8>, u64)>,
+        record_seed: &OneTimePairs,
+        entry: &Entry,
+        factory: F,
+    ) -> Result<(), crate::Error> {
+        // the entry the freeze lets through sits at the contested
+        // position: every other entry of the log rejects on the report
+        // the position carries
+        let seqno = entry.seqno().as_u64();
+        if seqno != position {
+            return Err(LogError::Contested {
+                position,
+                pairs: shared,
+            }
+            .into());
+        }
+        // the state, the frozen leaves, and the chain fields before the
+        // contested position
+        let fork = fork_state(self, position, &factory)?;
+        let vlad_bytes = self.vlad.encode_into();
+        let entries = pass_entries(self);
+        // the frozen leaves: the site's committed record, the leaves
+        // the replay before the position holds, and the one-time leaves
+        // every duplicated entry of the position consumed, which the
+        // resubmission's own runs may not re-use
+        let mut frozen = record_seed.clone();
+        frozen.merge(&fork.seed);
+        for (_, duplicate) in &entries {
+            if duplicate.seqno().as_u64() != position {
+                continue;
+            }
+            if let Ok(run) =
+                validate_fork_candidate(duplicate, &vlad_bytes, &fork, &entries, &factory)
+            {
+                frozen.merge(&run.reported.consumed);
+            }
+        }
+        // the resubmission's verification over the frozen state and the
+        // frozen leaves, and the threshold recovery tier the freeze
+        // holds the entry to
+        let mut fork = fork;
+        fork.seed = Arc::new(frozen);
+        let run = validate_fork_candidate(entry, &vlad_bytes, &fork, &entries, &factory)?;
+        if !is_recovery_resubmission(&fork, &run) {
+            return Err(LogError::Contested {
+                position,
+                pairs: shared,
+            }
+            .into());
+        }
+        // the commit: everything at and after the position leaves the
+        // map, the entry takes the position, and the head link advances
+        // to the entry. The record keeps the frozen leaves and grows by
+        // the entry's own, and the contest the position carries
+        // un-records: the resubmission resolved it, and no marker the
+        // map shape resolves stands behind it
+        let mut record = (*fork.seed).clone();
+        record.merge(&run.reported.consumed);
+        record.un_contest(position);
+        self.consumed_one_time = record.export()?;
+        let later: Vec<Cid> = self
+            .entries
+            .iter()
+            .filter(|(_, later)| later.seqno().as_u64() >= position)
+            .map(|(link, _)| link.clone())
+            .collect();
+        for link in later {
+            self.entries.remove(&link);
+        }
+        let link = entry.address().clone();
+        self.entries.insert(link.clone(), entry.clone());
+        self.head = link;
+        self.verified_chain = None;
         Ok(())
     }
 
@@ -1574,7 +2569,15 @@ impl Log {
     /// own provider, the seed of every run is the record of the replay
     /// through the previous sequence number, and the seed carries none
     /// of the leaves the entries at and after the fork position
-    /// consumed. A candidate that fails one step of the entry
+    /// consumed. The one-time pairs of the competition join the call:
+    /// the candidates' own, and the incumbent's at the position when
+    /// the map carries one. A pair two or more of them consumed alike
+    /// contested the position, and every candidate of the position
+    /// drops: the call reports the contested position with the pairs it
+    /// shared, and names no winner for the comparison to keep. A full
+    /// tie of the rungs drops every candidate the same way.
+    ///
+    /// A candidate that fails one step of the entry
     /// verification leaves the candidate list and the call continues:
     /// the provider of the candidate alone rejects every leaf position
     /// the seed already holds, so the leaf rule of `select_winner` ranks
@@ -1587,10 +2590,40 @@ impl Log {
     /// Reports [`LadderError::NoCompetitor`] for an empty candidate
     /// list, [`LogError::ForkCandidatesDisagree`] for candidates that
     /// carry different sequence numbers or previous links, the first
-    /// replay failure of the log's own prefix, and
+    /// replay failure of the log's own prefix,
+    /// [`LogError::SeqnoBeyondLipmaa`] for a sequence number whose
+    /// lipmaa walk leaves the u64 range, [`LogError::ForkNotGenesis`]
+    /// for a candidate at the first position that is no genesis entry,
+    /// [`LogError::Contested`] for a position whose competition
+    /// consumed one pair alike or whose rungs tie in full, and
     /// [`LogError::ForkUnresolvable`] when no candidate verified
     /// against the committed state.
     pub fn resolve_fork(&self, candidates: &[Entry]) -> Result<usize, crate::Error> {
+        self.resolve_fork_with(candidates, PlogProviders)
+    }
+
+    /// resolve the winner of one fork competition over a caller's
+    /// provider factory
+    ///
+    /// The call resolves exactly as [`Log::resolve_fork`] does, except
+    /// that every provider the replay and the candidate validations
+    /// build comes from `factory`: the prefix of the log replays over
+    /// the factory's provider, and every candidate of the competition
+    /// runs over its own provider of the factory, whose seeded ledger
+    /// holds the leaves the prefix consumed. The site policy the
+    /// factory carries rides the competition the same way it rides
+    /// [`Log::verify_with`] and [`Log::try_append_with`].
+    ///
+    /// # Errors
+    ///
+    /// Reports the same rejections [`Log::resolve_fork`] reports, with
+    /// the provider calls the runs make answered by the factory's
+    /// provider.
+    pub fn resolve_fork_with<F: ProviderFactory>(
+        &self,
+        candidates: &[Entry],
+        factory: F,
+    ) -> Result<usize, crate::Error> {
         // an empty competition is the rejection the ladder reports
         if candidates.is_empty() {
             return Err(LadderError::NoCompetitor.into());
@@ -1615,15 +2648,66 @@ impl Log {
 
         // the state, the record, and the chain fields the fork position
         // fixes
-        let fork = fork_state(self, first.seqno().as_u64())?;
+        let fork = fork_state(self, first.seqno().as_u64(), &factory)?;
         let vlad_bytes = self.vlad.encode_into();
         let entries = pass_entries(self);
 
+        // the structural rules of the chain, which the pass enforces and
+        // which the candidate set shares: the candidates carry one
+        // sequence number and one previous link, so the rules read off
+        // the first candidate, and their rejection ends the call before
+        // any run
+        let raw_seqno = first.seqno().as_u64();
+        if crate::lipmaa::checked_lipmaa(raw_seqno).is_none() {
+            return Err(LogError::SeqnoBeyondLipmaa { seqno: raw_seqno }.into());
+        }
+        if fork.position == 0 && !first.is_genesis() {
+            return Err(LogError::ForkNotGenesis { seqno: raw_seqno }.into());
+        }
+
+        // the site's committed record, whose leaves the candidates'
+        // validation sees beyond the replay record the position leaves
+        let committed_seed = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
+            ProposalError::ConsumedState {
+                msg: why.to_string(),
+            }
+        })?;
+
+        // the incumbent's own consumed pairs at the position, which the
+        // replay of the plain fork yields: a pair a candidate shares with
+        // the incumbent keeps contesting the position through the
+        // shared-pair report below
+        let incumbent_set = entries
+            .get(fork.position)
+            .filter(|(_, own)| own.seqno().as_u64() == first.seqno().as_u64())
+            .and_then(|(_, own)| {
+                validate_fork_candidate(own, &vlad_bytes, &fork, &entries, &factory).ok()
+            })
+            .map(|run| run.reported.consumed);
+
+        // the candidate-validation seed: the replay record the position
+        // leaves over the site's committed record, and the incumbent's
+        // own consumed pairs leave it, for a leaf the incumbent spent
+        // alone the site record keeps while the incumbent stands
+        let mut overlay = (*fork.seed).clone();
+        overlay.merge(&committed_seed);
+        if let Some(incumbent) = incumbent_set.as_ref() {
+            overlay.exclude(incumbent);
+        }
+        let mut fork_candidates = fork.clone();
+        fork_candidates.seed = Arc::new(overlay);
+
         // the verified candidates, in call order, each over its own
-        // provider, and each with the seed of the fork position
+        // provider, and each with the overlay seed of the fork position
         let mut verified: Vec<(usize, ForkRun)> = Vec::new();
         for (index, candidate) in candidates.iter().enumerate() {
-            if let Ok(run) = validate_fork_candidate(candidate, &vlad_bytes, &fork, &entries) {
+            if let Ok(run) = validate_fork_candidate(
+                candidate,
+                &vlad_bytes,
+                &fork_candidates,
+                &entries,
+                &factory,
+            ) {
                 verified.push((index, run));
             }
         }
@@ -1637,14 +2721,44 @@ impl Log {
             .into());
         }
 
+        // the one-time pairs of the competition: every verified
+        // candidate's own, and the incumbent's at the position when the
+        // map carries one. A pair two or more of them consumed alike
+        // contested the position, whose candidates all drop.
+        let mut consumed: Vec<OneTimePairs> = verified
+            .iter()
+            .map(|(_, run)| run.reported.consumed.clone())
+            .collect();
+        if let Some(incumbent) = incumbent_set {
+            consumed.push(incumbent);
+        }
+        let refs: Vec<&OneTimePairs> = consumed.iter().collect();
+        let shared = shared_over(&refs);
+        if !shared.is_empty() {
+            return Err(LogError::Contested {
+                position: raw_seqno,
+                pairs: shared,
+            }
+            .into());
+        }
+
         // the ladder over the verified candidates, with the record of
-        // the replay before the fork position
+        // the replay before the fork position. A full tie of the rungs
+        // drops every candidate, and the resolution names the contested
+        // position the report carries.
         let ladder_candidates: Vec<Candidate> = verified
             .iter()
             .map(|(_, run)| Candidate::from(&run.reported))
             .collect();
-        let winner = select_winner(&ladder_candidates, &fork.seed)?;
-        Ok(verified[winner].0)
+        match select_winner(&ladder_candidates, &fork.seed) {
+            Ok(winner) => Ok(verified[winner].0),
+            Err(LadderError::Equivocation { .. }) => Err(LogError::Contested {
+                position: raw_seqno,
+                pairs: Vec::new(),
+            }
+            .into()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// try to replace the entry at the sequence number of one competing
@@ -1655,12 +2769,22 @@ impl Log {
     /// sequence number, with the one-time rules of the fork, and the
     /// ladder compares the two: the log's own entry enters the ladder
     /// first, and the reported flag is `false` when the log's own entry
-    /// wins the comparison over the competing entry, which a full tie
-    /// of the rungs keeps. When the competing entry wins, the call
+    /// outranks the competing entry. When the competing entry outranks
+    /// the log's own entry, the call
     /// replaces the entry at the sequence number, discards every later
     /// entry of the log, advances the head link to the new entry, and
     /// keeps the one-time leaves of every discarded entry in the site's
     /// committed record, so a discarded entry cannot be appended again.
+    ///
+    /// The comparison holds the same contest rule the resolution holds:
+    /// a one-time pair the incumbent and the competitor consumed alike
+    /// contested the position, and so does a full tie of the rungs.
+    /// Every candidate of the position drops, the call rejects with the
+    /// report the position carries, and no replacement lands. The log's
+    /// own entries stay as they stand, and the site's committed record
+    /// keeps the contested position with the equivocating pairs and the
+    /// leaves the competition consumed, so the frozen position holds
+    /// until the recovery resubmission re-opens it.
     ///
     /// A competing entry that fails one step of the entry verification
     /// loses the comparison, and the call keeps the log unchanged.
@@ -1671,9 +2795,33 @@ impl Log {
     /// version differs from the current entry version,
     /// [`LogError::GenesisReplacement`] for a competing entry at the
     /// genesis sequence number, [`LogError::InvalidSeqno`] for a
-    /// sequence number no entry of the log carries, and the replay
-    /// failure of the log or the committed record of the site.
+    /// sequence number no entry of the log carries,
+    /// [`LogError::Contested`] for a position whose competition
+    /// consumed one pair alike or whose rungs tie in full, and the
+    /// replay failure of the log or the committed record of the site.
     pub fn try_replace(&mut self, entry: &Entry) -> Result<bool, crate::Error> {
+        self.try_replace_with(entry, PlogProviders)
+    }
+
+    /// try to replace the entry at the sequence number of one competing
+    /// entry over a caller's provider factory
+    ///
+    /// The call compares exactly as [`Log::try_replace`] does, except
+    /// that every provider the replay and the two candidates' runs
+    /// build comes from `factory`: the prefix of the log replays over
+    /// the factory's provider, and the log's own entry and the
+    /// competing entry run over their own providers of the factory.
+    ///
+    /// # Errors
+    ///
+    /// Reports the same rejections [`Log::try_replace`] reports, with
+    /// the provider calls the runs make answered by the factory's
+    /// provider.
+    pub fn try_replace_with<F: ProviderFactory>(
+        &mut self,
+        entry: &Entry,
+        factory: F,
+    ) -> Result<bool, crate::Error> {
         // the log plays only its own current entry version
         if entry.version() != Version::CURRENT {
             return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
@@ -1699,8 +2847,8 @@ impl Log {
 
         // the replay to the position, and the two verified competitors
         let seqno = entry.seqno().as_u64();
-        let replacement = {
-            let fork = fork_state(self, seqno)?;
+        let decision = {
+            let fork = fork_state(self, seqno, &factory)?;
             let vlad_bytes = self.vlad.encode_into();
             let entries = pass_entries(self);
             // the position names an entry of the log, or nothing takes
@@ -1711,53 +2859,117 @@ impl Log {
             };
             // the log's own entry carries the same rules, and its
             // replay failure is the replay failure of the log itself
-            let own = validate_fork_candidate(own_entry, &vlad_bytes, &fork, &entries)?;
-            let competitor = match validate_fork_candidate(entry, &vlad_bytes, &fork, &entries) {
+            let own = validate_fork_candidate(own_entry, &vlad_bytes, &fork, &entries, &factory)?;
+            // the competitor's seed: the replay record the position
+            // leaves over the site's committed record, and the
+            // incumbent's own consumed pairs leave it, for a pair a
+            // candidate shares with the incumbent keeps contesting the
+            // position through the shared-pair report below
+            let mut overlay = (*fork.seed).clone();
+            overlay.merge(&committed_seed);
+            overlay.exclude(&own.reported.consumed);
+            let mut fork_competitor = fork.clone();
+            fork_competitor.seed = Arc::new(overlay);
+            let competitor = match validate_fork_candidate(
+                entry,
+                &vlad_bytes,
+                &fork_competitor,
+                &entries,
+                &factory,
+            ) {
                 Ok(run) => run,
                 // a candidate that does not verify leaves the list,
                 // and with no candidate to compare the log remains the
                 // same
                 Err(_) => return Ok(false),
             };
-            // the ladder over the two verified competitors, with the
-            // record of the replay before the position
-            let ladder_candidates = [
-                Candidate::from(&own.reported),
-                Candidate::from(&competitor.reported),
-            ];
-            if select_winner(&ladder_candidates, &fork.seed)? == 0 {
-                None
+            // the contest the position holds: a pair the incumbent and
+            // the competitor consumed alike drops both, whose report
+            // the site's record keeps
+            let shared = shared_over(&[&own.reported.consumed, &competitor.reported.consumed]);
+            if shared.is_empty() {
+                // the ladder over the two verified competitors, with
+                // the record of the replay before the position: the
+                // full tie of the rungs drops both the same way
+                let ladder_candidates = [
+                    Candidate::from(&own.reported),
+                    Candidate::from(&competitor.reported),
+                ];
+                match select_winner(&ladder_candidates, &fork.seed) {
+                    Ok(0) => ReplaceDecision::Keeps,
+                    // the ladder names one winner index of the two, and
+                    // the competitor's index is the other
+                    Ok(_) => ReplaceDecision::Replaces(Box::new(competitor)),
+                    Err(LadderError::Equivocation { .. }) => {
+                        ReplaceDecision::Contested(Vec::new(), competitor.reported.consumed)
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             } else {
-                Some(competitor)
+                ReplaceDecision::Contested(shared, competitor.reported.consumed)
             }
         };
-        let Some(replacement) = replacement else {
-            // the log's own entry wins the rule, and the log remains
-            return Ok(false);
-        };
-
-        // the commit: the entry takes its position, every later entry
-        // of the log leaves the map, the head link advances, and the
-        // site's committed record keeps the leaves of the discarded
-        // entries
-        let mut record = committed_seed;
-        record.merge(&old_record);
-        record.merge(&replacement.record);
-        self.consumed_one_time = record.export();
-        let later: Vec<Cid> = self
-            .entries
-            .iter()
-            .filter(|(_, later)| later.seqno().as_u64() >= seqno)
-            .map(|(link, _)| link.clone())
-            .collect();
-        for link in later {
-            self.entries.remove(&link);
+        match decision {
+            ReplaceDecision::Keeps => {
+                // the log's own entry outranks the competitor, and the
+                // log remains
+                Ok(false)
+            }
+            ReplaceDecision::Contested(shared, competitor_leaves) => {
+                // the commit of the contest: the site's record keeps
+                // the contested position and the equivocating pairs,
+                // with the leaves the competition consumed, and the
+                // log's own entries stand
+                let mut record = committed_seed;
+                record.merge(&old_record);
+                record.merge(&competitor_leaves);
+                record.insert_contested(seqno, shared.clone());
+                self.consumed_one_time = record.export()?;
+                self.verified_chain = None;
+                Err(LogError::Contested {
+                    position: seqno,
+                    pairs: shared,
+                }
+                .into())
+            }
+            ReplaceDecision::Replaces(replacement) => {
+                // the commit: the entry takes its position, every later
+                // entry of the log leaves the map, the head link
+                // advances, and the site's committed record keeps the
+                // leaves of the discarded entries
+                let mut record = committed_seed;
+                record.merge(&old_record);
+                record.merge(&replacement.record);
+                self.consumed_one_time = record.export()?;
+                let later: Vec<Cid> = self
+                    .entries
+                    .iter()
+                    .filter(|(_, later)| later.seqno().as_u64() >= seqno)
+                    .map(|(link, _)| link.clone())
+                    .collect();
+                for link in later {
+                    self.entries.remove(&link);
+                }
+                let link = entry.address().clone();
+                self.entries.insert(link.clone(), entry.clone());
+                self.head = link;
+                self.verified_chain = None;
+                Ok(true)
+            }
         }
-        let link = entry.address().clone();
-        self.entries.insert(link.clone(), entry.clone());
-        self.head = link;
-        Ok(true)
     }
+}
+
+/// the decision of one try-replace comparison
+enum ReplaceDecision {
+    /// the incumbent outranks the competitor, and the log remains
+    Keeps,
+    /// the competitor outranks the incumbent, and it replaces it
+    Replaces(Box<ForkRun>),
+    /// every candidate of the position drops, and the position
+    /// contests: the equivocating pairs the competition shared, and
+    /// the competitor's own leaves the record keeps
+    Contested(Vec<(Vec<u8>, u64)>, OneTimePairs),
 }
 
 /// replay one log to its end, and report the threaded record and the
@@ -1771,20 +2983,50 @@ fn replay<F: ProviderFactory>(
     committed_seed: Option<&OneTimePairs>,
     appended: &Entry,
     factory: F,
-) -> Result<(OneTimePairs, Kvp), crate::Error> {
-    let mut pass = build_pass(log, committed_seed, Some(appended), factory);
+) -> Result<ReplaySeed, crate::Error> {
+    let mut pass = build_pass(
+        log,
+        committed_seed,
+        Some(appended),
+        factory,
+        false,
+        false,
+        None,
+    );
     let appended_index = pass.appended;
     let mut state_before: Option<Kvp> = None;
     let mut previous_state: Option<Kvp> = None;
     for (consumed, item) in (&mut pass).enumerate() {
         let item = item?;
         if Some(consumed) == appended_index {
-            state_before.clone_from(&previous_state);
+            state_before = previous_state.take();
         }
-        previous_state = Some(item.state.clone());
+        previous_state = Some(item.state);
     }
-    let record = pass.record.clone();
-    Ok((record, state_before.unwrap_or_default()))
+    Ok(ReplaySeed {
+        record: Arc::unwrap_or_clone(pass.record),
+        retired: pass.retired,
+        state_before: state_before.unwrap_or_default(),
+        state_after: previous_state.unwrap_or_default(),
+    })
+}
+
+/// the chain facts one whole replay leaves
+///
+/// The replay of a whole log plus its appended entry carries the facts
+/// the append renews or reads: the record the pass threaded, the retired
+/// key bytes its entries left, the replay state the entries before the
+/// appended entry leave, which the gate of the entry lands on, and the
+/// replay state the appended entry leaves, which the chain cache reads.
+struct ReplaySeed {
+    /// the record the pass threaded over every entry and its runs
+    record: OneTimePairs,
+    /// the retired key bytes the entries the pass validated left
+    retired: BTreeSet<Vec<u8>>,
+    /// the replay state the entries before the appended entry leave
+    state_before: Kvp,
+    /// the replay state the appended entry leaves
+    state_after: Kvp,
 }
 
 /// Builder for Log objects
@@ -1888,6 +3130,7 @@ impl Builder {
             head,
             entries,
             consumed_one_time: Vec::new(),
+            verified_chain: None,
         })
     }
 }
@@ -1945,6 +3188,7 @@ mod tests {
     #[test]
     fn test_the_pass_rides_the_schedule_the_rule_fixes() {
         use std::collections::BTreeMap;
+        use std::sync::Arc;
 
         use crate::engine::LockInstruction;
         use crate::entry::BuildInputs;
@@ -2129,7 +3373,7 @@ mod tests {
             vec!["op/0/lock/1", "op/1/lock/1"],
             "one run per op target, in op order, and no run for the unchanged re-carry",
         );
-        let seeds = crate::pairs::OneTimePairs::new();
+        let seeds = Arc::new(crate::pairs::OneTimePairs::new());
         let driven = super::VerifyIter::run_scheduled(
             &entry,
             &committed,

@@ -210,7 +210,7 @@ fn leaf_site() -> LeafSite {
     for item in log.verify() {
         consumed.merge(&item.expect("the leaf site log replays").consumed);
     }
-    log.consumed_one_time = consumed.export();
+    log.consumed_one_time = consumed.export().expect("the consumed record exports");
     let root_lock = (*ENTRY_AUTHORIZATION_LOCK).clone();
     LeafSite {
         vlad,
@@ -418,30 +418,37 @@ fn a_second_resolve_call_reports_the_same_winner() {
 
 #[cfg(not(feature = "pqc"))]
 #[test]
-fn a_full_fork_tie_keeps_the_first_candidate() {
+fn a_full_fork_tie_drops_both_candidates() {
     let mut site = leaf_site();
     let _first = append_leaf(&mut site, &[]);
     // both candidates sign the same next leaf: the clones share the
     // signer state the site carries, and the rungs find no difference,
-    // so the first candidate stays in its position
+    // so the fork drops every candidate on either call order
     let base = next_signer(&site);
     let mut one = base.clone();
     let first = stage_leaf(&site, &[data_op("/fork/leaf", b"first")], &mut one);
     let mut two = base;
     let second = stage_leaf(&site, &[data_op("/fork/leaf", b"second")], &mut two);
-    let winner = site.log.resolve_fork(&[first.clone(), second.clone()]);
-    assert_eq!(winner.expect("the tie keeps the first"), 0);
-    let winner = site.log.resolve_fork(&[second, first]);
-    assert_eq!(winner.expect("the tie keeps the first"), 0);
+    let rejected = site.log.resolve_fork(&[first.clone(), second.clone()]);
+    assert!(
+        rejected.is_err(),
+        "the full tie of distinct entries drops both candidates: {rejected:?}",
+    );
+    let rejected = site.log.resolve_fork(&[second, first]);
+    assert!(
+        rejected.is_err(),
+        "the reversal drops both candidates as well: {rejected:?}",
+    );
 }
 
 #[cfg(not(feature = "pqc"))]
 #[test]
-fn a_losing_replacement_leaves_the_log_unchanged() {
+fn a_tied_competitor_contests_the_replace_call() {
     let mut site = leaf_site();
     // the state before the append is the state the appended entry
     // consumes, so a clone of it carries the same leaf as the log's own
-    // entry, and the full tie keeps the own entry
+    // entry: every candidate of the position drops, the call keeps the
+    // log, and the freeze records the contest the tie holds
     let mut tied = site.signer.clone();
     let first = append_leaf(&mut site, &[data_op("/fork/leaf", b"one")]);
     let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
@@ -461,13 +468,14 @@ fn a_losing_replacement_leaves_the_log_unchanged() {
     );
     let before = site.log.clone();
     let record_before = site.log.consumed_one_time.clone();
-    let replaced = site
-        .log
-        .try_replace(&competitor)
-        .expect("the replace call of a valid tie succeeds");
+    let replaced = site.log.try_replace(&competitor);
     assert!(
-        !replaced,
-        "the log's own entry wins the tie and keeps the log",
+        matches!(
+            &replaced,
+            Err(Error::Log(LogError::Contested { position, pairs }))
+                if *position == 1 && !pairs.is_empty()
+        ),
+        "the shared leaf of the tie contests the position: {replaced:?}",
     );
     assert_eq!(site.log.head, before.head, "the head of the log stays");
     assert_eq!(
@@ -475,9 +483,44 @@ fn a_losing_replacement_leaves_the_log_unchanged() {
         before.entries.len(),
         "the entries of the log stay",
     );
-    assert_eq!(
+    assert_ne!(
         site.log.consumed_one_time, record_before,
-        "the committed record stays",
+        "the committed record grows by the contest",
+    );
+    // the record keeps the contested position with the pairs the two
+    // entries consumed alike, and the frozen pass ends at its report
+    let record =
+        OneTimePairs::parse(&site.log.consumed_one_time).expect("the frozen record parses");
+    let contested: Vec<_> = record.contested().collect();
+    assert_eq!(
+        contested.len(),
+        1,
+        "the record keeps one contested position"
+    );
+    assert_eq!(
+        contested[0].0, 1,
+        "the record keeps the contested position the call reports",
+    );
+    assert!(
+        matches!(
+            &replaced,
+            Err(Error::Log(LogError::Contested { position, pairs }))
+                if pairs == &contested[0].1.iter().cloned().collect::<Vec<_>>()
+        ),
+        "the call reports the pairs the record keeps",
+    );
+    let frozen: Vec<_> = site.log.verify().collect();
+    assert_eq!(
+        frozen.len(),
+        2,
+        "the pass carried the genesis and the report"
+    );
+    assert!(
+        matches!(
+            &frozen[1],
+            Err(Error::Log(LogError::Contested { position, .. })) if *position == 1
+        ),
+        "the frozen pass ends at the contested position's report: {frozen:?}",
     );
     assert_eq!(
         first.seqno().as_u64(),

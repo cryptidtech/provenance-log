@@ -44,7 +44,7 @@
 
 use crate::engine::{LockInstruction, PlogEngine};
 use crate::entry::Entry;
-use crate::key::Key;
+use crate::key::{KEY_SEPARATOR, Key};
 use crate::lock::ProofName;
 use crate::op::Op;
 use crate::pairs::Kvp;
@@ -171,6 +171,18 @@ pub enum EvalError {
     /// two slots of one threshold check carry the same key
     #[error("two slots of one threshold check carry the same key")]
     DuplicateKey,
+    /// the pass of one grant check names no detail
+    ///
+    /// The grant checks of the set are the two signature checks, the
+    /// two threshold checks, and the possession check, whose pass names
+    /// the key, the scheme class, and the one-time leaf the run spoke
+    /// for. A passed grant check whose verdict carries no detail is a
+    /// permission that speaks for nobody, so the run rejects it.
+    #[error("check {tag} rides the pass of the run, and its verdict carries no detail")]
+    GrantDetailMissing {
+        /// the wire tag of the grant check
+        tag: u64,
+    },
     /// a prover run of a lock whose prover transcript is empty
     #[error("the lock carries no prover transcript to run")]
     MissingProver,
@@ -523,7 +535,12 @@ impl<C> RunCore<'_, C> {
                 "key" => match op {
                     Some(op) => op.value().map(value_payload),
                     None => seat.as_ref().and_then(|path| {
-                        let primary = format!("{}/primary", path.as_str());
+                        // the primary key of one seat: the canonical join
+                        // of the seat path with the primary name, whose
+                        // root and folder seats carry the trailing
+                        // separator
+                        let body = path.as_str().trim_end_matches(KEY_SEPARATOR);
+                        let primary = format!("{}/primary", body);
                         state_value(self.committed, &primary)
                     }),
                 },
@@ -621,9 +638,22 @@ impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
     }
 
     /// the effect of one plain check result on the run
-    fn flow_check(&mut self, check: &C::Check) -> Result<Option<Pass>, EvalError> {
+    ///
+    /// A check that passes records the pass of the run with the detail
+    /// of the check's verdict. The grant checks of the set — the tags
+    /// 12, 13, 14, 15, 26, 27, and 30 the grant rule names — are the
+    /// checks whose pass speaks for a key, and a passed grant check
+    /// whose verdict names no detail speaks for nobody, so the run
+    /// rejects it: the plain forms of the grant set that a transcript
+    /// checks with are the tags 12 and 14, whose threshold sibling of
+    /// the tag 26 builds its detail from the slot keys itself.
+    fn flow_check(&mut self, check: &C::Check, tag: u64) -> Result<Option<Pass>, EvalError> {
         if check.passed() {
-            return Ok(Some(self.record_pass(check.pass_detail().cloned())?));
+            let detail = check.pass_detail().cloned();
+            if detail.is_none() && crate::lock::GRANT_TAGS.contains(&tag) {
+                return Err(EvalError::GrantDetailMissing { tag });
+            }
+            return Ok(Some(self.record_pass(detail)?));
         }
         self.record_fail()?;
         Ok(None)
@@ -826,7 +856,7 @@ impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
                         .provider
                         .check_decapsulate(&sealed, &expected, &handle)
                         .map_err(boxed)?;
-                    if let Some(pass) = self.flow_check(&check)? {
+                    if let Some(pass) = self.flow_check(&check, tag)? {
                         return Ok(Some(pass));
                     }
                 }
@@ -848,7 +878,7 @@ impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
                         .provider
                         .check_combined_signature(&signature, &expected_message, &public_key)
                         .map_err(boxed)?;
-                    if let Some(pass) = self.flow_check(&check)? {
+                    if let Some(pass) = self.flow_check(&check, tag)? {
                         return Ok(Some(pass));
                     }
                 }
@@ -870,7 +900,7 @@ impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
                         .provider
                         .check_detached_signature(&[], &signature, &message, &public_key)
                         .map_err(boxed)?;
-                    if let Some(pass) = self.flow_check(&check)? {
+                    if let Some(pass) = self.flow_check(&check, tag)? {
                         return Ok(Some(pass));
                     }
                 }
@@ -891,7 +921,7 @@ impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
                         .provider
                         .check_preimage(&preimage, &digest)
                         .map_err(boxed)?;
-                    if let Some(pass) = self.flow_check(&check)? {
+                    if let Some(pass) = self.flow_check(&check, tag)? {
                         return Ok(Some(pass));
                     }
                 }
@@ -916,7 +946,7 @@ impl<C: CryptoProvider<Check: PassDetailled>> RunCore<'_, C> {
                         circuit_steps: &circuit_steps,
                     };
                     let check = self.provider.check_mpcith(&inputs).map_err(boxed)?;
-                    if let Some(pass) = self.flow_check(&check)? {
+                    if let Some(pass) = self.flow_check(&check, tag)? {
                         return Ok(Some(pass));
                     }
                 }
