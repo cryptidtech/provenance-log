@@ -502,6 +502,50 @@ fn pl10_the_name_path_rejects_the_empty_segment() {
     );
 }
 
+/// the name path rejects the dot segments
+///
+/// The name-path rule of the spec carries one name per segment, whose
+/// form a `.` or a `..` segment muddles: a path whose segment names
+/// itself or the parent would re-resolve a name the state carries
+/// against a binding whose target the locks hold, so the parse rejects
+/// both dot segments closed.
+#[test]
+fn pl12_the_name_path_rejects_the_dot_segments() {
+    for path in ["/keys/../test", "/keys/./test", "/keys/test/.."] {
+        let Err(error) = Key::try_from(String::from(path)) else {
+            panic!("the dot segment of the name path rejects: {path}");
+        };
+        assert!(
+            matches!(error, Error::Key(_)),
+            "the key rejects the dot segment of {path}: {error:?}"
+        );
+    }
+}
+
+/// the name path rejects the control characters
+///
+/// The name-path rule of the spec carries one name per segment, whose
+/// bytes a control character muddles: the separator class of a control
+/// byte and the printable form the path carries disagree, so the parse
+/// rejects every path that carries one closed.
+#[test]
+fn pl12_the_name_path_rejects_the_control_characters() {
+    for path in [
+        "/keys/test\u{0}",
+        "/keys/te\u{9}st",
+        "/keys/te\u{1F}st",
+        "/keys/te\u{7F}st",
+    ] {
+        let Err(error) = Key::try_from(String::from(path)) else {
+            panic!("the control character of the name path rejects: {path:?}");
+        };
+        assert!(
+            matches!(error, Error::Key(_)),
+            "the key rejects the control character of {path:?}: {error:?}"
+        );
+    }
+}
+
 /// the key frame rejects the bytes after its wire body
 ///
 /// The complete decoding form of the name path reads the frame to the
