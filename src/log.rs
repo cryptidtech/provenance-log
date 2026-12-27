@@ -1937,6 +1937,15 @@ impl Log {
         entry: &Entry,
         factory: F,
     ) -> Result<(), crate::Error> {
+        // the entry-count cap of the log: the map carries one entry per
+        // link, and an append at the cap would carry the count of the
+        // log outside its limit, whose rejection the replay never
+        // reaches. The cap rejects before the contested gate, whose
+        // diagnostics pass never runs on a full log
+        let count = self.entries.len();
+        if count >= crate::limits::MAX_ENTRIES_PER_LOG {
+            return Err(LogError::TooManyEntries(count, crate::limits::MAX_ENTRIES_PER_LOG).into());
+        }
         // the site's committed record, which seeds the appended entry
         let committed_seed = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
             ProposalError::ConsumedState {
@@ -1955,14 +1964,6 @@ impl Log {
                 entry,
                 factory,
             );
-        }
-        // the entry-count cap of the log: the map carries one entry per
-        // link, and an append at the cap would carry the count of the
-        // log outside its limit, whose rejection the replay never
-        // reaches
-        let count = self.entries.len();
-        if count >= crate::limits::MAX_ENTRIES_PER_LOG {
-            return Err(LogError::TooManyEntries(count, crate::limits::MAX_ENTRIES_PER_LOG).into());
         }
         // the log plays only its own current entry version
         if entry.version() != Version::CURRENT {
