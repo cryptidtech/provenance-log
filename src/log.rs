@@ -1311,8 +1311,12 @@ struct ForkState {
 /// # Errors
 ///
 /// Reports the first replay failure of the prefix.
-fn fork_state(log: &Log, seqno: u64) -> Result<ForkState, crate::Error> {
-    let mut pass = build_pass(log, None, None, PlogProviders, false, false, None);
+fn fork_state<F: ProviderFactory>(
+    log: &Log,
+    seqno: u64,
+    factory: F,
+) -> Result<ForkState, crate::Error> {
+    let mut pass = build_pass(log, None, None, factory, false, false, None);
     let position = pass
         .entries
         .partition_point(|(_, entry)| entry.seqno().as_u64() < seqno);
@@ -1383,11 +1387,12 @@ struct ForkRun {
 ///
 /// Reports the rejections of the chain checks and the runs of the
 /// candidate.
-fn validate_fork_candidate(
+fn validate_fork_candidate<F: ProviderFactory>(
     entry: &Entry,
     vlad_bytes: &[u8],
     fork: &ForkState,
     entries: &[(Cid, &Entry)],
+    factory: F,
 ) -> Result<ForkRun, crate::Error> {
     // the log identity: the candidate identifies the log's own VLAD, in
     // the canonical byte form of the VLAD
@@ -1451,7 +1456,7 @@ fn validate_fork_candidate(
         &governing,
         &fork.seed,
         &fork.seed,
-        &PlogProviders,
+        &factory,
     )?;
     let EntryRun {
         pass,
@@ -1624,7 +1629,12 @@ fn unresolved_record_contests(log: &Log) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
 /// The helper stands on its own replay builds, which collect no
 /// contested report of their own: the map the helper walks and the
 /// map the caller walks are the same, so the collection nests no
-/// further.
+/// further. The isolated validations are the detection's diagnostic
+/// pass, and they ride the default provider set: the pairs the map
+/// shape holds are a property of the entries, and the site policy the
+/// caller carries rides the fork calls
+/// ([`Log::resolve_fork_with`], [`Log::try_replace_with`]) and the
+/// append's resubmission instead.
 fn map_contested_pairs(log: &Log, entries: &[(Cid, &Entry)]) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
     let mut contested = BTreeMap::new();
     let vlad_bytes = log.vlad.encode_into();
@@ -1638,13 +1648,15 @@ fn map_contested_pairs(log: &Log, entries: &[(Cid, &Entry)]) -> BTreeMap<u64, Ve
             end += 1;
         }
         if end - start > 1
-            && let Ok(fork) = fork_state(log, seqno)
+            && let Ok(fork) = fork_state(log, seqno, PlogProviders)
         {
             // the isolated validations of the duplicates over the
             // state the position's predecessor leaves
             let mut sets: Vec<OneTimePairs> = Vec::new();
             for (_, duplicate) in &entries[start..end] {
-                if let Ok(run) = validate_fork_candidate(duplicate, &vlad_bytes, &fork, entries) {
+                if let Ok(run) =
+                    validate_fork_candidate(duplicate, &vlad_bytes, &fork, entries, PlogProviders)
+                {
                     sets.push(run.reported.consumed);
                 }
             }
@@ -1877,7 +1889,13 @@ impl Log {
         // position carries, except the recovery resubmission the freeze
         // lets through at the contested position
         if let Some((position, shared)) = contested_map(self).iter().next() {
-            return self.replace_contested(*position, shared.clone(), &committed_seed, entry);
+            return self.replace_contested(
+                *position,
+                shared.clone(),
+                &committed_seed,
+                entry,
+                factory,
+            );
         }
         // the entry-count cap of the log: the map carries one entry per
         // link, and an append at the cap would carry the count of the
@@ -1953,12 +1971,13 @@ impl Log {
     /// [`LogError::Contested`] for every entry of the log the freeze
     /// rejects, including the resubmission the recovery tier did not
     /// authorize.
-    fn replace_contested(
+    fn replace_contested<F: ProviderFactory>(
         &mut self,
         position: u64,
         shared: Vec<(Vec<u8>, u64)>,
         record_seed: &OneTimePairs,
         entry: &Entry,
+        factory: F,
     ) -> Result<(), crate::Error> {
         // the entry the freeze lets through sits at the contested
         // position: every other entry of the log rejects on the report
@@ -1973,7 +1992,7 @@ impl Log {
         }
         // the state, the frozen leaves, and the chain fields before the
         // contested position
-        let fork = fork_state(self, position)?;
+        let fork = fork_state(self, position, &factory)?;
         let vlad_bytes = self.vlad.encode_into();
         let entries = pass_entries(self);
         // the frozen leaves: the site's committed record, the leaves
@@ -1986,7 +2005,9 @@ impl Log {
             if duplicate.seqno().as_u64() != position {
                 continue;
             }
-            if let Ok(run) = validate_fork_candidate(duplicate, &vlad_bytes, &fork, &entries) {
+            if let Ok(run) =
+                validate_fork_candidate(duplicate, &vlad_bytes, &fork, &entries, &factory)
+            {
                 frozen.merge(&run.reported.consumed);
             }
         }
@@ -1995,7 +2016,7 @@ impl Log {
         // holds the entry to
         let mut fork = fork;
         fork.seed = frozen;
-        let run = validate_fork_candidate(entry, &vlad_bytes, &fork, &entries)?;
+        let run = validate_fork_candidate(entry, &vlad_bytes, &fork, &entries, &factory)?;
         if !is_recovery_resubmission(&fork, &run) {
             return Err(LogError::Contested {
                 position,
@@ -2065,6 +2086,31 @@ impl Log {
     /// [`LogError::ForkUnresolvable`] when no candidate verified
     /// against the committed state.
     pub fn resolve_fork(&self, candidates: &[Entry]) -> Result<usize, crate::Error> {
+        self.resolve_fork_with(candidates, PlogProviders)
+    }
+
+    /// resolve the winner of one fork competition over a caller's
+    /// provider factory
+    ///
+    /// The call resolves exactly as [`Log::resolve_fork`] does, except
+    /// that every provider the replay and the candidate validations
+    /// build comes from `factory`: the prefix of the log replays over
+    /// the factory's provider, and every candidate of the competition
+    /// runs over its own provider of the factory, whose seeded ledger
+    /// holds the leaves the prefix consumed. The site policy the
+    /// factory carries rides the competition the same way it rides
+    /// [`Log::verify_with`] and [`Log::try_append_with`].
+    ///
+    /// # Errors
+    ///
+    /// Reports the same rejections [`Log::resolve_fork`] reports, with
+    /// the provider calls the runs make answered by the factory's
+    /// provider.
+    pub fn resolve_fork_with<F: ProviderFactory>(
+        &self,
+        candidates: &[Entry],
+        factory: F,
+    ) -> Result<usize, crate::Error> {
         // an empty competition is the rejection the ladder reports
         if candidates.is_empty() {
             return Err(LadderError::NoCompetitor.into());
@@ -2089,7 +2135,7 @@ impl Log {
 
         // the state, the record, and the chain fields the fork position
         // fixes
-        let fork = fork_state(self, first.seqno().as_u64())?;
+        let fork = fork_state(self, first.seqno().as_u64(), &factory)?;
         let vlad_bytes = self.vlad.encode_into();
         let entries = pass_entries(self);
 
@@ -2110,7 +2156,9 @@ impl Log {
         // provider, and each with the seed of the fork position
         let mut verified: Vec<(usize, ForkRun)> = Vec::new();
         for (index, candidate) in candidates.iter().enumerate() {
-            if let Ok(run) = validate_fork_candidate(candidate, &vlad_bytes, &fork, &entries) {
+            if let Ok(run) =
+                validate_fork_candidate(candidate, &vlad_bytes, &fork, &entries, &factory)
+            {
                 verified.push((index, run));
             }
         }
@@ -2131,7 +2179,9 @@ impl Log {
         let incumbent_set = entries
             .get(fork.position)
             .filter(|(_, own)| own.seqno().as_u64() == first.seqno().as_u64())
-            .and_then(|(_, own)| validate_fork_candidate(own, &vlad_bytes, &fork, &entries).ok())
+            .and_then(|(_, own)| {
+                validate_fork_candidate(own, &vlad_bytes, &fork, &entries, &factory).ok()
+            })
             .map(|run| run.reported.consumed);
         let mut consumed: Vec<OneTimePairs> = verified
             .iter()
@@ -2208,6 +2258,28 @@ impl Log {
     /// consumed one pair alike or whose rungs tie in full, and the
     /// replay failure of the log or the committed record of the site.
     pub fn try_replace(&mut self, entry: &Entry) -> Result<bool, crate::Error> {
+        self.try_replace_with(entry, PlogProviders)
+    }
+
+    /// try to replace the entry at the sequence number of one competing
+    /// entry over a caller's provider factory
+    ///
+    /// The call compares exactly as [`Log::try_replace`] does, except
+    /// that every provider the replay and the two candidates' runs
+    /// build comes from `factory`: the prefix of the log replays over
+    /// the factory's provider, and the log's own entry and the
+    /// competing entry run over their own providers of the factory.
+    ///
+    /// # Errors
+    ///
+    /// Reports the same rejections [`Log::try_replace`] reports, with
+    /// the provider calls the runs make answered by the factory's
+    /// provider.
+    pub fn try_replace_with<F: ProviderFactory>(
+        &mut self,
+        entry: &Entry,
+        factory: F,
+    ) -> Result<bool, crate::Error> {
         // the log plays only its own current entry version
         if entry.version() != Version::CURRENT {
             return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
@@ -2234,7 +2306,7 @@ impl Log {
         // the replay to the position, and the two verified competitors
         let seqno = entry.seqno().as_u64();
         let decision = {
-            let fork = fork_state(self, seqno)?;
+            let fork = fork_state(self, seqno, &factory)?;
             let vlad_bytes = self.vlad.encode_into();
             let entries = pass_entries(self);
             // the position names an entry of the log, or nothing takes
@@ -2245,14 +2317,15 @@ impl Log {
             };
             // the log's own entry carries the same rules, and its
             // replay failure is the replay failure of the log itself
-            let own = validate_fork_candidate(own_entry, &vlad_bytes, &fork, &entries)?;
-            let competitor = match validate_fork_candidate(entry, &vlad_bytes, &fork, &entries) {
-                Ok(run) => run,
-                // a candidate that does not verify leaves the list,
-                // and with no candidate to compare the log remains the
-                // same
-                Err(_) => return Ok(false),
-            };
+            let own = validate_fork_candidate(own_entry, &vlad_bytes, &fork, &entries, &factory)?;
+            let competitor =
+                match validate_fork_candidate(entry, &vlad_bytes, &fork, &entries, &factory) {
+                    Ok(run) => run,
+                    // a candidate that does not verify leaves the list,
+                    // and with no candidate to compare the log remains the
+                    // same
+                    Err(_) => return Ok(false),
+                };
             // the contest the position holds: a pair the incumbent and
             // the competitor consumed alike drops both, whose report
             // the site's record keeps

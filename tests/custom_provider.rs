@@ -249,6 +249,68 @@ fn expect_verify_reject(step: &str, rejection: Option<PlogError>) {
     );
 }
 
+/// the fork competition and the replace call ride the caller's
+/// factory: the candidate runs the factory's provider answers
+#[test]
+fn the_fork_paths_ride_the_fixture_factory() {
+    let (factory, vlad, mut log, committed, bindings) = genesis_site();
+    let primary_public = public_bytes(&standing_ring()[0]);
+    let ops = vec![value_op("/notes/hello", Value::Str(String::from("hello")))];
+    let clean = appended_entry(
+        &log,
+        &vlad,
+        &committed,
+        &bindings,
+        &primary_public,
+        &FixtureProvider::new(standing_ring()),
+        &ops,
+    );
+    let tampered = appended_entry(
+        &log,
+        &vlad,
+        &committed,
+        &bindings,
+        &primary_public,
+        &FixtureProvider::tampered_sign(standing_ring()),
+        &ops,
+    );
+    seed_log(&mut log, &factory);
+    // the tampered competition rejects over the factory: the
+    // candidate's runs ride the factory's provider, whose check the
+    // tampered entry signature fails
+    let rejected = log.resolve_fork_with(std::slice::from_ref(&tampered), &factory);
+    assert!(
+        matches!(
+            &rejected,
+            Err(PlogError::Log(LogError::ForkUnresolvable { .. }))
+        ),
+        "the tampered candidate rejects over the factory: {rejected:?}",
+    );
+    // the clean competition names the sole candidate over the factory
+    let winner = log.resolve_fork_with(std::slice::from_ref(&clean), &factory);
+    assert_eq!(
+        winner.expect("the clean candidate resolves over the factory"),
+        0,
+    );
+    // the clean candidate appends over the factory, and the replace
+    // call over the factory rejects the tampered competitor
+    log.try_append_with(&clean, &factory)
+        .expect("the clean candidate rides the factory");
+    let head = log.head.clone();
+    let entries_before = log.entries.len();
+    let replaced = log.try_replace_with(&tampered, &factory);
+    assert!(
+        matches!(&replaced, Ok(false)),
+        "the tampered competitor loses: {replaced:?}"
+    );
+    assert_eq!(log.head, head, "the head of the log stays");
+    assert_eq!(
+        log.entries.len(),
+        entries_before,
+        "the entries of the log stay",
+    );
+}
+
 #[test]
 fn builds_verifies_and_appends_over_the_fixture() {
     let (factory, vlad, mut log, committed, bindings) = genesis_site();
