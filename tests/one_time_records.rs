@@ -14,13 +14,15 @@
 mod common;
 
 use common::{
-    RecoverySite, Signer, THRESHOLD, links_of, merkle_lamport_vlad_key, next_seqno,
-    primary_candidate,
+    RecoverySite, Signer, THRESHOLD, appended_leaves, links_of, merkle_lamport_vlad_key,
+    next_seqno, primary_candidate, published_entry,
 };
 use multi_trait::{EncodeInto as _, TryDecodeFrom as _};
 use provenance_log::Log;
 use provenance_log::error::{Error as PlogError, LogError};
 use provenance_log::pairs::OneTimePairs;
+use provenance_log::proof::Purpose;
+use provenance_log::provider::{PlogProvider, PlogProviders, ProviderFactory};
 
 /// the candidate whose shared signer state one fresh primary publishes
 ///
@@ -167,5 +169,130 @@ fn the_restore_only_adds_and_never_removes() {
     assert_eq!(
         log.consumed_one_time, merged,
         "the merged form is the canonical form of the merged record",
+    );
+}
+
+/// the factory whose every run ignores the seed the replay passes
+///
+/// The stub's provider carries an empty ring and no seed, so the checks
+/// a run makes consume the leaves in the stub's own fresh guard alone:
+/// a leaf the log's seed already holds passes the provider's check.
+/// The stub is the trust the log must not put on the factory's own
+/// bookkeeping, and the in-log seed check of the run rejects the stale
+/// leaf the stub lets through.
+struct UnseededRuns;
+
+impl ProviderFactory for UnseededRuns {
+    type Provider = PlogProvider;
+
+    fn for_run(&self, purpose: Purpose, _seed: &OneTimePairs) -> Self::Provider {
+        PlogProvider::new(purpose, Vec::new())
+    }
+
+    fn consumed(provider: &Self::Provider) -> OneTimePairs {
+        provider.consumed_snapshot()
+    }
+}
+
+#[test]
+fn a_restored_foreign_leaf_rejects_the_fork_candidate() {
+    let site = RecoverySite::new(THRESHOLD, 5);
+    // the foreign candidate at the position after the genesis log: a
+    // primary-authorized entry whose check consumes one primary leaf
+    let foreign = candidate_at(&site, &site.log, b"foreign");
+    let before = site.log.one_time_record().expect("the site record parses");
+    let mut probe = site.log.clone();
+    probe.try_append(&foreign).expect("the probe appends");
+    let foreign_leaves = appended_leaves(
+        &before,
+        &probe.one_time_record().expect("the probed record parses"),
+    );
+    assert!(
+        foreign_leaves
+            .iter()
+            .any(|(key, _)| *key == site.primary_public),
+        "the foreign candidate consumes one primary leaf: {foreign_leaves:?}",
+    );
+    // the record another site kept of the candidate's spend: the
+    // foreign candidate's leaves stay spent there, and the site
+    // restores the record over its own
+    let mut foreign_record = before;
+    for (key, position) in &foreign_leaves {
+        foreign_record.insert(key, *position);
+    }
+    let mut log = site.log;
+    log.restore_one_time_record(&foreign_record)
+        .expect("the foreign record restores");
+
+    // the fork attempt: the site resolves the foreign candidate alone,
+    // whose leaf the restored record holds. The seed of the candidate
+    // carries the site record, so the candidate's check rejects on the
+    // spent leaf and the resolution names no winner.
+    let resolved = log.resolve_fork_with(&[foreign], PlogProviders);
+    assert!(
+        matches!(
+            &resolved,
+            Err(PlogError::Log(LogError::ForkUnresolvable { .. }))
+        ),
+        "the restored leaf rejects the foreign fork candidate: {resolved:?}",
+    );
+}
+
+#[test]
+fn a_run_that_ignores_the_seed_rejects_the_stale_leaf_in_log() {
+    let site = RecoverySite::new(THRESHOLD, 5);
+    // the rotation target the first entry publishes: its key object
+    // stays at the leaf state whose possession proof the first build
+    // bakes, so the object re-signs the same leaf the first append's
+    // possession run records as spent
+    let fresh = merkle_lamport_vlad_key();
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    let mut ring = Signer::with_keys(Vec::from([site.signer.key_of(0).clone(), fresh.clone()]));
+    let first = primary_candidate(
+        &site,
+        seqno,
+        &prev,
+        &lipmaa,
+        b"first",
+        fresh.clone(),
+        &mut ring,
+    );
+    let mut log = site.log.clone();
+    log.try_append(&first).expect("the first entry appends");
+
+    // the stale re-user: the standing primary key the first entry
+    // published re-signs the leaf zero its own possession run already
+    // spent, and the factory of the append ignores the seed its replay
+    // passes, so the provider's own check reports no violation
+    let reuser_fresh = merkle_lamport_vlad_key();
+    let reuser_seqno = next_seqno(&log);
+    let (reuser_prev, reuser_lipmaa) = links_of(&log, reuser_seqno);
+    // the rekeyed committed state the build verifies against: the
+    // genesis state plus the rotation the first entry published
+    let mut rekeyed = site.committed.clone();
+    for op in first.ops() {
+        rekeyed.apply_op(op).expect("the published op applies");
+    }
+    let mut reuser_ring = Signer::with_keys(Vec::from([fresh, reuser_fresh.clone()]));
+    let reuser = published_entry(
+        &site,
+        &rekeyed,
+        reuser_seqno,
+        &reuser_prev,
+        &reuser_lipmaa,
+        b"reuser",
+        reuser_fresh,
+        &mut reuser_ring,
+    );
+    let rejected = log.try_append_with(&reuser, UnseededRuns);
+
+    // the in-log check of the run's seed rejects the stale leaf: the
+    // log holds its own seed, and the leaf the entry's authorization
+    // check consumed is already spent by the seed. The fix's structured
+    // rejection names the stale pair the seed holds.
+    assert!(
+        rejected.is_err(),
+        "the in-log seed check rejects the stale leaf, the append accepted: {rejected:?}",
     );
 }

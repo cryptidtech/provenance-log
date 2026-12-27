@@ -26,7 +26,7 @@ mod common;
 
 use common::{
     RecoverySite, Rotation, Signer, THRESHOLD, appended_leaves, links_of, merkle_lamport_vlad_key,
-    next_seqno, pairs_in_both, primary_candidate, recovery_authorized_entry,
+    next_seqno, pairs_in_both, primary_candidate, published_entry, recovery_authorized_entry,
 };
 use provenance_log::error::{Error as PlogError, LogError};
 use provenance_log::ladder::{Candidate, LadderError, select_winner};
@@ -407,6 +407,28 @@ fn a_tied_competitor_rejects_the_replace_call() {
         ),
         "the verify pass ends at the frozen position's report: {frozen:?}",
     );
+    // the trusted pre-position pass: the pass below the frozen position
+    // replays clean and carries the trusted state the position's
+    // predecessor leaves, which the recovery resubmission builds over
+    let before: Vec<_> = site.log.verify_until(seqno).collect();
+    assert_eq!(
+        before.len(),
+        1,
+        "the pass below the frozen position carried the entries before it",
+    );
+    assert!(
+        before[0].is_ok(),
+        "the pre-position pass replays clean: {before:?}",
+    );
+    let stated = before[0].as_ref().expect("the pre-position item replays");
+    // the pairs the replayed state carries equal the pairs the site's
+    // committed state carries: the two paths group the undo batches
+    // differently, so the comparison rides the pairs alone
+    let same_pairs = stated.state.iter().eq(site.committed.iter());
+    assert!(
+        same_pairs,
+        "the pre-position pass carries the trusted state before the position",
+    );
 }
 
 #[test]
@@ -476,4 +498,192 @@ fn a_recovery_entry_appends_at_the_contested_position() {
             "the healed record keeps the frozen leaf ({key:?}, {position})",
         );
     }
+}
+
+#[test]
+fn a_primary_signer_rejects_at_the_contested_position() {
+    let TiedPosition {
+        mut site,
+        twin,
+        shared,
+        ..
+    } = tied_position();
+    let seqno = twin.seqno().as_u64();
+    // the freeze plants first: the replace of the twin contests the
+    // position and the record keeps the marker
+    let contested = site.log.try_replace(&twin);
+    assert!(
+        matches!(
+            &contested,
+            Err(PlogError::Log(LogError::Contested { position, pairs }))
+                if *position == seqno && pairs == &shared
+        ),
+        "the tied twin contests the position: {contested:?}",
+    );
+    // the primary-signed resubmission of the position: the twin sits at
+    // the contested position, whose freeze the recovery tier alone
+    // re-opens. The frozen leaves the freeze keeps reject the twin's
+    // runs before any pass forms: the twin's own signature consumes the
+    // leaf state the frozen history already spent, whose replay the
+    // seeded provider reports
+    let appended = site.log.try_append(&twin);
+    assert!(
+        matches!(
+            &appended,
+            Err(PlogError::Log(LogError::VerifyFailed {
+                seqno: Some(failed),
+                ..
+            })) if *failed == seqno
+        ),
+        "the primary resubmission rejects on the frozen leaf state: {appended:?}",
+    );
+    assert_eq!(
+        site.log.entries.len(),
+        2,
+        "the rejecting append leaves the frozen history unchanged",
+    );
+}
+
+#[test]
+fn a_resubmission_without_the_standing_rotations_rejects() {
+    let TiedPosition { site, twin, .. } = tied_position();
+    // the contested map: the twin joins the incumbent at the position
+    let mut contested = site.log.clone();
+    contested
+        .entries
+        .insert(twin.address().clone(), twin.clone());
+    // the resubmission the shares spend rides the recovery tier and
+    // publishes neither standing key: the threshold recovery check
+    // passes, and the recovery rotation rule rejects the entry
+    let seqno = twin.seqno();
+    let lipmaa = links_of(&site.log, seqno).1;
+    let bare = recovery_authorized_entry(&site, seqno, &contested.foot, &lipmaa, &Rotation::None);
+    let appended = contested.try_append(&bare);
+    assert!(
+        matches!(
+            &appended,
+            Err(PlogError::Log(LogError::RecoveryWithoutRotation { .. }))
+        ),
+        "the rotation-less resubmission rejects: {appended:?}",
+    );
+    // the rejected resubmission joins no map: the genesis, the
+    // incumbent, and the twin the contest seeded stay, and the
+    // rotation-less entry leaves with them
+    assert_eq!(
+        contested.entries.len(),
+        3,
+        "the rejected resubmission leaves the seeded map unchanged",
+    );
+    assert!(
+        !contested.entries.contains_key(bare.address()),
+        "the rejected resubmission stays out of the map",
+    );
+}
+
+#[test]
+fn a_frozen_recovery_incumbent_stays_contested() {
+    // the frozen incumbent: a recovery-authorized entry whose threshold
+    // check spent the guardian leaf and whose ops published the fresh
+    // standing keys the recovery rule forced
+    let mut site = RecoverySite::new(THRESHOLD, 5);
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    let fresh_primary = merkle_lamport_vlad_key();
+    let rotations = Rotation::Both {
+        primary: fresh_primary.clone(),
+        recovery: merkle_lamport_vlad_key(),
+    };
+    let incumbent = recovery_authorized_entry(&site, seqno, &prev, &lipmaa, &rotations);
+    site.log
+        .try_append(&incumbent)
+        .expect("the recovery incumbent appends");
+
+    // the twin: the same tier spends the same guardian leaf on a
+    // second entry at the position, whose fresh key set the twin
+    // mints alone
+    let twin = recovery_authorized_entry(
+        &site,
+        seqno,
+        &prev,
+        &lipmaa,
+        &Rotation::Both {
+            primary: merkle_lamport_vlad_key(),
+            recovery: merkle_lamport_vlad_key(),
+        },
+    );
+    let contested = site.log.try_replace(&twin);
+    assert!(
+        matches!(
+            &contested,
+            Err(PlogError::Log(LogError::Contested { position, .. }))
+                if *position == seqno.as_u64()
+        ),
+        "the recovery twin contests the position: {contested:?}",
+    );
+
+    // the frozen incumbent published the recovery key: the contest of
+    // the record stays frozen no matter what the position publishes,
+    // for the incumbent consumed the equivocating leaf the marker names
+    let frozen: Vec<_> = site.log.verify().collect();
+    assert!(
+        matches!(
+            &frozen.last(),
+            Some(Err(PlogError::Log(LogError::Contested { position, .. })))
+                if *position == seqno.as_u64()
+        ),
+        "the frozen recovery incumbent holds the contest: {frozen:?}",
+    );
+
+    // and the freeze holds the appends: a later entry, whose runs are
+    // legal over the frozen history, rejects on the report the position
+    // carries. The late candidate speaks for the primary the frozen
+    // incumbent published: the rekeyed committed state carries the keys
+    // the incumbent published, and the scratch build rides the
+    // published key's leaf zero once, whose fold leaves the late ring
+    // at the leaf state one past the possession spend the incumbent's
+    // append recorded
+    let late_seqno = next_seqno(&site.log);
+    let (late_prev, late_lipmaa) = links_of(&site.log, late_seqno);
+    let mut rekeyed = site.committed.clone();
+    for op in incumbent.ops() {
+        rekeyed.apply_op(op).expect("the published op applies");
+    }
+    // the scratch build rides the published key's leaf zero once, whose
+    // build's fold leaves the waster ring at the leaf state one past
+    // the possession spend the incumbent's append recorded
+    let scratch_target = merkle_lamport_vlad_key();
+    let mut waster = Signer::with_keys(Vec::from([fresh_primary, scratch_target.clone()]));
+    let scratch = published_entry(
+        &site,
+        &rekeyed,
+        late_seqno,
+        &late_prev,
+        &late_lipmaa,
+        b"scratch",
+        scratch_target,
+        &mut waster,
+    );
+    drop(scratch);
+    let late_target = merkle_lamport_vlad_key();
+    let mut late_ring =
+        Signer::with_keys(Vec::from([waster.key_of(0).clone(), late_target.clone()]));
+    let late = published_entry(
+        &site,
+        &rekeyed,
+        late_seqno,
+        &late_prev,
+        &late_lipmaa,
+        b"late",
+        late_target,
+        &mut late_ring,
+    );
+    let attempt = site.log.try_append(&late);
+    assert!(
+        matches!(
+            &attempt,
+            Err(PlogError::Log(LogError::Contested { position, .. }))
+                if *position == seqno.as_u64()
+        ),
+        "the frozen position rejects the late entry: {attempt:?}",
+    );
 }

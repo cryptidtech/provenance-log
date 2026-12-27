@@ -896,6 +896,51 @@ pub fn build_entry(
     (entry, proposed)
 }
 
+/// the entry whose authorization speaks for the key the committed
+/// history published
+///
+/// The rekeyed committed state the caller passes carries the rotations
+/// the history published, so the build's runs verify the authorization
+/// against the keys the log replays there. The signer's first ring
+/// member carries that key's secret state, whose public form the
+/// authorization names, and the fresh primary key the rotation
+/// publishes rides the ring for its possession proof.
+///
+/// # Panics
+///
+/// Panics when a well formed fixture step rejects: the suite treats
+/// the build as sound.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn published_entry(
+    site: &RecoverySite,
+    rekeyed: &Kvp,
+    seqno: provenance_log::types::SeqNo,
+    prev: &Cid,
+    lipmaa: &Cid,
+    payload: &[u8],
+    target: Multikey,
+    signer: &mut Signer,
+) -> provenance_log::Entry {
+    let (mut ops, op_signers, _) = rotation_ops(&Rotation::PrimaryOnly { primary: target });
+    ops.push(data_op("/fork/pair", payload));
+    let bindings = site.standing_pair();
+    let inputs = BuildInputs {
+        authorization_lock: site.canonical_root.lock().clone(),
+        authorization_signer: signer.public(),
+        bindings: bindings.clone(),
+        governing: bindings,
+        op_signers,
+        change_signers: BTreeMap::new(),
+        entry_proof: None,
+        genesis: false,
+    };
+    build_entry(
+        &site.vlad, rekeyed, seqno, prev, lipmaa, &ops, &inputs, signer,
+    )
+    .0
+}
+
 /// commits one appended entry to the log, and returns the entry
 ///
 /// The commit runs the whole append flow: the replay of the log over the
