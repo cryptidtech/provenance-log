@@ -418,21 +418,27 @@ fn a_second_resolve_call_reports_the_same_winner() {
 
 #[cfg(not(feature = "pqc"))]
 #[test]
-fn a_full_fork_tie_keeps_the_first_candidate() {
+fn a_full_fork_tie_drops_both_candidates() {
     let mut site = leaf_site();
     let _first = append_leaf(&mut site, &[]);
     // both candidates sign the same next leaf: the clones share the
     // signer state the site carries, and the rungs find no difference,
-    // so the first candidate stays in its position
+    // so the fork drops every candidate on either call order
     let base = next_signer(&site);
     let mut one = base.clone();
     let first = stage_leaf(&site, &[data_op("/fork/leaf", b"first")], &mut one);
     let mut two = base;
     let second = stage_leaf(&site, &[data_op("/fork/leaf", b"second")], &mut two);
-    let winner = site.log.resolve_fork(&[first.clone(), second.clone()]);
-    assert_eq!(winner.expect("the tie keeps the first"), 0);
-    let winner = site.log.resolve_fork(&[second, first]);
-    assert_eq!(winner.expect("the tie keeps the first"), 0);
+    let rejected = site.log.resolve_fork(&[first.clone(), second.clone()]);
+    assert!(
+        rejected.is_err(),
+        "the full tie of distinct entries drops both candidates: {rejected:?}",
+    );
+    let rejected = site.log.resolve_fork(&[second, first]);
+    assert!(
+        rejected.is_err(),
+        "the reversal drops both candidates as well: {rejected:?}",
+    );
 }
 
 #[cfg(not(feature = "pqc"))]
