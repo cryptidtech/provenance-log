@@ -65,7 +65,7 @@ use multi_proof::Context;
 use multi_trait::{EncodeInto, EncodeIntoBuffer, Null, TryDecodeFrom};
 use multi_util::{BaseEncoded, CodecInfo as CodecInfoTrait, EncodingInfo};
 use multi_vlad::Vlad;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt as core_fmt;
 
 /// The entry map of a log
@@ -318,6 +318,11 @@ struct VerifyIter<'a, F> {
     record_contested: BTreeMap<u64, Vec<(Vec<u8>, u64)>>,
     /// the sequence number the pass stops before
     limit: Option<u64>,
+    /// the retired key bytes the pass threads: the bytes of every key
+    /// publication a validated entry replaced or deleted at a `/keys/`
+    /// path, which no later entry of the pass may put back under the
+    /// tree
+    retired: BTreeSet<Vec<u8>>,
 }
 
 impl<'a, F: ProviderFactory> Iterator for VerifyIter<'a, F> {
@@ -483,6 +488,7 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
             &self.governing,
             &seed,
             &record_seed,
+            &self.retired,
             &self.factory,
         )?;
 
@@ -496,6 +502,7 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 entry_link: Some(entry.address().clone()),
             })?;
         self.record = run.record;
+        self.retired = run.retired;
         self.previous = entry.seqno().as_u64();
         self.previous_link = entry.address().clone();
         self.governing = entry.locks().to_vec();
@@ -528,6 +535,7 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         governing: &[LockBinding],
         seed: &OneTimePairs,
         record_seed: &OneTimePairs,
+        retired: &BTreeSet<Vec<u8>>,
         factory: &F,
     ) -> Result<EntryRun, crate::Error> {
         // the governing list the runs index into: a genesis entry
@@ -542,7 +550,13 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         // the rejection order the tampered-genesis fixtures pin, and no
         // scheduled run reads a rule verdict the resolve has not staged
         crate::proposal::check_gate_rules(entry, governing)?;
-        Self::run_scheduled(
+        // the key-return rule runs after the gate rules and before the
+        // first run opens: the state rule reads committed bytes alone,
+        // whose values no run writes, so the check is leaf-safe, and
+        // the retired set it returns threads across the pass only
+        // after the entry's runs pass
+        let retired = key_return_rule(entry, committed, retired)?;
+        let mut run = Self::run_scheduled(
             entry,
             committed,
             proposed,
@@ -552,7 +566,9 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
             &runs.authorization,
             &runs.bindings,
             factory,
-        )
+        )?;
+        run.retired = retired;
+        Ok(run)
     }
 
     /// run the locks of one entry over one resolved schedule
@@ -780,6 +796,9 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
             runs: targets,
             record: ledger,
             consumed,
+            // the key-return record the pass leaves lands over this
+            // fresh set: the schedule runs no key rule of its own
+            retired: BTreeSet::new(),
         })
     }
 
@@ -818,6 +837,9 @@ struct EntryRun {
     record: OneTimePairs,
     /// the positions the entry's runs consumed over the seed
     consumed: OneTimePairs,
+    /// the retired key bytes the entry leaves, the retired set the
+    /// pass threads across the entries it validates after the entry
+    retired: BTreeSet<Vec<u8>>,
 }
 
 /// the pass of one entry-authorization run, with the detail rule
@@ -1144,6 +1166,78 @@ fn primary_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<
     Ok(())
 }
 
+/// the key-return rule of the key management
+///
+/// A key publication a former entry replaces at a `/keys/` path retires
+/// its bytes, and a key publication a former entry deletes retires its
+/// bytes: every later entry of the walk carries the retired bytes out
+/// of the tree, and an op of one whose bytes were put back at one
+/// `/keys/` path of the tree, at the path the key retired from or at
+/// any other, rejects on [`LogError::KeyReturned`]. A key that returns
+/// at a fresh publication reruns the key management decision the
+/// retired key would still have to answer for, whose proofs the walk
+/// cannot re-open, so the walk holds the retired bytes out of the tree
+/// instead of ranking them.
+///
+/// The rule holds the retired set per op of the entry in order: an
+/// entry whose op replaces a key and whose later op puts the replaced
+/// bytes back under the tree rejects on its own ops, with no second
+/// entry to blame. A publication whose value is the committed value of
+/// its path retires nothing and returns nothing, which keeps the
+/// rotation entries whose ops re-publish a standing key alongside the
+/// fresh one, and a publication at a path the committed state carries
+/// no value at retires nothing. A delete op under the tree would
+/// retire the bytes it removes: the gate rejects a delete at a
+/// `/keys/` path before the walk, so the branch is the walk's own
+/// defense, and no appended entry reads it.
+///
+/// The rule reads the committed state alone, whose key values no run
+/// writes, and it opens no run: the check is leaf-safe, and the
+/// retired set it returns threads across the entries the walk
+/// validates after the entry. The pass builds the set
+/// deterministically in every replay of the log, so the record rides
+/// the walk and not the log, and the genesis entries seed the set
+/// clean, because a genesis state carries no key value.
+///
+/// # Errors
+///
+/// Reports [`LogError::KeyReturned`] when an op of the entry puts
+/// bytes back under `/keys/` that a former entry of the walk retired.
+fn key_return_rule(
+    entry: &Entry,
+    committed: &Kvp,
+    retired: &BTreeSet<Vec<u8>>,
+) -> Result<BTreeSet<Vec<u8>>, crate::Error> {
+    let returned = |path: &Key| LogError::KeyReturned {
+        path: path.to_string(),
+        seqno: Some(entry.seqno().as_u64()),
+        entry_link: Some(entry.address().clone()),
+    };
+    let mut retired = retired.clone();
+    for op in entry.ops() {
+        match op {
+            Op::Update(path, Value::Data(bytes)) if crate::proposal::under_keys_path(path) => {
+                if retired.contains(bytes) {
+                    return Err(returned(path).into());
+                }
+                match committed.get_value(path) {
+                    Some(Value::Data(past)) if past != bytes => {
+                        retired.insert(past.clone());
+                    }
+                    _ => {}
+                }
+            }
+            Op::Delete(path) if crate::proposal::under_keys_path(path) => {
+                if let Some(Value::Data(past)) = committed.get_value(path) {
+                    retired.insert(past.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(retired)
+}
+
 /// the data bytes of one key value of the committed state, if it reads
 fn committed_value(committed: &Kvp, path: &Key) -> Option<Vec<u8>> {
     match committed.get_value(path) {
@@ -1329,6 +1423,9 @@ struct ForkState {
     /// the replay state the entries before the fork leave, which the
     /// candidates verify against
     committed: Kvp,
+    /// the retired key bytes the entries before the fork leave, which
+    /// the candidates' key-return checks read
+    retired: BTreeSet<Vec<u8>>,
     /// the one-time record the entries before the fork leave, which the
     /// candidates' runs seed from and none of the leaves the entries at
     /// and after the fork consumed carry
@@ -1370,6 +1467,7 @@ fn fork_state<F: ProviderFactory>(
     Ok(ForkState {
         position,
         committed: pass.state.clone(),
+        retired: pass.retired.clone(),
         seed: pass.record.clone(),
         previous,
         previous_link,
@@ -1496,6 +1594,7 @@ fn validate_fork_candidate<F: ProviderFactory>(
         &governing,
         &fork.seed,
         &fork.seed,
+        &fork.retired,
         &factory,
     )?;
     let EntryRun {
@@ -1503,6 +1602,7 @@ fn validate_fork_candidate<F: ProviderFactory>(
         runs,
         record,
         consumed,
+        ..
     } = run;
     let count = pass.count;
     Ok(ForkRun {
@@ -1734,6 +1834,7 @@ fn build_pass<'a, F: ProviderFactory>(
         contested_pairs,
         record_contested,
         limit,
+        retired: BTreeSet::new(),
     }
 }
 

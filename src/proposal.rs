@@ -179,7 +179,7 @@ pub(crate) fn key_publication(op: &Op) -> Option<&Key> {
 /// possession of the published keys, so a `Multikey` at the branch name
 /// alone can never bypass the possession proof.
 #[must_use]
-fn under_keys_path(path: &Key) -> bool {
+pub(crate) fn under_keys_path(path: &Key) -> bool {
     path.as_str().starts_with("/keys/")
 }
 

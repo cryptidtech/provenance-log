@@ -584,6 +584,32 @@ pub enum LogError {
         entry_link: Option<multi_cid::Cid>,
     },
 
+    /// An entry put key bytes a past entry retired back under the key
+    /// tree
+    ///
+    /// The key-return rule of the walk retires the bytes of every key
+    /// publication a former entry replaces at a `/keys/` path, and the
+    /// bytes of every key publication a former entry deletes: a later
+    /// entry of the walk whose op puts those bytes back under `/keys/`,
+    /// at the path the key retired from or at any other, returns a key
+    /// the walk retired, and rejects. A publish-what-past-replaced
+    /// republish of one retired key reruns the key management decision
+    /// the retired key would carry no proof for, so the walk holds the
+    /// retired bytes out of the tree instead of ranking proofs it
+    /// cannot re-open.
+    ///
+    /// **Recovery**: publish a fresh key the log carries no retirement
+    /// of, with its possession proof.
+    #[error("the entry put a retired key back under the key tree: {path}")]
+    KeyReturned {
+        /// the key path of the op that put the retired bytes back
+        path: String,
+        /// The sequence number of the entry that failed verification, if known
+        seqno: Option<u64>,
+        /// The content address of the entry that failed verification, if known
+        entry_link: Option<multi_cid::Cid>,
+    },
+
     /// The candidates of a fork resolution disagree on the fields the
     /// fork rule holds them to
     ///
