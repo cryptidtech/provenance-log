@@ -403,8 +403,9 @@ impl PlogProvider {
     /// the codec allowlist of the run's purpose admits the signing
     /// codec, a combined form carries exactly the expected message, the
     /// low-s bound holds for the ECDSA codecs that carry one, and a
-    /// stateful form consumes its leaf through the run ledger before a
-    /// failed verify rolls the record back.
+    /// stateful form takes its leaf into the run ledger after its verify
+    /// passed: a failed verify records none of the positions it named,
+    /// so the ledger carries only leaves a verified signature consumed.
     ///
     /// # Errors
     ///
@@ -442,15 +443,13 @@ impl PlogProvider {
         signature::reject_high_s(algorithm, &ms)?;
         if signature::is_stateful_codec(algorithm) {
             let leaf = signature::stateful_leaf_index(algorithm, &ms)?;
-            let mut ledger = lock(&self.guard);
-            ledger
-                .record_leaf(public_key, leaf)
-                .map_err(|_| ProviderError::StatefulGuardViolation)?;
             let result = signature::crypto_verify(&public, &ms, message);
-            if matches!(result, Ok(false) | Err(_)) {
-                ledger.rollback_leaf(public_key, leaf);
+            if result == Ok(true) {
+                let mut ledger = lock(&self.guard);
+                ledger
+                    .record_leaf(public_key, leaf)
+                    .map_err(|_| ProviderError::StatefulGuardViolation)?;
             }
-            drop(ledger);
             return result.map(|passed| signed_check(passed, public_key, algorithm, Some(leaf)));
         }
         signature::crypto_verify(&public, &ms, message)

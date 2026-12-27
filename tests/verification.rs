@@ -24,8 +24,8 @@ use common::{
 };
 use multi_cid::Cid;
 use multi_codec::Codec;
-use multi_proof::{Builder, Context as _, FullSet, PublicValue, Stack};
 use multi_proof::provider::CryptoProvider as _;
+use multi_proof::{Builder, Context as _, FullSet, PublicValue, Stack};
 use multi_trait::EncodeInto as _;
 use multi_trait::Null as _;
 use multi_transcript::{Instruction, TranscriptRole, ValueIndex};
@@ -43,9 +43,9 @@ use provenance_log::lock::{
 use provenance_log::node::LockAddress;
 use provenance_log::op::Op;
 use provenance_log::pairs::{Kvp, OneTimePairs};
-use provenance_log::provider::{PlogProvider, ProviderError};
 use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::proposal::gate;
+use provenance_log::provider::{PlogProvider, ProviderError};
 use provenance_log::transcripts::KEY_PUBLICATION_LOCK;
 use provenance_log::types::{CheckCount, SeqNo, Version};
 use provenance_log::value::Value;
@@ -2602,6 +2602,10 @@ fn a_failed_root_binding_stops_the_entry_before_the_leaf_binding() {
     assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
 }
 
+/// the payload byte the failed-verify pin flips: the flip rides the
+/// leaf block's content, with the framing and the leaf index intact
+const TAMPERED_BYTE: usize = 11;
+
 /// a failed verify records no leaf of the record
 ///
 /// The stateful check of the seeded provider runs its verify before it
@@ -2612,8 +2616,8 @@ fn a_failed_root_binding_stops_the_entry_before_the_leaf_binding() {
 /// seeded position alone.
 ///
 /// The suite needs the stateful check to face the seeded record
-/// directly, outside any log replay: PlogProvider's check surface of
-/// the trait does.
+/// directly, outside any log replay: [`PlogProvider`]'s check surface
+/// of the trait does.
 #[test]
 fn a_failed_verify_records_no_leaf_of_the_record() {
     // the stateful ladder key of the build's suite, whose leaf zero
@@ -2633,10 +2637,10 @@ fn a_failed_verify_records_no_leaf_of_the_record() {
     record.insert(&public, 0);
     let checker = PlogProvider::new(Purpose::EventAuthorization, Vec::new()).with_seed(&record);
 
-    // the tampered wire: the same leaf re-named with one flipped byte
+    // the tampered wire: one payload byte of the leaf block flips,
+    // with the framing and the leaf index intact
     let mut tampered = wire.clone();
-    let last = tampered.len() - 1;
-    tampered[last] ^= 0x01;
+    tampered[TAMPERED_BYTE] ^= 0x01;
     let failed = checker.check_detached_signature(&[], &tampered, challenge, &public);
     assert!(
         matches!(&failed, Ok(fail) if fail.failed()),

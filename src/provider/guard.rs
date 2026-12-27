@@ -17,10 +17,10 @@
 //! Both rules apply per key bytes: two signatures over two Multikey
 //! encodings of one key hold one shared consumption record.
 //!
-//! A failed verification rolls its tentatively recorded leaf back, so the
-//! ledger only holds leaves a check backed. The rollback restores exactly
-//! the removed index: entries the key earned before it stay, and an
-//! emptied key drops out of the ledger entirely. The stateless codecs
+//! The record rides the verify of the stateful signature: the ledger
+//! takes the leaf the check named only after its verification passed,
+//! so a failed verify leaves no position behind, and the ledger only
+//! holds leaves a verified signature consumed. The stateless codecs
 //! never touch the ledger.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,9 +41,8 @@ pub enum LeafViolation {
 /// the one-time consumption ledger of one run
 ///
 /// The ledger maps the per-key leaf sets the run consumed. The record
-/// precedes the cryptographic verify of a stateful signature, and a
-/// failed verify rolls the unbacked entry back, so the ledger carries
-/// only entries a backed signature consumed.
+/// follows the cryptographic verify of a stateful signature, so the
+/// ledger carries only entries a verified signature consumed.
 #[derive(Debug, Default)]
 pub struct SignStateGuard {
     /// per key bytes: the ascending set of leaf indexes the run backed
@@ -62,11 +61,11 @@ impl SignStateGuard {
 
     /// record a leaf consumption for one key's bytes
     ///
-    /// The ledger records the leaf index a signature consumed against the
-    /// key the signature speaks for. One record per key is the
-    /// reuse-rejection duty of the run: a second signature of the same
-    /// stateful handle inside one run rejects here before any
-    /// cryptographic work rides on the reused state.
+    /// The ledger records the leaf index a verified signature consumed
+    /// under the public key bytes the signature speaks for. One record
+    /// per key is the reuse-rejection duty of the run: a second verified
+    /// signature of the same stateful handle inside one run rejects
+    /// here.
     ///
     /// # Errors
     ///
@@ -88,21 +87,6 @@ impl SignStateGuard {
         }
         consumed.insert(leaf);
         Ok(())
-    }
-
-    /// roll a tentatively recorded leaf consumption back
-    ///
-    /// A failed verification leaves the tentatively recorded index backed
-    /// by nothing, so the entry drops out again. Removing the index
-    /// leaves the key's remaining entries untouched, and an emptied key
-    /// drops out of the ledger entirely.
-    pub(crate) fn rollback_leaf(&mut self, key: &[u8], leaf: u64) {
-        if let Some(consumed) = self.consumed.get_mut(key) {
-            consumed.remove(&leaf);
-            if consumed.is_empty() {
-                self.consumed.remove(key);
-            }
-        }
     }
 
     /// whether the key's bytes already carry a consumed leaf position
@@ -186,36 +170,6 @@ mod tests {
         assert!(ledger.leaf_is_used(KEY, 4));
     }
 
-    /// a rollback restores exactly the removed leaf: earlier entries
-    /// stay, and an emptied key drops out of the ledger entirely
-    #[test]
-    fn test_rollback_leaf_restores_the_removed_entry() {
-        let mut ledger = SignStateGuard::new();
-        ledger.record_leaf(KEY, 0).unwrap();
-        ledger.record_leaf(KEY, 3).unwrap();
-        ledger.rollback_leaf(KEY, 3);
-        assert!(ledger.leaf_is_used(KEY, 0));
-        assert!(!ledger.leaf_is_used(KEY, 3));
-        // after the rollback the former highest leaf records again
-        ledger.record_leaf(KEY, 3).unwrap();
-        assert!(ledger.leaf_is_used(KEY, 3));
-        // the last entry of a key rolls the whole key out of the ledger
-        ledger.rollback_leaf(KEY, 0);
-        ledger.rollback_leaf(KEY, 3);
-        assert!(!ledger.consumed().contains_key(KEY));
-    }
-
-    /// a rollback of an absent key or leaf changes nothing
-    #[test]
-    fn test_rollback_leaf_of_absent_entry_is_a_no_op() {
-        let mut ledger = SignStateGuard::new();
-        ledger.rollback_leaf(KEY, 0);
-        assert!(ledger.consumed().is_empty());
-        ledger.record_leaf(KEY, 0).unwrap();
-        ledger.rollback_leaf(KEY, 9);
-        assert!(ledger.leaf_is_used(KEY, 0));
-    }
-
     /// two keys hold independent consumption records
     #[test]
     fn test_records_isolate_per_key() {
@@ -224,8 +178,7 @@ mod tests {
         ledger.record_leaf(OTHER_KEY, 5).unwrap();
         assert!(ledger.leaf_is_used(KEY, 5));
         assert!(ledger.leaf_is_used(OTHER_KEY, 5));
-        ledger.rollback_leaf(OTHER_KEY, 5);
-        assert!(ledger.leaf_is_used(KEY, 5));
-        assert!(!ledger.leaf_is_used(OTHER_KEY, 5));
+        assert!(!ledger.leaf_is_used(KEY, 6));
+        assert!(!ledger.leaf_is_used(OTHER_KEY, 6));
     }
 }

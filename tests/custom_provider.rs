@@ -249,6 +249,79 @@ fn expect_verify_reject(step: &str, rejection: Option<PlogError>) {
     );
 }
 
+/// a failed verify records no leaf of the run
+///
+/// Two entries whose stateful checks speak for the same leaf state of
+/// the standing ride one replay: the first check verifies and consumes
+/// the leaf, and the second re-signs the leaf with a tampered wire.
+/// The check of the tampered sibling verifies first, and its verify
+/// failure ends the run without a success, so the failed verify leaves
+/// no consumption behind: the record of the run carries only the
+/// leaves a verified signature consumed.
+#[test]
+fn a_failed_verify_records_no_leaf_of_the_run() {
+    let (factory, vlad, log, committed, bindings) = genesis_site();
+    let primary_public = public_bytes(&standing_ring()[0]);
+    let ops = vec![value_op("/notes/hello", Value::Str(String::from("hello")))];
+    // the sound sibling: its entry-authorization check consumes the
+    // leaf state the standing ring holds, inside the run itself
+    let sound = appended_entry(
+        &log,
+        &vlad,
+        &committed,
+        &bindings,
+        &primary_public,
+        &FixtureProvider::new(standing_ring()),
+        &ops,
+    );
+    // the staged log carries the sound sibling without the record
+    // commitment, so the pair rides one replay whose seed is empty
+    let foot = log.entries[&log.foot].clone();
+    let staged = LogBuilder::new()
+        .with_vlad(&vlad)
+        .with_head(sound.address())
+        .append_entry(&foot)
+        .append_entry(&sound)
+        .try_build()
+        .expect("the staged log builds");
+    // the state after the sound sibling: the committed keys plus its op
+    let after_sound = committed;
+    // the tampered sibling: the same ring leaf state re-signed with a
+    // flipped entry signature byte
+    let tampered = appended_entry(
+        &staged,
+        &vlad,
+        &after_sound,
+        &bindings,
+        &primary_public,
+        &FixtureProvider::tampered_sign(standing_ring()),
+        &ops,
+    );
+    let staged = LogBuilder::new()
+        .with_vlad(&vlad)
+        .with_head(tampered.address())
+        .append_entry(&foot)
+        .append_entry(&sound)
+        .append_entry(&tampered)
+        .try_build()
+        .expect("the staged pair builds");
+
+    let why = first_error(&staged, &factory).expect("the tampered sibling rejects");
+    let PlogError::Log(LogError::VerifyFailed { msg, seqno, .. }) = &why else {
+        panic!("the tampered sibling names the verify failure of the replay: {why:?}");
+    };
+    assert_eq!(
+        msg.as_str(),
+        "the entry-authorization run ended without a success",
+        "the failed verify of the shared leaf ends the run: {why:?}",
+    );
+    assert_eq!(
+        *seqno,
+        Some(tampered.seqno().as_u64()),
+        "the rejection names the tampered sibling",
+    );
+}
+
 /// the fork competition and the replace call ride the caller's
 /// factory: the candidate runs the factory's provider answers
 #[test]
