@@ -786,6 +786,22 @@ pub enum ProposalError {
     #[error("the binding at the root carries no grant in its verifier transcript")]
     RootBindingNotGrant,
 
+    /// A binding of the list carries no grant in its verifier transcript
+    ///
+    /// The grant rule of the lock rules holds every binding of every
+    /// collection to a grant, and the binding at `/` sits in every
+    /// collection, so the check of the binding list holds every binding
+    /// to one: a lock whose verifier transcript carries a plain check
+    /// alone is a permission the gate proves nothing for.
+    ///
+    /// **Recovery**: build the binding over a transcript that carries a
+    /// signature, threshold, or possession check.
+    #[error("the binding at {path} carries no grant in its verifier transcript")]
+    BindingNotGrant {
+        /// the name path the binding sits at
+        path: String,
+    },
+
     /// The genesis entry carries a root binding other than the standing
     /// entry-authorization lock
     ///

@@ -398,22 +398,28 @@ fn is_root_path(path: &Key) -> bool {
     path == &Key::default()
 }
 
-/// the binding list checks of rule 3 and rule 8
+/// the binding list checks of rule 2, rule 3, rule 4, and rule 8
 ///
-/// The canonical form of the binding list of one entry
+/// The canonical form of the binding list of one entry binds the list
+/// to the root rule and the grant rule: the list carries the binding at
+/// `/` whose lock names the `EventAuthorization` purpose and a grant,
+/// every binding of the list carries a grant, and on a genesis entry
+/// the root lock is the standing entry-authorization lock of the log,
+/// whose content address the binding must carry, because a foreign root
+/// lock would approve its own installation.
 ///
-/// The check holds the binding list to one binding per path in
-/// ascending path order: the list carries the binding at `/` whose lock
-/// names the `EventAuthorization` purpose and a grant, and on a genesis
-/// entry the root lock is the standing entry-authorization lock of the
-/// log, whose content address the binding must carry, because a foreign
-/// root lock would approve its own installation.
+/// The grant rule of the every-binding check binds the collections the
+/// binding list carries: the binding at `/` sits in every collection,
+/// so the collection check alone leaves the other bindings the grant
+/// rule never reaches, and the check holds every binding of the list to
+/// one.
 ///
 /// # Errors
 ///
 /// Reports [`ProposalError::MissingRootBinding`],
 /// [`ProposalError::RootBindingNotEventAuthorization`],
-/// [`ProposalError::RootBindingNotGrant`], and
+/// [`ProposalError::RootBindingNotGrant`],
+/// [`ProposalError::BindingNotGrant`], and
 /// [`ProposalError::RootNotEntryAuthorizationLock`].
 ///
 pub(crate) fn check_binding_list(entry: &Entry) -> Result<(), crate::Error> {
@@ -427,6 +433,14 @@ pub(crate) fn check_binding_list(entry: &Entry) -> Result<(), crate::Error> {
     }
     if !crate::lock::is_grant(lock) {
         return Err(ProposalError::RootBindingNotGrant.into());
+    }
+    for binding in entry.locks() {
+        if !crate::lock::is_grant(binding.lock()) {
+            return Err(ProposalError::BindingNotGrant {
+                path: binding.path().as_str().to_string(),
+            }
+            .into());
+        }
     }
     if entry.is_genesis() && lock != &*crate::transcripts::ENTRY_AUTHORIZATION_LOCK {
         return Err(ProposalError::RootNotEntryAuthorizationLock.into());

@@ -625,6 +625,57 @@ where
 /// committed state carries the reference bindings of the vector, the
 /// verifier runs enter through `verify_run`, and the prover runs
 /// enter through `prove_run`.
+/// The transcript set holds the passed grant checks of the run to the
+/// detail the verdict names, and the log interpreter holds the pass to
+/// it too: the vector whose pass a detail-less grant check rides
+/// rejects here. The refinement pins on the vector names, whose plain
+/// grant check the scan names, so a vector the transcript set carries
+/// rides the pass the log refines.
+const GRANT_DETAIL_VECTORS: [&str; 1] = ["first-plain-check-passes"];
+
+/// The tag of the first plain grant check of one vector's transcript
+///
+/// The plain grant checks of the transcript set are the combined and
+/// the detached signature checks and the threshold check, whose pass
+/// speaks for a key.
+#[must_use]
+fn grant_refinement_tag(vector: &Vector) -> Option<u64> {
+    vector
+        .instructions
+        .iter()
+        .find_map(|instruction| match instruction {
+            Instruction::CheckCombinedSignature => Some(12),
+            Instruction::CheckDetachedSignature => Some(14),
+            Instruction::CheckThreshold(..) => Some(26),
+            _ => None,
+        })
+}
+
+/// Runs one vector whose pass a detail-less grant check rides, and
+/// asserts the refinement rejection of the run.
+fn proves_refined_grant(vector: &Vector, tag: u64, proposed: &Kvp, entry: &Entry) {
+    let mut committed = Kvp::new();
+    for binding in &vector.bindings {
+        committed
+            .apply_op(&Op::Update(
+                Key::try_from(binding.name.as_str()).expect("the bound name parses"),
+                Value::Data(binding.bytes.clone()),
+            ))
+            .expect("the bound reference of the vector applies");
+    }
+    let lock = vector_lock(vector);
+    let provider = ScriptedProvider::new(vector);
+    let outcome = verify_run(&lock, &committed, proposed, entry, &provider);
+    let Err(why) = outcome else {
+        panic!("vector {} rides the pass of the grant check", vector.name);
+    };
+    assert!(
+        matches!(&why, EvalError::GrantDetailMissing { tag: what } if *what == tag),
+        "vector {} stops with the grant detail: {why:?}",
+        vector.name
+    );
+}
+
 fn proves_run(vector: &Vector, proposed: &Kvp, entry: &Entry) {
     let mut committed = Kvp::new();
     for binding in &vector.bindings {
@@ -744,6 +795,7 @@ fn the_conformance_vectors_run_over_the_log_interpreter() {
     let mut ran = 0_usize;
     let mut rejects = 0_usize;
     let mut set_rejects = 0_usize;
+    let mut grant_details = 0_usize;
     for vector in vectors() {
         if let ExpectedOutcome::Reject { kind } = &vector.expected {
             let error = Transcript::<Instruction>::new(vector.role, vector.instructions.clone())
@@ -757,12 +809,23 @@ fn the_conformance_vectors_run_over_the_log_interpreter() {
             set_rejects += 1;
             continue;
         }
+        if GRANT_DETAIL_VECTORS.contains(&vector.name)
+            && let Some(tag) = grant_refinement_tag(&vector)
+        {
+            proves_refined_grant(&vector, tag, &proposed, &entry);
+            grant_details += 1;
+            continue;
+        }
         proves_run(&vector, &proposed, &entry);
         ran += 1;
     }
 
-    assert_eq!(ran, 25, "the set runs twenty-five run vectors");
+    assert_eq!(ran, 24, "the set runs twenty-four run vectors");
     assert_eq!(rejects, 2, "the set rejects two transcripts");
+    assert_eq!(
+        grant_details, 1,
+        "the set refines one pass the log holds to its grant detail"
+    );
     assert_eq!(
         set_rejects, 29,
         "the set rejects twenty-nine tags at decode"

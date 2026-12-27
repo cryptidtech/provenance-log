@@ -148,7 +148,9 @@ impl Verdict for Check {
 ///
 /// The interpreter of the log binds the check type of the provider to
 /// this trait, so the passed plain check of a run records the detail of
-/// its verdict. A verdict type without signature details exposes none.
+/// its verdict. A verdict type without signature details exposes none,
+/// and the passed grant checks of the transcript set speak for nobody
+/// when their verdicts name none: the run of one rejects at the check.
 pub trait PassDetailled {
     /// the detail of the passed signature check
     ///

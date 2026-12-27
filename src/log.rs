@@ -565,8 +565,10 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
     /// name. One provider run serves one run, and the ledger threads
     /// across them, so a leaf position one run consumed rejects every
     /// later run of the same entry. The entry-authorization pass carries
-    /// the detail of the check that passed; the other runs are count-only
-    /// and carry their passes in the report.
+    /// the detail of the check that passed, and a pass every other run
+    /// records carries the detail of the grant check that passed them,
+    /// whose verdict a passed grant check of the set answers: a run
+    /// whose grant check answers with no detail rejects the entry.
     ///
     /// The schedule is the only part of the evaluation whose order a
     /// caller may choose, and the choice is canonical: every run reads

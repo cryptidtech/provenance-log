@@ -904,11 +904,12 @@ fn sha3_sigil_lock() -> Multiproof {
 }
 
 /// the lock with the sigil of SHA3-512 in public value 0 runs in a
-/// default build: the one plain check passes, so the run reports the
-/// pass at count zero
+/// default build: the one plain check passes, and the pass the grant
+/// check rides carries no detail, so the run rejects with the grant
+/// detail the check misses
 #[cfg(not(feature = "fips"))]
 #[test]
-fn the_sha3_sigil_lock_runs_in_the_default_build() {
+fn the_sha3_sigil_lock_names_the_grant_detail() {
     let site = Site::new();
     let genesis = &site.log.entries[&site.log.foot];
     // the interpreter builds its transcript state from public value 0,
@@ -928,14 +929,12 @@ fn the_sha3_sigil_lock_runs_in_the_default_build() {
         None,
     )
     .and_then(|mut context| context.evaluate());
-    let checked = checked.expect("the SHA3-512 lock runs");
-    let EvalOutcome::Verified(pass) = checked else {
-        panic!("the SHA3-512 sigil runs: {checked:?}");
+    let Err(error) = checked else {
+        panic!("the SHA3-512 sigil runs: the grant check names no detail");
     };
-    assert_eq!(
-        pass.map(|item| item.count),
-        Some(CheckCount::new(0)),
-        "the SHA3-512 sigil runs in the default build",
+    assert!(
+        matches!(&error, EvalError::GrantDetailMissing { tag } if *tag == 14),
+        "the SHA3-512 sigil run names the grant detail: {error:?}",
     );
 }
 
