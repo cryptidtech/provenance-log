@@ -949,8 +949,9 @@ struct EntryRun {
     /// the positions the entry's runs consumed over the record the
     /// pass threads
     consumed: OneTimePairs,
-    /// the retired key bytes the entry leaves, the retired set the
-    /// pass threads across the entries it validates after the entry
+    /// the newly retired key bytes the entry's key-return rule leaves,
+    /// which the pass extends its threaded set with after the entry
+    /// passes
     retired: BTreeSet<Vec<u8>>,
 }
 
@@ -1304,9 +1305,10 @@ fn primary_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<
 /// defense, and no appended entry reads it.
 ///
 /// The rule reads the committed state alone, whose key values no run
-/// writes, and it opens no run: the check is leaf-safe, and the
-/// retired set it returns threads across the entries the walk
-/// validates after the entry. The pass builds the set
+/// writes, and it opens no run: the check is leaf-safe, and the newly
+/// retired bytes it returns join the set the walk threads across the
+/// entries after the entry, whose threaded set the rule reads without
+/// a copy. The pass builds the set
 /// deterministically in every replay of the log, so the record rides
 /// the walk and not the log, and the genesis entries seed the set
 /// clean, because a genesis state carries no key value.
@@ -1325,29 +1327,33 @@ fn key_return_rule(
         seqno: Some(entry.seqno().as_u64()),
         entry_link: Some(entry.address().clone()),
     };
-    let mut retired = retired.clone();
+    // the keys the entry retires itself: the ops of the entry read the
+    // committed bytes alone, whose values no run writes, so one local
+    // set beside the threaded set answers the return checks of the
+    // entry's own ops without a copy of the threaded set
+    let mut fresh: BTreeSet<Vec<u8>> = BTreeSet::new();
     for op in entry.ops() {
         match op {
             Op::Update(path, Value::Data(bytes)) if crate::proposal::under_keys_path(path) => {
-                if retired.contains(bytes) {
+                if retired.contains(bytes) || fresh.contains(bytes) {
                     return Err(returned(path).into());
                 }
                 match committed.get_value(path) {
                     Some(Value::Data(past)) if past != bytes => {
-                        retired.insert(past.clone());
+                        fresh.insert(past.clone());
                     }
                     _ => {}
                 }
             }
             Op::Delete(path) if crate::proposal::under_keys_path(path) => {
                 if let Some(Value::Data(past)) = committed.get_value(path) {
-                    retired.insert(past.clone());
+                    fresh.insert(past.clone());
                 }
             }
             _ => {}
         }
     }
-    Ok(retired)
+    Ok(fresh)
 }
 
 /// the data bytes of one key value of the committed state, if it reads
@@ -2426,12 +2432,19 @@ impl Log {
             links.insert(entry.seqno().as_u64(), self.head.clone());
             links
         };
+        // the retired set the entry leaves: the set the chain threaded
+        // over the additions the entry's key-return rule leaves
+        let retired = {
+            let mut retired = chain.retired.clone();
+            retired.extend(run.retired);
+            retired
+        };
         self.verified_chain = Some(VerifiedChain {
             committed: proposed,
             record: Arc::new(exported),
             governing: entry.locks().to_vec(),
             links,
-            retired: run.retired,
+            retired,
             previous: entry.seqno().as_u64(),
             previous_link: self.head.clone(),
         });
