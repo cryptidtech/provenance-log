@@ -28,7 +28,6 @@ use common::{
 use multi_cid::Cid;
 use multi_codec::Codec;
 use multi_key::Multikey;
-#[cfg(not(feature = "pqc"))]
 use multi_proof::provider::CryptoProvider as _;
 use multi_proof::{Context as _, Stack};
 #[cfg(not(feature = "pqc"))]
@@ -44,17 +43,15 @@ use provenance_log::entry::{BuildInputs, Builder as EntryBuilder, SIGIL};
 use provenance_log::error::{EntryError, Error, KeyError, LogError, ProposalError};
 use provenance_log::lock::LockBinding;
 use provenance_log::log::Builder as LogBuilder;
-use provenance_log::pairs::Kvp;
-#[cfg(not(feature = "pqc"))]
-use provenance_log::pairs::OneTimePairs;
-use provenance_log::proof::{Family, Purpose};
+use provenance_log::pairs::{Kvp, OneTimePairs};
+use provenance_log::proof::{Family, Multiproof, Purpose};
 use provenance_log::provider::PlogProvider;
 #[cfg(not(feature = "pqc"))]
 use provenance_log::provider::ProviderError;
 use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, genesis_lock};
 use provenance_log::types::{SeqNo, Version};
 use provenance_log::wire::vlad_message_bytes;
-use provenance_log::{Key, Op, Value};
+use provenance_log::{Entry, Key, Op, Value};
 use std::collections::BTreeMap;
 use std::str::FromStr as _;
 
@@ -1216,5 +1213,235 @@ fn pl04_a_rewrapped_identity_commit_at_the_next_leaf_rejects() {
             Some(Error::Proposal(ProposalError::VladSignatureInvalid { .. })),
         ),
         "the identity commit whose leaf leaves the first leaf rejects: {rejection:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// MP-04 and MP-12: the message binding of a combined check, and the pass
+// contract of the runs
+// ---------------------------------------------------------------------------
+
+/// one probe log whose follow-up entry authorizes under the caller's
+/// root lock
+///
+/// The swap entry installs the lock at the root under the standing
+/// genesis governance, and the follow-up entry carries no op and no
+/// change, so the only run its replay executes is the entry-authorization
+/// run the installed lock carries: the probe entry's own build is sound,
+/// and the rejection its replay reports is the lock run's alone.
+///
+/// # Panics
+///
+/// Panics when a well formed probe step rejects: the suites treat the
+/// build side of the probe as sound.
+#[must_use]
+fn mp12_probe_under_root(lock: Multiproof) -> (Log, Entry) {
+    let mut site = Site::new();
+    let pair = LockBinding::canonical(vec![
+        LockBinding::new(Key::default(), lock).expect("the probe root binds"),
+        site.keys_binding.clone(),
+    ])
+    .expect("the probe binding pair canonicalizes");
+    let _swap = append_site_entry(&mut site, &[], pair.clone(), Vec::new());
+    let inputs = standing_inputs(&site.signer, pair.clone(), pair);
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[],
+        &inputs,
+        &mut site.signer,
+    );
+    (site.log, staged)
+}
+
+/// the recovery-only authorization lock, and its one check that reads
+/// the recovery key
+///
+/// The verifier folds the entry under the standing labels, squeezes the
+/// challenge, and checks the entry proof against the recovery key whose
+/// signature the entry never carries: the plain check fails its
+/// signature, the run records the fail and continues, and the lock's
+/// transcript ends, so the run completes without one pass.
+fn mp12_recovery_only_lock() -> Multiproof {
+    custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            reference("/proofs/entry"),
+            bytes_value(b"entry"),
+            reference("/entry"),
+            bytes_value(b"sign-message"),
+            reference("/keys/recovery"),
+            reference("signer"),
+        ],
+        vec![
+            push(1),
+            push(2),
+            push(3),
+            LockInstruction::Absorb,
+            push(4),
+            LockInstruction::Squeeze,
+            LockInstruction::Over,
+            LockInstruction::Over,
+            push(5),
+            LockInstruction::CheckDetachedSignature,
+            LockInstruction::Pop,
+        ],
+        vec![
+            push(2),
+            push(3),
+            LockInstruction::Absorb,
+            push(4),
+            LockInstruction::Squeeze,
+            push(6),
+            LockInstruction::Sign,
+        ],
+    )
+}
+
+/// the run that completes with no pass is no authorization
+///
+/// The entry under the recovery-only lock is honestly built and signed:
+/// its plain grant check fails its signature the way the fallback chain
+/// of the standing lock falls through, the run reaches its transcript's
+/// end, and no plain check has passed, so the run yields no pass. The
+/// replay rejects the entry instead of reading the completed run as a
+/// pass: a caller that reads the run's own completion as a success
+/// fails open, and the log does not.
+#[test]
+fn mp12_a_run_that_completes_without_a_pass_is_no_authorization() {
+    let (mut log, probe) = mp12_probe_under_root(mp12_recovery_only_lock());
+    let rejected = log.try_append(&probe);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Log(LogError::VerifyFailed { msg, .. }))
+                if msg.contains("ended without a success"),
+        ),
+        "the run that completes without a pass rejects the entry: {rejected:?}"
+    );
+}
+
+/// the lock whose verify form follows the failed plain check
+///
+/// The same recovery-only fold, the failed plain signature check, and
+/// afterwards one equality verify form, whose operands are equal, that
+/// runs to a pass of its kind: the verify form stops the run on a fail
+/// and records no pass on a success, so the run completes with the
+/// equality passed and still carries no pass of the authorization.
+fn mp12_verify_form_lock() -> Multiproof {
+    custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            reference("/proofs/entry"),
+            bytes_value(b"entry"),
+            reference("/entry"),
+            bytes_value(b"sign-message"),
+            reference("/keys/recovery"),
+            reference("signer"),
+            bytes_value(b"same"),
+            bytes_value(b"same"),
+        ],
+        vec![
+            push(1),
+            push(2),
+            push(3),
+            LockInstruction::Absorb,
+            push(4),
+            LockInstruction::Squeeze,
+            LockInstruction::Over,
+            LockInstruction::Over,
+            push(5),
+            LockInstruction::CheckDetachedSignature,
+            LockInstruction::Pop,
+            push(7),
+            push(8),
+            LockInstruction::CheckEqVerify,
+        ],
+        vec![
+            push(2),
+            push(3),
+            LockInstruction::Absorb,
+            push(4),
+            LockInstruction::Squeeze,
+            push(6),
+            LockInstruction::Sign,
+        ],
+    )
+}
+
+/// a verify form after a plain check cannot authorize
+///
+/// The verify form that follows the failed plain check runs and passes,
+/// and the run completes without a failure: the equality of the forms
+/// is no cryptographic grant, the pass the plain check failed never
+/// lands, and the authorization rides no check. The log rejects the
+/// entry, so the verify forms alone can never authorize one.
+#[test]
+fn mp12_a_verify_form_after_a_plain_check_cannot_authorize() {
+    let (mut log, probe) = mp12_probe_under_root(mp12_verify_form_lock());
+    let rejected = log.try_append(&probe);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Log(LogError::VerifyFailed { msg, .. }))
+                if msg.contains("ended without a success"),
+        ),
+        "the verify form after a plain check cannot authorize the entry: {rejected:?}"
+    );
+}
+
+/// the message a combined signature embeds binds the check to the
+/// message
+///
+/// The provider's combined check reads the message the signature
+/// embeds and holds it to the message the caller expected, because the
+/// checks take no context argument over the wire: the binding duty is
+/// the embedded-message equality alone. The identity commit of the
+/// fixture checks over its own container bytes, and the same
+/// signature's bytes fail the check over a foreign message, with no
+/// error reported and no leaf the failed check recorded.
+#[test]
+fn mp04_a_combined_signature_over_a_foreign_message_rejects() {
+    let identity = merkle_lamport_vlad_key();
+    let container =
+        genesis_lock(&public_bytes(&identity)).expect("the canonical genesis container builds");
+    let (vlad, _spent) = VladBuilder::default()
+        .with_signing_key(&identity)
+        .with_message(&vlad_message_bytes(&container))
+        .try_build_advance()
+        .expect("the identity commit builds");
+    let wire = Vec::<u8>::from(vlad.multisig());
+    let public = public_bytes(&identity);
+    // the honest expected message, whose bytes the signature embeds
+    let honest = PlogProvider::new(Purpose::EventAuthorization, Vec::new());
+    let passed = honest
+        .check_combined_signature(&wire, vlad.message(), &public)
+        .expect("the honest combined check reports");
+    assert!(
+        passed.passed(),
+        "the combined signature over its own message passes"
+    );
+    let mut leaf_zero = OneTimePairs::new();
+    leaf_zero.insert(&public, 0);
+    assert_eq!(
+        honest.consumed_snapshot(),
+        leaf_zero,
+        "the honest combined check records the leaf its bytes carry"
+    );
+    // the foreign expected message, whose bytes the signature never
+    // carried
+    let foreign = Vec::from(b"the message of another commitment".as_slice());
+    let checker = PlogProvider::new(Purpose::EventAuthorization, Vec::new());
+    let rejected = checker
+        .check_combined_signature(&wire, &foreign, &public)
+        .expect("the foreign combined check reports without an error");
+    assert!(
+        !rejected.passed(),
+        "the combined signature over a foreign message fails its check"
+    );
+    assert!(
+        checker.consumed_snapshot().is_empty(),
+        "the failed combined check records no leaf of the run"
     );
 }
