@@ -21,12 +21,12 @@
 mod common;
 
 use common::{
-    Site, append_site_entry, bytes_value, custom_lock, custom_verifier, digest_of, public_bytes,
-    push, reference, stage_appended_entry, standing_bindings, standing_inputs, zero_entry,
+    Site, append_site_entry, bytes_value, custom_lock, custom_verifier, data_op, digest_of,
+    genesis_prover_twin, merkle_lamport_vlad_key, public_bytes, push, reference,
+    stage_appended_entry, standing_bindings, standing_inputs, zero_entry,
 };
 use multi_cid::Cid;
 use multi_codec::Codec;
-#[cfg(not(feature = "pqc"))]
 use multi_key::Multikey;
 #[cfg(not(feature = "pqc"))]
 use multi_proof::provider::CryptoProvider as _;
@@ -36,20 +36,26 @@ use multi_sig::{AttrId, Multisig};
 use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _, Null as _, TryDecodeFrom};
 use multi_transcript::TranscriptRole;
 use multi_util::Varbytes;
-use multi_vlad::Vlad;
+use multi_vlad::{Builder as VladBuilder, Vlad};
 use provenance_log::Log;
 use provenance_log::context::EntryContext;
 use provenance_log::engine::LockInstruction;
-use provenance_log::entry::SIGIL;
+use provenance_log::entry::{BuildInputs, Builder as EntryBuilder, SIGIL};
 use provenance_log::error::{EntryError, Error, KeyError, LogError, ProposalError};
 use provenance_log::lock::LockBinding;
+use provenance_log::log::Builder as LogBuilder;
+use provenance_log::pairs::Kvp;
 #[cfg(not(feature = "pqc"))]
 use provenance_log::pairs::OneTimePairs;
 use provenance_log::proof::{Family, Purpose};
+use provenance_log::provider::PlogProvider;
 #[cfg(not(feature = "pqc"))]
-use provenance_log::provider::{PlogProvider, ProviderError};
-use provenance_log::types::Version;
+use provenance_log::provider::ProviderError;
+use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK, genesis_lock};
+use provenance_log::types::{SeqNo, Version};
+use provenance_log::wire::vlad_message_bytes;
 use provenance_log::{Key, Op, Value};
+use std::collections::BTreeMap;
 use std::str::FromStr as _;
 
 /// a site whose log carries one genesis entry over the standing inputs
@@ -1051,5 +1057,164 @@ fn pl03_the_leaf_index_of_the_xmss_attribute_may_not_leave_its_bytes() {
         honest.consumed_snapshot(),
         record,
         "the honest wire records the leaf its bytes carry alone"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PL-04: the two leaves of a genesis identity key ride the commit and the pass
+// ---------------------------------------------------------------------------
+
+/// one genesis log over the caller's VLAD, whose authorization proof
+/// the leaf state of the caller's signer rides
+///
+/// The log carries one plain value op and the standing bindings none:
+/// the build is deliberately permissive, so the rejection the replay
+/// reports is the leaf rule's alone.
+///
+/// # Panics
+///
+/// Panics when a well formed build step rejects: the suites treat the
+/// build side of the fixture as sound.
+#[must_use]
+fn pl04_genesis_log(vlad: &Vlad, authorization_signer: &Multikey, ring: Vec<Multikey>) -> Log {
+    let ops = vec![data_op(
+        "/notes/genesis",
+        b"the leaf-rule genesis carries one plain op",
+    )];
+    let mut proposed = Kvp::new();
+    for op in &ops {
+        proposed.apply_op(op).expect("the plain op applies");
+    }
+    let bindings = LockBinding::canonical(vec![
+        LockBinding::new(Key::default(), (*ENTRY_AUTHORIZATION_LOCK).clone())
+            .expect("the root binds"),
+        LockBinding::new(
+            Key::try_from("/keys/").expect("the keys path parses"),
+            (*KEY_PUBLICATION_LOCK).clone(),
+        )
+        .expect("the keys binding binds"),
+    ])
+    .expect("the standing binding pair canonicalizes");
+    let builder = PlogProvider::new(Purpose::EventAuthorization, ring)
+        .persist_with(|_successor: &Multikey| {});
+    let inputs = BuildInputs {
+        bindings,
+        governing: Vec::new(),
+        op_signers: Vec::new(),
+        change_signers: BTreeMap::new(),
+        authorization_lock: genesis_prover_twin(&public_bytes(authorization_signer)),
+        authorization_signer: public_bytes(authorization_signer),
+        entry_proof: None,
+        genesis: true,
+    };
+    let entry = EntryBuilder::new()
+        .with_vlad(vlad)
+        .with_seqno(&SeqNo::FIRST)
+        .with_ops(&ops)
+        .try_build(&Kvp::new(), &proposed, &builder, &inputs)
+        .expect("the leaf-rule genesis entry builds");
+    LogBuilder::new()
+        .with_vlad(vlad)
+        .append_entry(&entry)
+        .try_build()
+        .expect("the leaf-rule genesis log builds")
+}
+
+/// the honest leaf order of one genesis pair
+///
+/// The combined identity commit rides leaf 0 of the depth-one pool, and
+/// the detached genesis proof the ceremony's advanced leaf-1 state
+/// signs. The log the pair assembles verifies end to end: the control
+/// that keeps the leaf rules from tightening past the honest pair.
+#[test]
+fn pl04_the_honest_leaf_order_of_a_genesis_pair_verifies() {
+    let identity = merkle_lamport_vlad_key();
+    let container =
+        genesis_lock(&public_bytes(&identity)).expect("the canonical genesis container builds");
+    let (vlad, leaf_one) = VladBuilder::default()
+        .with_signing_key(&identity)
+        .with_message(&vlad_message_bytes(&container))
+        .try_build_advance()
+        .expect("the identity commit builds");
+    let log = pl04_genesis_log(&vlad, &leaf_one, Vec::from([leaf_one.clone()]));
+    let rejection = log.verify().find_map(Result::err);
+    assert!(
+        rejection.is_none(),
+        "the honest leaf order of the genesis pair verifies: {rejection:?}"
+    );
+}
+
+/// the genesis pass of the entry may not rerun the leaf the identity
+/// commit spent
+///
+/// The detached genesis authorization whose one-time signature rides
+/// leaf 0, the leaf the combined identity commit spent, re-uses a leaf
+/// the log itself shows spent: the replay seeds the genesis run's
+/// ledger with the leaf the commit rode, and the pass whose leaf the
+/// seeds carry rejects, so a detached genesis authorization can not
+/// ride the leaf the identity commit covered.
+#[test]
+fn pl04_the_genesis_pass_may_not_rerun_the_leaf_the_identity_commit_spent() {
+    let identity = merkle_lamport_vlad_key();
+    let container =
+        genesis_lock(&public_bytes(&identity)).expect("the canonical genesis container builds");
+    // the identity commit rides leaf 0: the honest combined form of the
+    // ceremony
+    let (vlad, _leaf_one) = VladBuilder::default()
+        .with_signing_key(&identity)
+        .with_message(&vlad_message_bytes(&container))
+        .try_build_advance()
+        .expect("the identity commit builds");
+    // the genesis entry's provider holds the very leaf-0 state the
+    // commit signed, so its detached authorization proof rides leaf 0
+    let log = pl04_genesis_log(&vlad, &identity, Vec::from([identity.clone()]));
+    let rejection = log.verify().find_map(Result::err);
+    assert!(
+        matches!(
+            &rejection,
+            Some(Error::Log(LogError::VerifyFailed { msg, .. }))
+                if msg.contains("the entry-authorization run"),
+        ),
+        "the genesis pass rerunning the identity-commit leaf rejects: {rejection:?}"
+    );
+}
+
+/// the identity commit whose leaf leaves the first leaf of the pool
+/// rejects
+///
+/// A leaf-1 re-sign of the container bytes re-wraps as a second VLAD
+/// whose identifying bytes the entry can carry, and the detached
+/// genesis proof of leaf 0 completes the pair: every cryptographic
+/// form of the two leaves verifies, and only the leaf order the
+/// ceremony fixes says the pair apart. The resolve reads the leaf the
+/// identity commit's bytes carry and holds it to leaf 0, so a
+/// re-wrapped identity commit rejects before any run of the entry.
+#[test]
+fn pl04_a_rewrapped_identity_commit_at_the_next_leaf_rejects() {
+    let identity = merkle_lamport_vlad_key();
+    let container =
+        genesis_lock(&public_bytes(&identity)).expect("the canonical genesis container builds");
+    // leaf 0 burns over the container bytes, whose exact message the
+    // re-sign carries: the second VLAD form differs in its signature
+    // alone, whose bytes ride leaf 1
+    let (_burn, advanced) = VladBuilder::default()
+        .with_signing_key(&identity)
+        .with_message(&vlad_message_bytes(&container))
+        .try_build_advance()
+        .expect("the burned leaf builds");
+    let (flipped, _spent) = VladBuilder::default()
+        .with_signing_key(&advanced)
+        .with_message(&vlad_message_bytes(&container))
+        .try_build_advance()
+        .expect("the re-wrapped identity commit builds");
+    // the detached genesis proof rides the leaf-0 state of the key
+    let log = pl04_genesis_log(&flipped, &identity, Vec::from([identity.clone()]));
+    let rejection = log.verify().find_map(Result::err);
+    assert!(
+        matches!(
+            &rejection,
+            Some(Error::Proposal(ProposalError::VladSignatureInvalid { .. })),
+        ),
+        "the identity commit whose leaf leaves the first leaf rejects: {rejection:?}"
     );
 }
