@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 9.0.x   | :white_check_mark: |
-| < 9.0   | :x: |
+| 10.0.x  | :white_check_mark: |
+| < 10.0  | :x: |
 
 ## Reporting a Vulnerability
 
@@ -13,12 +13,12 @@ Report vulnerabilities by email to dwg@linuxprogrammer.org. Do not file public i
 
 ## Scope of This Document
 
-This document describes the security model of the 9.0.0 design of the
-`provenance-log` crate. 9.0.0 reads wire version 8 alone: the
+This document describes the security model of the 10.0.0 design of the
+`provenance-log` crate. 10.0.0 reads wire version 8 alone: the
 verifier-only genesis model binds the root lock to the standing
 entry-authorization lock, and the combined commit of the VLAD
 verifies against the ephemeral key of the canonical container. An
-8.0.0 log does not verify in 9.0.0 — its genesis rides the withdrawn
+8.0.0 log does not verify in 10.0.0 — its genesis rides the withdrawn
 wire version 7 — so a version-7 log needs a new genesis: recreate the
 log from a fresh genesis ceremony, because no migration ships. The
 genesis lock mints over the one-time merkle `Lamport²` keys of the
@@ -26,9 +26,9 @@ genesis lock mints over the one-time merkle `Lamport²` keys of the
 threshold lock, and a rotation publishes a fresh `/keys/recovery` key
 and a fresh `/keys/primary` key, whose possession the entry proves.
 The `pqc` profile is a build-wide profile and the default of this
-crate: the MPC-in-the-head proofs and the `hash_data` digests carry
-64 octets, and a `pqc` build and a non-`pqc` build never verify the
-proofs of each other. The feature flags change the accepted set of
+crate: the `hash_data` digests carry 64 octets and the profile serves
+its own provider rows, and a `pqc` build and a non-`pqc` build never
+verify the entries of each other. The feature flags change the accepted set of
 providers and codecs, and the flags are consensus-critical: `pqc`,
 `fips`, and `compat` each change the set an entry verifies under,
 while every set verifies the same wire 8. A log whose entries one
@@ -56,10 +56,12 @@ ceremony exports it, the log's append path seeds its runs from it,
 and the crate writes it to no file, no wire, and no store. The
 operator owns the record's persistence: export the record of a site
 and restore it with `restore_one_time_record` before the next use of
-the site. The fork paths of the log seed their candidates from the
-log's entries alone and do not consult the site record, and the
-resolution of that gap carries its own release line (PL-09).
-The genesis ceremony seeds the ledger of the log it returns, so
+the site. The fork paths of the log consult the site record for their
+candidates: a fork candidate validates against the record minus the
+leaves the incumbent at the position consumed, so a leaf a foreign
+candidate spends when the record holds its consumption cannot come
+back at a fork. The
+genesis ceremony seeds the ledger of the log it returns, so
 an adopted log rejects a replayed leaf at the first append.
 
 The run layer holds every signature to the message the run itself
