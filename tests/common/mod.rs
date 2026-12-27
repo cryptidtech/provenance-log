@@ -32,14 +32,14 @@ use provenance_log::entry::BuildInputs;
 use provenance_log::error::Error as PlogError;
 use provenance_log::lock::LockBinding;
 use provenance_log::op::Op;
-use provenance_log::pairs::Kvp;
+use provenance_log::pairs::{Kvp, OneTimePairs};
 use provenance_log::proof::{Multiproof, Purpose};
 use provenance_log::provider::{PassDetail, PassDetailled, PlogProvider, ProviderError};
 use provenance_log::transcripts::{ENTRY_AUTHORIZATION_LOCK, KEY_PUBLICATION_LOCK};
 use provenance_log::types::{SeqNo, Version};
 use provenance_log::value::Value;
 use provenance_log::{Entry, Key, Log};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 /// the standing published path of the primary key
@@ -1482,6 +1482,84 @@ pub type StoreError = PlogError;
 /// the threshold of the recovery tier the fixtures split and combine
 /// over
 pub const THRESHOLD: usize = 3;
+
+/// builds one primary-authorized candidate at one open position
+///
+/// The candidate rides the standing canonical lock, whose primary
+/// check the signer ring's first key speaks for, publishes the fresh
+/// primary key the caller passes, and carries the data op whose payload
+/// the caller passes, so two candidates over one payload pair stay
+/// distinct entries while every signature consumes the same leaf state
+/// the ring holds.
+///
+/// # Panics
+///
+/// Panics when a well formed fixture step rejects: the suite treats
+/// the build as sound.
+#[must_use]
+pub fn primary_candidate(
+    site: &RecoverySite,
+    seqno: SeqNo,
+    prev: &Cid,
+    lipmaa: &Cid,
+    payload: &[u8],
+    fresh: Multikey,
+    signer: &mut Signer,
+) -> provenance_log::Entry {
+    let (mut ops, op_signers, _) = rotation_ops(&Rotation::PrimaryOnly { primary: fresh });
+    ops.push(data_op("/fork/pair", payload));
+    let bindings = site.standing_pair();
+    let inputs = BuildInputs {
+        authorization_lock: site.canonical_root.lock().clone(),
+        authorization_signer: site.primary_public.clone(),
+        bindings: bindings.clone(),
+        governing: bindings,
+        op_signers,
+        change_signers: BTreeMap::new(),
+        entry_proof: None,
+        genesis: false,
+    };
+    build_entry(
+        &site.vlad,
+        &site.committed,
+        seqno,
+        prev,
+        lipmaa,
+        &ops,
+        &inputs,
+        signer,
+    )
+    .0
+}
+
+/// the new pairs one appended entry grew the log's record by, against
+/// the record the log carried before the append
+pub fn appended_leaves(before: &OneTimePairs, after: &OneTimePairs) -> Vec<(Vec<u8>, u64)> {
+    let old: BTreeMap<&[u8], &BTreeSet<u64>> = before
+        .iter()
+        .map(|(key, positions)| (key.as_slice(), positions))
+        .collect();
+    let mut growth = Vec::new();
+    for (key, positions) in after.iter() {
+        for position in positions {
+            if !old
+                .get(key.as_slice())
+                .is_some_and(|had| had.contains(position))
+            {
+                growth.push((key.clone(), *position));
+            }
+        }
+    }
+    growth
+}
+
+/// the pairs two appended lists hold alike
+pub fn pairs_in_both(one: &[(Vec<u8>, u64)], other: &[(Vec<u8>, u64)]) -> Vec<(Vec<u8>, u64)> {
+    one.iter()
+        .filter(|pair| other.contains(pair))
+        .cloned()
+        .collect()
+}
 
 /// mints one depth-one VLAD identity key of the fixture suite
 ///

@@ -106,15 +106,14 @@ pub fn parse(bytes: &[u8]) -> Result<(crate::log::Log, &[u8]), crate::Error> {
         }
         (entries, p)
     };
-    Ok((
-        crate::log::Log {
-            version,
-            vlad,
-            foot,
-            head,
-            entries,
-            consumed_one_time: Vec::new(),
-        },
-        ptr,
-    ))
+    let mut decoded = crate::log::Log {
+        version,
+        vlad,
+        foot,
+        head,
+        entries,
+        consumed_one_time: Vec::new(),
+    };
+    decoded.rebuild_one_time_record()?;
+    Ok((decoded, ptr))
 }

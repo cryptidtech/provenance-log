@@ -123,6 +123,16 @@ that replays the adopted genesis's signed material carries proofs whose
 leaves the adopted record already holds, and the positions reject the
 entry fail-closed before any run starts.
 
+The record persists beside the log's wire form. `Log::one_time_record`
+reads the site's committed record, and `Log::restore_one_time_record`
+merges a persisted record into it. The merge only adds: every leaf
+position and contested position the persisted record carries joins the
+site's record, and the restore removes none, so a missing or old
+persisted record cannot un-spend a leaf the log holds. A log whose wire
+form crossed a decode rebuilds its record out of its own entries, whose
+runs name their own consumption alone, so a leaf a foreign fork
+candidate spent stays spent only because the site's record carries it.
+
 ## The recovery tier
 
 The recovery tier is the threshold set the `/keys/recovery` anchor

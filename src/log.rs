@@ -1819,6 +1819,75 @@ impl Log {
         build_pass(self, None, None, factory, true, true, None)
     }
 
+    /// Reports the rejection [`ProposalError::ConsumedState`] for a
+    /// site record that does not decode.
+    pub fn one_time_record(&self) -> Result<OneTimePairs, crate::Error> {
+        let record = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
+            ProposalError::ConsumedState {
+                msg: why.to_string(),
+            }
+        })?;
+        Ok(record)
+    }
+
+    /// restore a persisted one-time record over the log's own
+    ///
+    /// The restore merges the persisted record into the site's
+    /// committed record, and the merge only adds: every leaf position,
+    /// contested position, and contested pair the persisted record
+    /// holds joins the site's record, and the restore removes none. A
+    /// missing or old persisted record therefore cannot un-spend a
+    /// leaf the log holds: the positions the site's record keeps stay
+    /// consumed across the restore, and the append keeps rejecting
+    /// every leaf position the merged record carries.
+    ///
+    /// The caller persists the bytes of [`Log::one_time_record`]
+    /// beside the log's wire form and restores them over the decoded
+    /// log, whose record the decode rebuilds from the log's own
+    /// entries. The rebuild carries none of the leaves the foreign
+    /// fork candidates consumed, for the log's entries name their own
+    /// runs alone, and the persisted record is the only place the
+    /// foreign leaves stay spent.
+    ///
+    /// # Errors
+    ///
+    /// Reports the rejection [`ProposalError::ConsumedState`] for a
+    /// site record that does not decode, and the record export
+    /// rejection for a merged record the canonical export form
+    /// rejects.
+    pub fn restore_one_time_record(&mut self, record: &OneTimePairs) -> Result<(), crate::Error> {
+        let mut merged = self.one_time_record()?;
+        merged.merge(record);
+        self.consumed_one_time = merged.export()?;
+        Ok(())
+    }
+
+    /// rebuild the site's one-time record from the log's own entries
+    ///
+    /// The decode of a log carries none of the record the site keeps,
+    /// and the decode rebuilds it from the log's own entries: the
+    /// entries replay over the chain rules, whose threaded ledger names
+    /// the leaves the entries' runs consumed, and the record the replay
+    /// threads becomes the site's record. The leaves the foreign fork
+    /// candidates consumed stay out of the rebuild, for the log's
+    /// entries name their own runs alone, and the caller's persisted
+    /// record is the only place they stay spent. The rebuild fails
+    /// closed: a log whose entries fail the replay decodes to no log.
+    ///
+    /// # Errors
+    ///
+    /// Reports the first replay failure of the entries, and the record
+    /// export rejection for a replay record the canonical export form
+    /// rejects.
+    pub(crate) fn rebuild_one_time_record(&mut self) -> Result<(), crate::Error> {
+        let mut pass = build_pass(self, None, None, PlogProviders, false, false, None);
+        for item in &mut pass {
+            item?;
+        }
+        self.consumed_one_time = pass.record.export()?;
+        Ok(())
+    }
+
     /// try to add one entry to the log
     ///
     /// The append re-verifies the whole log over a copy with the entry
