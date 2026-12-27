@@ -74,7 +74,7 @@ use multi_key::{Multikey, ViewBuilder as KeyViewBuilder};
 use multi_proof::provider::{CryptoProvider, MpcithInputs, Verdict};
 use multi_trait::{EncodeInto, TryDecodeFrom};
 use multi_util::{CodecInfo, Varbytes};
-pub(crate) use signature::signing_codec_for_public_key;
+pub(crate) use signature::{is_stateful_codec, signing_codec_for_public_key, stateful_leaf_index};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -443,8 +443,8 @@ impl PlogProvider {
                 .map(|passed| signed_check(passed, public_key, algorithm, None));
         }
         signature::reject_high_s(algorithm, &ms)?;
-        if signature::is_stateful_codec(algorithm) {
-            let leaf = signature::stateful_leaf_index(algorithm, &ms)?;
+        if is_stateful_codec(algorithm) {
+            let leaf = stateful_leaf_index(algorithm, &ms)?;
             let result = signature::crypto_verify(&public, &ms, message);
             if result == Ok(true) {
                 let mut ledger = lock(&self.guard);
@@ -511,7 +511,7 @@ impl CryptoProvider for PlogProvider {
             let signed = xeddsa::sign(key, challenge)?;
             return Ok(signature::multisig_wire_bytes(&signed));
         }
-        if !signature::is_stateful_codec(signing) {
+        if !is_stateful_codec(signing) {
             let signed = signature::sign(key, challenge)?;
             return Ok(signature::multisig_wire_bytes(&signed));
         }
@@ -530,7 +530,7 @@ impl CryptoProvider for PlogProvider {
             .sign_advance(challenge, false, None)
             .map_err(|e| ProviderError::Signature(e.to_string()))?;
         persist_key(&self.persist, &advanced);
-        let leaf = signature::stateful_leaf_index(signing, &signed)?;
+        let leaf = stateful_leaf_index(signing, &signed)?;
         lock(&self.guard)
             .record_leaf(key_handle, leaf)
             .map_err(|_| ProviderError::StatefulGuardViolation)?;

@@ -686,8 +686,16 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 primary_rotation_rule(committed, &pass, entry)?;
                 pass
             }
-            crate::proposal::RunAuthority::Genesis(lock) => {
-                let provider = factory.for_run(Purpose::EventAuthorization, &ledger);
+            crate::proposal::RunAuthority::Genesis(lock, ephemeral) => {
+                // the leaf the identity commit spent is spent: the ledger the
+                // genesis run reads carries the commit's leaf 0 ahead of any
+                // run, so the detached genesis proof whose one-time signature
+                // re-runs the commit's leaf rejects at the run's own ledger,
+                // and the two-leaf pool of the identity key leaves leaf 1 the
+                // pass spends alone
+                ledger.insert(ephemeral, 0);
+                let seeds = ledger.clone();
+                let provider = factory.for_run(Purpose::EventAuthorization, &seeds);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::GenesisContext::new(
                     &mut stack,
@@ -706,7 +714,7 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 let pass = authorization_pass(pass, entry)?;
                 if let Some(detail) = pass.detail.as_ref()
                     && let Some(leaf) = detail.leaf
-                    && seed
+                    && seeds
                         .positions(&detail.key)
                         .is_some_and(|spent| spent.contains(&leaf))
                 {
@@ -714,6 +722,27 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                         msg: format!(
                             "the pass detail of the entry re-runs the leaf {} the seed carries",
                             leaf
+                        ),
+                        seqno: Some(entry.seqno().as_u64()),
+                        entry_link: Some(entry.address().clone()),
+                        key: detail.key.clone(),
+                        leaf,
+                    }
+                    .into());
+                }
+                // the leaf-1 rule of the genesis pass: the depth-one pool of
+                // the identity key rides one leaf per signature, the commit's
+                // leaf 0 rode the seeds, and the pass whose detail names the
+                // identity key names leaf 1 alone
+                if let Some(detail) = pass.detail.as_ref()
+                    && detail.key.as_slice() == ephemeral
+                    && let Some(leaf) = detail.leaf
+                    && leaf != 1
+                {
+                    return Err(LogError::StaleLeafSpent {
+                        msg: format!(
+                            "the genesis pass of the entry rides leaf {leaf}, the \
+                             leaf the identity commit spent"
                         ),
                         seqno: Some(entry.seqno().as_u64()),
                         entry_link: Some(entry.address().clone()),

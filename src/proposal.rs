@@ -124,10 +124,13 @@ pub(crate) enum RunAuthority {
     /// the lock of the binding at `/` of the governing list
     Authorization(Multiproof),
     /// the verifier-only genesis lock of the VLAD, decoded from the
-    /// VLAD's message and held to the canonical genesis table and the
-    /// VLAD signature before the run. A genesis entry runs its verifier
+    /// VLAD's message and held to the canonical genesis table, the VLAD
+    /// signature, and the leaf-0 rule of the identity commit before the
+    /// run, with the canonical handle bytes of the ephemeral identity key
+    /// the ledger seeds: the leaf the identity commit spent rides the
+    /// ledger the genesis run reads. A genesis entry runs its verifier
     /// transcript, and its binding list carries the standing lock at `/`
-    Genesis(Multiproof),
+    Genesis(Multiproof, Vec<u8>),
 }
 
 /// whether one binding path sits in the collection of one target path
@@ -672,7 +675,31 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
                 why: why.to_string(),
             },
         )?;
-        RunAuthority::Genesis(genesis)
+        // the leaf-0 rule of the identity commit: the commitment rides a
+        // stateful one-time key whose two-leaf pool the ceremony spends
+        // over the container bytes and the entry proof, and the leaf the
+        // signature data carries reads as the identity commit's leaf. A
+        // re-wrapped commit whose signature rides the next leaf of the
+        // pool rejects here, ahead of any run of the entry, and the leaf
+        // the commit spent rides the ledger seed of the genesis run
+        let codec = commitment.codec();
+        if crate::provider::is_stateful_codec(codec) {
+            let leaf = crate::provider::stateful_leaf_index(codec, commitment).map_err(|why| {
+                crate::Error::from(ProposalError::VladSignatureInvalid {
+                    why: why.to_string(),
+                })
+            })?;
+            if leaf != 0 {
+                return Err(ProposalError::VladSignatureInvalid {
+                    why: format!(
+                        "the identity commit of the VLAD rides leaf {leaf}, and \
+                         the commit rides leaf 0"
+                    ),
+                }
+                .into());
+            }
+        }
+        RunAuthority::Genesis(genesis, Vec::from(&ephemeral))
     } else {
         let root = Key::default();
         let lock = governing
