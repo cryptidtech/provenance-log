@@ -2664,3 +2664,142 @@ fn a_failed_verify_records_no_leaf_of_the_record() {
         "the seeded position stays the record's only position",
     );
 }
+
+// ---------------------------------------------------------------------------
+// PL-13: the key the rotation replaced cannot return
+// ---------------------------------------------------------------------------
+
+/// the entry whose op republishes the rotated-away primary bytes, whose
+/// possession and authorization ride the keys the site keeps
+///
+/// # Panics
+///
+/// Panics when a well formed step rejects: the suite treats the fixture
+/// construction as sound.
+#[must_use]
+fn returned_key_entry(
+    site: &Site,
+    return_signer: &mut Signer,
+    old_public: &[u8],
+    path: &str,
+) -> Entry {
+    let bindings = standing_bindings(site);
+    let mut inputs = standing_inputs(return_signer, bindings.clone(), bindings);
+    inputs.op_signers = Vec::from([Some(Vec::from(old_public))]);
+    stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[data_op(path, old_public)],
+        &inputs,
+        return_signer,
+    )
+}
+
+/// the key the rotation replaced rejects its return at the path it
+/// replaced
+///
+/// The key return rule holds the key the rotation replaced out of every
+/// `/keys/` path of the walk: the rotation whose publication replaced
+/// the standing primary retired its bytes, and the entry whose op
+/// republishes them at `/keys/primary` returns a key the past entry
+/// replaced. The entry's possession proof rides the replaced secret the
+/// site keeps, so the runs the entry carries answer, and the return is
+/// the state rule the replay holds the entry to.
+#[test]
+fn pl13_the_key_the_rotation_replaced_rejects_the_return_at_its_path() {
+    let mut site = Site::new();
+    let old_key = site.signer.key_of(0).clone();
+    let old_public = public_bytes(&old_key);
+    let fresh = ml_dsa_key_of(52);
+    let fresh_public = public_bytes(&fresh);
+    // the signer admits the key it publishes, so the rotation's
+    // possession proof rides the build
+    site.signer.add_key(fresh.clone());
+    let bindings = standing_bindings(&site);
+    let _rotation = append_site_entry(
+        &mut site,
+        &[data_op("/keys/primary", &fresh_public.clone())],
+        bindings,
+        Vec::from([Some(fresh_public)]),
+    );
+    let return_signer = Signer::with_keys(vec![fresh, old_key]);
+    let mut return_signer = return_signer;
+    let return_entry = returned_key_entry(&site, &mut return_signer, &old_public, "/keys/primary");
+    let rejected = site.log.try_append(&return_entry);
+    assert!(
+        rejected.is_err(),
+        "the rotated-away key rejects its return at its path: {rejected:?}"
+    );
+}
+
+/// the key the rotation replaced rejects its return at another key path
+///
+/// The rule names every `/keys/` path: a key the rotation replaced
+/// returns at none, so the entry whose op publishes the replaced bytes
+/// at a path the site never published rejects like the entry that
+/// publishes them back at the path the rotation replaced.
+#[test]
+fn pl13_the_key_the_rotation_replaced_rejects_the_return_at_another_path() {
+    let mut site = Site::new();
+    let old_key = site.signer.key_of(0).clone();
+    let old_public = public_bytes(&old_key);
+    let fresh = ml_dsa_key_of(53);
+    let fresh_public = public_bytes(&fresh);
+    site.signer.add_key(fresh.clone());
+    let bindings = standing_bindings(&site);
+    let _rotation = append_site_entry(
+        &mut site,
+        &[data_op("/keys/primary", &fresh_public.clone())],
+        bindings,
+        Vec::from([Some(fresh_public)]),
+    );
+    let return_signer = Signer::with_keys(vec![fresh, old_key]);
+    let mut return_signer = return_signer;
+    let return_entry = returned_key_entry(&site, &mut return_signer, &old_public, "/keys/roster");
+    let rejected = site.log.try_append(&return_entry);
+    assert!(
+        rejected.is_err(),
+        "the rotated-away key rejects its return at another path: {rejected:?}"
+    );
+}
+
+/// the unchanged republish of one rotation is no return
+///
+/// The key return rule reads the entries whose ops replace a key at a
+/// `/keys/` path, and a key that stays unchanged at its path is no
+/// return: the entry whose op republishes the value the state carries
+/// at `/keys/recovery` beside its fresh primary publication rides the
+/// rotation the plan's fixtures carry, and the replay accepts it.
+#[test]
+fn pl13_the_unchanged_republish_of_the_rotation_is_no_return() {
+    let mut site = Site::new();
+    let fresh = ml_dsa_key_of(54);
+    let fresh_public = public_bytes(&fresh);
+    // the signer admits the keys the entry publishes: the fresh
+    // primary, and the recovery whose unchanged republish rides the
+    // rotation
+    site.signer.add_key(fresh);
+    site.signer.add_key(site.recovery.clone());
+    let recovery_public = site.recovery_public.clone();
+    let bindings = standing_bindings(&site);
+    let _rotation = append_site_entry(
+        &mut site,
+        &[
+            data_op("/keys/primary", &fresh_public.clone()),
+            data_op("/keys/recovery", &recovery_public.clone()),
+        ],
+        bindings,
+        Vec::from([Some(fresh_public), Some(recovery_public)]),
+    );
+    let counts: Vec<CheckCount> = site
+        .log
+        .verify()
+        .map(|report| report.expect("the log verifies").count)
+        .collect();
+    assert_eq!(
+        counts,
+        vec![CheckCount::new(0), CheckCount::new(1)],
+        "the rotation with the unchanged republish verifies",
+    );
+}
