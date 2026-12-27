@@ -20,16 +20,24 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{Site, append_site_entry, digest_of, public_bytes, standing_bindings, zero_entry};
+use common::{
+    Site, append_site_entry, bytes_value, custom_lock, custom_verifier, digest_of, public_bytes,
+    push, reference, stage_appended_entry, standing_bindings, standing_inputs, zero_entry,
+};
 use multi_cid::Cid;
 use multi_codec::Codec;
+use multi_proof::{Context as _, Stack};
 use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _, Null as _, TryDecodeFrom};
+use multi_transcript::TranscriptRole;
 use multi_util::Varbytes;
 use multi_vlad::Vlad;
 use provenance_log::Log;
+use provenance_log::context::EntryContext;
+use provenance_log::engine::LockInstruction;
 use provenance_log::entry::SIGIL;
 use provenance_log::error::{EntryError, Error, KeyError, LogError, ProposalError};
-use provenance_log::proof::Family;
+use provenance_log::lock::LockBinding;
+use provenance_log::proof::{Family, Purpose};
 use provenance_log::types::Version;
 use provenance_log::{Key, Op, Value};
 use std::str::FromStr as _;
@@ -673,6 +681,252 @@ fn mp08_the_mpcith_family_rejects_at_every_form() {
         panic!("the MPCitH name rejects at the name form");
     };
     assert_eq!(error.kind(), "family", "the name form names the family");
+}
+
+// ---------------------------------------------------------------------------
+// PL-11: every binding is a grant, and the grant checks carry their detail
+// ---------------------------------------------------------------------------
+
+/// the provider whose every check passes, and whose verdict carries no
+/// detail
+///
+/// The check-answer provider of the grant pins: every check it answers
+/// passes, and the verdict names no key, scheme class, or one-time leaf,
+/// so a run whose grant check rides the pass carries a detail-less pass.
+mod no_detail {
+    use multi_proof::{CryptoProvider, MpcithInputs, Verdict};
+    use provenance_log::provider::PassDetailled;
+
+    /// the provider whose every check passes
+    #[derive(Debug)]
+    pub struct NoDetailProvider;
+
+    /// the error of the passing provider, which no method raises
+    #[derive(Debug)]
+    pub struct NoDetailError;
+
+    impl core::fmt::Display for NoDetailError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "the passing provider does no work")
+        }
+    }
+
+    impl std::error::Error for NoDetailError {}
+
+    /// the check verdict of the passing provider, always passed
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct NoDetailVerdict;
+
+    impl Verdict for NoDetailVerdict {
+        fn passed(&self) -> bool {
+            true
+        }
+    }
+
+    impl PassDetailled for NoDetailVerdict {
+        fn pass_detail(&self) -> Option<&provenance_log::provider::PassDetail> {
+            None
+        }
+    }
+
+    impl CryptoProvider for NoDetailProvider {
+        type Check = NoDetailVerdict;
+        type Error = NoDetailError;
+
+        fn hash(&self, data: &[u8], _codec: &[u8]) -> Result<Vec<u8>, Self::Error> {
+            Ok(data.to_vec())
+        }
+
+        fn sign(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok([0x11, 0x22].to_vec())
+        }
+
+        fn encapsulate(
+            &self,
+            _plaintext: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok([0x33, 0x44].to_vec())
+        }
+
+        fn check_decapsulate(
+            &self,
+            _sealed: &[u8],
+            _expected: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NoDetailVerdict)
+        }
+
+        fn check_combined_signature(
+            &self,
+            _signature: &[u8],
+            _expected_msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NoDetailVerdict)
+        }
+
+        fn check_detached_signature(
+            &self,
+            _context: &[u8],
+            _signature: &[u8],
+            _msg: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NoDetailVerdict)
+        }
+
+        fn check_preimage(
+            &self,
+            _preimage: &[u8],
+            _digest: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NoDetailVerdict)
+        }
+
+        fn check_mpcith(&self, _inputs: &MpcithInputs) -> Result<Self::Check, Self::Error> {
+            Ok(NoDetailVerdict)
+        }
+
+        fn prove_possession(
+            &self,
+            _context: &[u8],
+            _challenge: &[u8],
+            _key_handle: &[u8],
+        ) -> Result<Vec<u8>, Self::Error> {
+            Ok(b"possession-proof".to_vec())
+        }
+
+        fn check_possession(
+            &self,
+            _context: &[u8],
+            _proof: &[u8],
+            _message: &[u8],
+            _public_key: &[u8],
+        ) -> Result<Self::Check, Self::Error> {
+            Ok(NoDetailVerdict)
+        }
+    }
+}
+
+/// the collection of a binding the root grant covers rejects the
+/// binding that carries no grant
+///
+/// The grant rule of the lock rules holds every binding of every
+/// collection to a grant, and the binding at `/` sits in every
+/// collection, so the collection check alone leaves the other bindings
+/// the grant rule never reaches: a lock whose verifier transcript
+/// carries no grant check rides the standing root grant into the list,
+/// and the entry carries the plain lock the gate proves nothing for.
+#[test]
+fn pl11_the_collection_of_a_binding_rejects_the_binding_that_carries_no_grant() {
+    let mut site = Site::new();
+    // the verifier of the lock carries no grant-tag check form: its
+    // equality check is a check the grant set names not, so the lock is
+    // no grant
+    let no_grant = custom_lock(
+        Purpose::EventAuthorization,
+        vec![
+            reference("/ctx/entry/body"),
+            bytes_value(b"sub-run"),
+            bytes_value(b"sub-challenge"),
+            bytes_value(&public_bytes(site.signer.key_of(0))),
+            reference("proof"),
+            reference("signer"),
+        ],
+        vec![push(2), push(1), LockInstruction::CheckEqVerify],
+        vec![
+            push(2),
+            push(1),
+            LockInstruction::Absorb,
+            push(3),
+            LockInstruction::Squeeze,
+            push(6),
+            LockInstruction::Sign,
+        ],
+    );
+    let binding = LockBinding::new(
+        Key::try_from("/audit/").expect("the audit path parses"),
+        no_grant,
+    )
+    .expect("the audit binding builds");
+    // the list keeps the standing pair, whose unchanged bindings the
+    // replay proves nothing for, and orders the new binding between
+    // them: the ascending path order the list carries
+    let bindings = LockBinding::canonical(vec![
+        site.root_binding.clone(),
+        binding,
+        site.keys_binding.clone(),
+    ])
+    .expect("the binding triple canonicalizes");
+    let inputs = standing_inputs(&site.signer, bindings, standing_bindings(&site));
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[],
+        &inputs,
+        &mut site.signer,
+    );
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        rejected.is_err(),
+        "the entry whose binding carries no grant rejects at the gate: {rejected:?}"
+    );
+}
+
+/// the run whose grant check rides the pass carries the detail of the
+/// check that passed
+///
+/// The pass of a run names the check that passed, and the check of a
+/// grant speaks for the key, the scheme class, and the one-time leaf
+/// the run rode: a passed grant check whose verdict names no detail is
+/// a permission that speaks for nobody, so the run rejects with the
+/// grant detail the check misses.
+#[test]
+fn pl11_the_run_whose_grant_check_rides_the_pass_carries_its_detail() {
+    let site = Site::new();
+    let genesis = &site.log.entries[&site.log.foot];
+    // the verifier of the lock checks one detached signature, whose
+    // plain form records the pass of the run at its count, and the
+    // passing provider answers with no detail
+    let lock = custom_verifier(
+        Purpose::EventAuthorization,
+        vec![
+            bytes_value(b"proof-bytes"),
+            bytes_value(b"message-bytes"),
+            bytes_value(b"public-key-bytes"),
+        ],
+        vec![
+            push(1),
+            push(2),
+            push(3),
+            LockInstruction::CheckDetachedSignature,
+        ],
+    );
+    let committed = site.committed.clone();
+    let mut stack = Stack::new();
+    let outcome = EntryContext::new(
+        &mut stack,
+        &committed,
+        &committed,
+        genesis,
+        &lock,
+        &no_detail::NoDetailProvider,
+        TranscriptRole::Verifier,
+        None,
+    )
+    .and_then(|mut context| context.evaluate());
+    assert!(
+        outcome.is_err(),
+        "the grant check whose verdict carries no detail rejects: {outcome:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
