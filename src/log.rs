@@ -514,13 +514,19 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
 
         // the seed the entry's runs read. The appended entry seeds from
         // the site's committed record in addition, so every leaf
-        // position the record holds rejects the entry's runs.
-        let mut seed = self.record.clone();
-        if self.appended == Some(self.count)
+        // position the record holds rejects the entry's runs: the
+        // committed merge rides the appended seed alone, whose copy the
+        // appended entry of the pass pays, and every other entry of the
+        // pass reads the threaded record in place
+        let merged: Option<OneTimePairs> = if self.appended == Some(self.count)
             && let Some(committed) = &self.committed_seed
         {
+            let mut seed = self.record.clone();
             seed.merge(committed);
-        }
+            Some(seed)
+        } else {
+            None
+        };
 
         // the runs, the rules of the locks, and the applied replay state
         let run = Self::run_entry(
@@ -528,7 +534,7 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
             &self.state,
             &proposed,
             &self.governing,
-            &seed,
+            merged.as_ref().unwrap_or(&self.record),
             &self.record,
             &self.retired,
             &self.factory,
@@ -682,14 +688,18 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         }
         // the schedule is the sole authority for the order of the op and
         // binding runs of the target, and the entry-authorization run
-        // goes first
-        let mut ledger = seed.clone();
+        // goes first. The ledger the runs thread carries each run's
+        // snapshot, whose consumed record joins the seed the run read
+        // and replaces the ledger wholesale, so the authorization run
+        // reads the pass seed by reference, and the pass copies no
+        // threaded record over the runs
+        let mut ledger;
 
         // the entry-authorization run, whose pass must carry the detail
         // of the check that passed
         let pass = match authorization {
             crate::proposal::RunAuthority::Authorization(lock) => {
-                let provider = factory.for_run(*lock.purpose(), &ledger);
+                let provider = factory.for_run(*lock.purpose(), seed);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::EntryContext::new(
                     &mut stack,
@@ -735,8 +745,8 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
                 // re-runs the commit's leaf rejects at the run's own ledger,
                 // and the two-leaf pool of the identity key leaves leaf 1 the
                 // pass spends alone
-                ledger.insert(ephemeral, 0);
-                let seeds = ledger.clone();
+                let mut seeds = seed.clone();
+                seeds.insert(ephemeral, 0);
                 let provider = factory.for_run(Purpose::EventAuthorization, &seeds);
                 let mut stack = multi_proof::Stack::new();
                 let outcome = crate::context::GenesisContext::new(
