@@ -514,6 +514,44 @@ impl Kvp {
         Ok(())
     }
 
+    /// apply the ops of one entry, and record no undo batch
+    ///
+    /// The quiet form serves the replay pass, whose state no caller
+    /// rewinds: the batch the entry's ops would record rides no stack,
+    /// so a store whose entries the replay applies in order carries no
+    /// history, and the copies the pass makes of its state carry no
+    /// history either. The applied ops of a rejected entry restore the
+    /// pairs they replaced in the reverse order, so the store a
+    /// rejection leaves holds the pairs the entry touched before.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`KvpError`] when one op rejects, with the pairs the
+    /// entry's earlier ops applied restored.
+    pub fn apply_entry_ops_quiet(&mut self, entry: &Entry) -> Result<(), KvpError> {
+        let mut applied = Vec::new();
+        for op in entry.ops() {
+            match self.apply_one(op) {
+                Ok(undo) => applied.push(undo),
+                Err(why) => {
+                    for record in applied.into_iter().rev() {
+                        let Undo::Set(key, prior) = record;
+                        match prior {
+                            Some(value) => {
+                                self.pairs.insert(key, value);
+                            }
+                            None => {
+                                self.pairs.remove(&key);
+                            }
+                        }
+                    }
+                    return Err(why);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// rewind the last applied batch to its prior state
     ///
     /// # Errors

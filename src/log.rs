@@ -132,6 +132,43 @@ pub struct Log {
     /// canonical ledger export form the append rules seed the appended
     /// entry's runs from
     pub consumed_one_time: Vec<u8>,
+    /// the verified chain facts the append fast path reads: the replay
+    /// state, the threaded record, the governing list, and the seqno
+    /// links of the last fully verified head chain, and nothing while
+    /// the facts are absent. The crate's own append, replace, fork, and
+    /// rebuild paths keep the facts; the fields the caller drives
+    /// directly give no such promise, and a log whose caller mutates
+    /// the entry map by hand must call `rebuild_one_time_record` to
+    /// restore the facts
+    pub(crate) verified_chain: Option<VerifiedChain>,
+}
+
+/// the verified chain facts the append fast path reads
+///
+/// The facts of one fully verified head chain: the replay state after
+/// the head entry, whose undo stack the quiet applies leave empty, the
+/// threaded one-time record, the governing binding list the next entry's
+/// runs read, the seqno-indexed links the lipmaa check reads, and the
+/// retired key bytes. The append fast path checks a follow-up entry
+/// against these facts alone, and every fast path success renews them.
+#[derive(Clone)]
+pub(crate) struct VerifiedChain {
+    /// the replay state the entries the chain carried leave
+    pub(crate) committed: Kvp,
+    /// the one-time record the entries and their runs threaded
+    pub(crate) record: OneTimePairs,
+    /// the governing binding list the next entry's runs read
+    pub(crate) governing: Vec<LockBinding>,
+    /// the seqno-addressed links of the chain, the index the lipmaa
+    /// check reads
+    pub(crate) links: BTreeMap<u64, Cid>,
+    /// the retired key bytes the entries of the chain left
+    pub(crate) retired: BTreeSet<Vec<u8>>,
+    /// the sequence number of the head entry
+    pub(crate) previous: u64,
+    /// the address the head entry carries, the link the next entry's
+    /// previous link rides
+    pub(crate) previous_link: Cid,
 }
 
 impl Default for Log {
@@ -145,6 +182,7 @@ impl Default for Log {
             head: Cid::null(),
             entries: Entries::default(),
             consumed_one_time: Vec::new(),
+            verified_chain: None,
         }
     }
 }
@@ -323,6 +361,9 @@ struct VerifyIter<'a, F> {
     /// path, which no later entry of the pass may put back under the
     /// tree
     retired: BTreeSet<Vec<u8>>,
+    /// the seqno-addressed links of the pass, the index the lipmaa
+    /// check reads
+    links: BTreeMap<u64, Cid>,
 }
 
 impl<'a, F: ProviderFactory> Iterator for VerifyIter<'a, F> {
@@ -455,25 +496,26 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         // the lipmaa rules of the chain: a link at a lipmaa position
         // names the exact address of its target, and a link at a
         // position that is not a lipmaa position is the null form
-        check_lipmaa(entry, &self.entries)?;
+        check_lipmaa_indexed(entry, &self.links)?;
 
         // the proposed state: a copy of the replay state with the ops of
-        // the entry applied, which the state rules of the store enforce
+        // the entry applied, which the state rules of the store enforce.
+        // The quiet applies record no undo batch, so no copy the pass
+        // makes of its state carries the undo history the batch stack of
+        // every entry grown
         let mut proposed = self.state.clone();
         proposed
-            .apply_entry_ops(entry)
+            .apply_entry_ops_quiet(entry)
             .map_err(|why| LogError::UpdateKvpFailed {
                 msg: why.to_string(),
                 seqno: Some(entry.seqno().as_u64()),
                 entry_link: Some(entry.address().clone()),
             })?;
-        let committed = self.state.clone();
 
         // the seed the entry's runs read. The appended entry seeds from
         // the site's committed record in addition, so every leaf
         // position the record holds rejects the entry's runs.
-        let record_seed = self.record.clone();
-        let mut seed = record_seed.clone();
+        let mut seed = self.record.clone();
         if self.appended == Some(self.count)
             && let Some(committed) = &self.committed_seed
         {
@@ -483,11 +525,11 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         // the runs, the rules of the locks, and the applied replay state
         let run = Self::run_entry(
             entry,
-            &committed,
+            &self.state,
             &proposed,
             &self.governing,
             &seed,
-            &record_seed,
+            &self.record,
             &self.retired,
             &self.factory,
         )?;
@@ -495,7 +537,7 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
         // the replay state applies the ops of the validated entry, and
         // the pass advances over the entry
         self.state
-            .apply_entry_ops(entry)
+            .apply_entry_ops_quiet(entry)
             .map_err(|why| LogError::UpdateKvpFailed {
                 msg: why.to_string(),
                 seqno: Some(entry.seqno().as_u64()),
@@ -1443,6 +1485,62 @@ fn check_lipmaa(entry: &Entry, entries: &[(Cid, &Entry)]) -> Result<(), crate::E
     Ok(())
 }
 
+/// the indexed lipmaa rules of the chain
+///
+/// The check reads its target from the seqno-indexed links the pass
+/// built once, whose lookup the lipmaa positions carry one log-n time
+/// over the whole pass: a link at a lipmaa position names the exact
+/// address of its target, and a link at a position that is not a lipmaa
+/// position is the null form.
+///
+/// # Errors
+///
+/// Reports [`LogError::InvalidLipmaaLink`] for a link that names
+/// another target, [`LogError::VerifyFailed`] for a target the chain
+/// carries no entry of, and [`LogError::UnexpectedLipmaaLink`] for a
+/// link at a position that is not a lipmaa position.
+fn check_lipmaa_indexed(entry: &Entry, links: &BTreeMap<u64, Cid>) -> Result<(), crate::Error> {
+    // the checked arithmetic of the backlink: a sequence number whose
+    // certificate walk leaves the u64 range rejects before any lipmaa
+    // computation runs
+    let raw_seqno = entry.seqno().as_u64();
+    if crate::lipmaa::checked_lipmaa(raw_seqno).is_none() {
+        return Err(LogError::SeqnoBeyondLipmaa { seqno: raw_seqno }.into());
+    }
+    if entry.seqno().is_lipmaa() {
+        let expected = entry.seqno().lipmaa();
+        match links.get(&expected.as_u64()) {
+            Some(target) => {
+                if entry.lipmaa() != target {
+                    return Err(LogError::InvalidLipmaaLink {
+                        seqno: entry.seqno().as_u64(),
+                        expected_target: expected.as_u64(),
+                        actual_link: None,
+                    }
+                    .into());
+                }
+            }
+            None => {
+                return Err(LogError::VerifyFailed {
+                    msg: format!(
+                        "the lipmaa target entry at seqno {} is not in the log",
+                        expected.as_u64()
+                    ),
+                    seqno: Some(entry.seqno().as_u64()),
+                    entry_link: Some(entry.address().clone()),
+                }
+                .into());
+            }
+        }
+    } else if !entry.lipmaa().is_null() {
+        return Err(LogError::UnexpectedLipmaaLink {
+            seqno: entry.seqno().as_u64(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// the committed state one fork position fixes
 #[derive(Clone)]
 struct ForkState {
@@ -1677,6 +1775,15 @@ fn pass_entries(log: &Log) -> Vec<(Cid, &Entry)> {
     entries
 }
 
+/// the seqno-addressed links of one entry map, the index the lipmaa
+/// check and the chain facts read
+fn pass_links(entries: &Entries) -> BTreeMap<u64, Cid> {
+    entries
+        .iter()
+        .map(|(link, entry)| (entry.seqno().as_u64(), link.clone()))
+        .collect()
+}
+
 /// the anchor rejection of one pass over the entries of a log
 ///
 /// The foot and the head links name the chain: an empty log carries the
@@ -1847,6 +1954,10 @@ fn build_pass<'a, F: ProviderFactory>(
         BTreeMap::new()
     };
     let record_contested = record_contests(log);
+    let links: BTreeMap<u64, Cid> = entries
+        .iter()
+        .map(|(link, entry)| (entry.seqno().as_u64(), link.clone()))
+        .collect();
     VerifyIter {
         entries,
         anchor,
@@ -1864,6 +1975,7 @@ fn build_pass<'a, F: ProviderFactory>(
         record_contested,
         limit,
         retired: BTreeSet::new(),
+        links,
     }
 }
 
@@ -2006,7 +2118,21 @@ impl Log {
         for item in &mut pass {
             item?;
         }
-        self.consumed_one_time = pass.record.export()?;
+        // the pass left the verified chain facts, and the decode the
+        // rebuild serves seizes them: the appends of the decoded log
+        // check against the verified state alone. The facts leave the
+        // pass ahead of the site writes, so the pass borrow ends first
+        let verified = VerifiedChain {
+            committed: pass.state,
+            record: pass.record,
+            governing: pass.governing,
+            links: pass.links,
+            retired: pass.retired,
+            previous: pass.previous,
+            previous_link: pass.previous_link,
+        };
+        self.consumed_one_time = verified.record.export()?;
+        self.verified_chain = Some(verified);
         Ok(())
     }
 
@@ -2108,29 +2234,153 @@ impl Log {
         if self.entries.contains_key(&link) {
             return Err(LogError::DuplicateEntry(link).into());
         }
+        // the fast path: the log's own append, replace, and rebuild
+        // paths keep the chain facts current, so a follow-up entry whose
+        // chain the facts hold checks against the verified state alone:
+        // the chain rules and the runs of the entry run like the replay
+        // runs them, and the replay of the entries the entry rides never
+        // runs twice
+        let quick = match self.verified_chain.as_ref() {
+            Some(chain) => {
+                chain.previous_link == self.head
+                    && chain.links.len() == self.entries.len()
+                    && chain.previous + 1 == entry.seqno().as_u64()
+                    && &chain.previous_link == entry.prev()
+                    && entry.vlad_bytes() == self.vlad.encode_into()
+                    && committed_seed.contested().next().is_none()
+            }
+            None => false,
+        };
+        if quick {
+            // the facts check out: the entry checks against the verified
+            // state alone, and the replay of the entries the entry rides
+            // never runs twice. The facts leave the log for the check,
+            // and a rejection restores them
+            let chain = self.verified_chain.take().expect("the chain facts hold");
+            let attempt = self.append_checked(entry, &chain, &committed_seed, factory);
+            if attempt.is_err() {
+                self.verified_chain = Some(chain);
+            }
+            return attempt;
+        }
+
         // the fail-closed replay of the proposed log
         let mut pending = self.clone();
         pending.entries.insert(link.clone(), entry.clone());
-        let (mut record, committed_state) =
-            replay(&pending, Some(&committed_seed), entry, factory)?;
+        let seeds = replay(&pending, Some(&committed_seed), entry, factory)?;
 
         // the gate re-checks the structural duties over the state the
         // entry lands on: the well-formed log plays by them
         crate::proposal::gate(
             entry,
-            &committed_state,
+            &seeds.state_before,
             &governing_of(self, entry.seqno().as_u64()),
         )?;
 
         // the commit: the entry joins the map, the links advance, and
-        // the record grows in the pass record over the committed seed
+        // the record grows in the pass record over the committed seed.
+        // The chain facts the replay left renew in place, so the next
+        // follow-up entry rides the fast path
+        if self.entries.is_empty() {
+            self.foot = link.clone();
+        }
+        self.entries.insert(link.clone(), entry.clone());
+        self.head = link.clone();
+        let mut record = seeds.record.clone();
+        record.merge(&committed_seed);
+        self.consumed_one_time = record.export()?;
+        self.verified_chain = Some(VerifiedChain {
+            committed: seeds.state_after,
+            record: seeds.record,
+            governing: entry.locks().to_vec(),
+            links: pass_links(&pending.entries),
+            retired: seeds.retired,
+            previous: entry.seqno().as_u64(),
+            previous_link: link,
+        });
+        Ok(())
+    }
+
+    /// the fast-path append the chain facts hold
+    ///
+    /// The chain rules of the follow-up entry run over the verified
+    /// chain facts like the replay runs them over the entries it walks:
+    /// the seqno and the previous link are the facts the entry rides,
+    /// the lipmaa check reads the indexed links, and the runs, the
+    /// state, and the record apply over the verified committed state.
+    /// A rejection leaves the facts and the log unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Reports the rejections [`Log::try_append_with`] reports.
+    fn append_checked<F: ProviderFactory>(
+        &mut self,
+        entry: &Entry,
+        chain: &VerifiedChain,
+        committed_seed: &OneTimePairs,
+        factory: F,
+    ) -> Result<(), crate::Error> {
+        // the log plays only its own current entry version, which the
+        // append checks ahead of the chain rules
+        if entry.version() != Version::CURRENT {
+            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+        }
+        // the lipmaa rules of the chain: the seqno and the previous link
+        // are the facts the verified chain carried, and the lipmaa rules
+        // read the indexed links
+        check_lipmaa_indexed(entry, &chain.links)?;
+        let link = entry.address().clone();
+        let mut proposed = chain.committed.clone();
+        proposed
+            .apply_entry_ops_quiet(entry)
+            .map_err(|why| LogError::UpdateKvpFailed {
+                msg: why.to_string(),
+                seqno: Some(entry.seqno().as_u64()),
+                entry_link: Some(entry.address().clone()),
+            })?;
+        // the seed the entry's runs read: the threaded record and the
+        // site's committed record in addition, so every leaf position
+        // the record holds rejects the entry's runs
+        let mut seed = chain.record.clone();
+        seed.merge(committed_seed);
+        let run = VerifyIter::<F>::run_entry(
+            entry,
+            &chain.committed,
+            &proposed,
+            &chain.governing,
+            &seed,
+            &chain.record,
+            &chain.retired,
+            &factory,
+        )?;
+        // the gate re-checks the structural duties over the state the
+        // entry lands on
+        crate::proposal::gate(entry, &chain.committed, &chain.governing)?;
+        // the commit: the entry joins the map, the links advance, the
+        // record grows in the pass record over the committed seed, and
+        // the chain facts renew in place
         if self.entries.is_empty() {
             self.foot = link.clone();
         }
         self.entries.insert(link.clone(), entry.clone());
         self.head = link;
-        record.merge(&committed_seed);
-        self.consumed_one_time = record.export()?;
+        let mut exported = run.record.clone();
+        exported.merge(committed_seed);
+        self.consumed_one_time = exported.export()?;
+        let links = {
+            let mut links = chain.links.clone();
+            links.insert(entry.seqno().as_u64(), self.head.clone());
+            links
+        };
+        self.verified_chain = Some(VerifiedChain {
+            committed: proposed,
+            record: run.record,
+            governing: entry.locks().to_vec(),
+            links,
+            retired: run.retired,
+            previous: entry.seqno().as_u64(),
+            previous_link: self.head.clone(),
+        });
         Ok(())
     }
 
@@ -2238,6 +2488,7 @@ impl Log {
         let link = entry.address().clone();
         self.entries.insert(link.clone(), entry.clone());
         self.head = link;
+        self.verified_chain = None;
         Ok(())
     }
 
@@ -2607,6 +2858,7 @@ impl Log {
                 record.merge(&competitor_leaves);
                 record.insert_contested(seqno, shared.clone());
                 self.consumed_one_time = record.export()?;
+                self.verified_chain = None;
                 Err(LogError::Contested {
                     position: seqno,
                     pairs: shared,
@@ -2634,6 +2886,7 @@ impl Log {
                 let link = entry.address().clone();
                 self.entries.insert(link.clone(), entry.clone());
                 self.head = link;
+                self.verified_chain = None;
                 Ok(true)
             }
         }
@@ -2663,7 +2916,7 @@ fn replay<F: ProviderFactory>(
     committed_seed: Option<&OneTimePairs>,
     appended: &Entry,
     factory: F,
-) -> Result<(OneTimePairs, Kvp), crate::Error> {
+) -> Result<ReplaySeed, crate::Error> {
     let mut pass = build_pass(
         log,
         committed_seed,
@@ -2679,12 +2932,34 @@ fn replay<F: ProviderFactory>(
     for (consumed, item) in (&mut pass).enumerate() {
         let item = item?;
         if Some(consumed) == appended_index {
-            state_before.clone_from(&previous_state);
+            state_before = previous_state.take();
         }
-        previous_state = Some(item.state.clone());
+        previous_state = Some(item.state);
     }
-    let record = pass.record.clone();
-    Ok((record, state_before.unwrap_or_default()))
+    Ok(ReplaySeed {
+        record: pass.record,
+        retired: pass.retired,
+        state_before: state_before.unwrap_or_default(),
+        state_after: previous_state.unwrap_or_default(),
+    })
+}
+
+/// the chain facts one whole replay leaves
+///
+/// The replay of a whole log plus its appended entry carries the facts
+/// the append renews or reads: the record the pass threaded, the retired
+/// key bytes its entries left, the replay state the entries before the
+/// appended entry leave, which the gate of the entry lands on, and the
+/// replay state the appended entry leaves, which the chain cache reads.
+struct ReplaySeed {
+    /// the record the pass threaded over every entry and its runs
+    record: OneTimePairs,
+    /// the retired key bytes the entries the pass validated left
+    retired: BTreeSet<Vec<u8>>,
+    /// the replay state the entries before the appended entry leave
+    state_before: Kvp,
+    /// the replay state the appended entry leaves
+    state_after: Kvp,
 }
 
 /// Builder for Log objects
@@ -2788,6 +3063,7 @@ impl Builder {
             head,
             entries,
             consumed_one_time: Vec::new(),
+            verified_chain: None,
         })
     }
 }

@@ -113,6 +113,7 @@ pub fn parse(bytes: &[u8]) -> Result<(crate::log::Log, &[u8]), crate::Error> {
         head,
         entries,
         consumed_one_time: Vec::new(),
+        verified_chain: None,
     };
     decoded.rebuild_one_time_record()?;
     Ok((decoded, ptr))
