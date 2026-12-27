@@ -86,6 +86,46 @@ pub fn merkle_lamport_vlad_key() -> Multikey {
         .expect("the site vlad key mints")
 }
 
+/// the fixed seed of the store-only fixture vlad key
+///
+/// The readable vector of the JSON form pins exact bytes, whose
+/// signature depends on the key that made it: the fixture mints the
+/// key from the fixed-seed standard rng, as the recorded vectors of
+/// the KAT do, so the pins of the store-only suites hold in every
+/// run.
+const FIXTURE_VLAD_KEY_SEED: u64 = 0x70_6c_6f_67;
+
+/// mints one real vlad over the canonical container message of the
+/// standing lock
+///
+/// The strict decode of the family keeps no null sentinel: the fixture
+/// vlad signs one leaf of the canonical container message, whose
+/// combined commit the structure rules keep. The key mints from the
+/// fixed-seed rng, so every call mints the same key, and the mint
+/// consumes one leaf of a fresh stateful copy, whose advanced state
+/// drops.
+#[must_use]
+pub fn fixture_vlad() -> Vlad {
+    use rand_010::SeedableRng as _;
+    #[cfg(not(feature = "fips"))]
+    let codec = Codec::LamportMerkleBlake3512Priv;
+    #[cfg(feature = "fips")]
+    let codec = Codec::LamportMerkleSha2512Priv;
+    let mut rng = rand_010::rngs::StdRng::seed_from_u64(FIXTURE_VLAD_KEY_SEED);
+    let key = multi_key::Builder::new_from_random_bytes_with_depth(codec, 1, &mut rng)
+        .expect("the fixture vlad key builder stages")
+        .try_build()
+        .expect("the fixture vlad key mints");
+    VladBuilder::default()
+        .with_signing_key(&key)
+        .with_message(&provenance_log::wire::vlad_message_bytes(
+            &(*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
+        ))
+        .try_build_advance()
+        .expect("the fixture vlad signs")
+        .0
+}
+
 /// mints one `ML-DSA` signature key
 ///
 /// The keys carry no one-time leaves, so their proofs ride no one-time
@@ -1110,17 +1150,18 @@ impl CryptoProvider for NullProvider {
     }
 }
 
-/// builds one store-only entry over the null provider
+/// builds one store-only entry over the null provider and the vlad it
+/// rides
 ///
-/// The store-only suites exercise the pair store's bookkeeping alone, so
-/// the entry carries the fixed multisig proof bytes of the null provider
-/// at the standing entry-authorization lock, over the null VLAD wire.
+/// The store-only suites exercise the pair store's bookkeeping alone,
+/// so the entry carries the fixed multisig proof bytes of the null
+/// provider at the standing entry-authorization lock, over the vlad
+/// the caller hands in.
 ///
 /// # Panics
 ///
 /// Panics when the store-only body rejects at its build.
-#[must_use]
-pub fn kv_entry(ops: &[Op]) -> Entry {
+fn store_only_entry(ops: &[Op], vlad: &Vlad) -> Entry {
     let committed = Kvp::new();
     let mut proposed = Kvp::new();
     for op in ops {
@@ -1145,11 +1186,42 @@ pub fn kv_entry(ops: &[Op]) -> Entry {
         genesis: false,
     };
     provenance_log::entry::Builder::new()
-        .with_vlad(&Vlad::default())
+        .with_vlad(vlad)
         .with_seqno(&SeqNo::FIRST)
         .with_ops(ops)
         .try_build(&committed, &proposed, &provider, &inputs)
         .unwrap_or_else(|why| panic!("the store-only entry builds: {why}"))
+}
+
+/// builds one store-only entry over the null provider, whose vlad is
+/// the fixture signature
+///
+/// The suite entries whose wire the suites decode ride this vlad,
+/// whose null form the strict decode of the family rejects. The count
+/// pins, whose fillers the decode never reads, ride [`zero_entry`].
+///
+/// # Panics
+///
+/// Panics when the store-only body rejects at its build.
+#[must_use]
+pub fn kv_entry(ops: &[Op]) -> Entry {
+    store_only_entry(ops, &fixture_vlad())
+}
+
+/// builds one store-only entry over the null provider, whose vlad is
+/// the null form
+///
+/// The null vlad stays constructible at the build: the build rules
+/// keep it, and the strict decode rejects it. The count pins of the
+/// suites fill their maps with this entry, whose zero fields keep the
+/// fixture inside the memory of the suite process.
+///
+/// # Panics
+///
+/// Panics when the store-only body rejects at its build.
+#[must_use]
+pub fn zero_entry(ops: &[Op]) -> Entry {
+    store_only_entry(ops, &Vlad::default())
 }
 
 /// one entry over the given raw ops, with the proposed state empty
@@ -1182,7 +1254,7 @@ pub fn raw_entry(ops: &[Op]) -> Entry {
         genesis: false,
     };
     provenance_log::entry::Builder::new()
-        .with_vlad(&Vlad::default())
+        .with_vlad(&fixture_vlad())
         .with_seqno(&SeqNo::FIRST)
         .with_ops(ops)
         .try_build(&committed, &committed, &provider, &inputs)

@@ -445,8 +445,11 @@ fn the_wire_rejects_a_duplicate_entry_cid() {
         wire.extend_from_slice(&entry_wire);
     }
     let rejected = Log::try_from(wire.as_slice());
+    // the map of the log carries one entry per CID in the ascending
+    // link order of the map, so the repeated link is the link at or
+    // below the link before it, whose order rejects at decode
     assert!(
-        matches!(rejected, Err(Error::Log(LogError::DuplicateEntry(_)))),
+        matches!(rejected, Err(Error::Log(LogError::UnorderedLinks))),
         "the duplicate entry CID rejects: {rejected:?}",
     );
 }

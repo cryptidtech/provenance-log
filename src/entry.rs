@@ -1072,11 +1072,45 @@ mod tests {
         .expect("the test lock compiles")
     }
 
+    /// the real vlad of the wire fixtures
+    ///
+    /// The strict decode of the family rejects the null sentinel at the
+    /// structure check, so the wire fixtures carry one real signature:
+    /// leaf 0 signs the canonical container message of the test lock,
+    /// whose combined commit the structure rules keep. The mint runs
+    /// once per test binary, and every call clones the same vlad.
+    #[must_use]
+    fn test_vlad() -> Vlad {
+        use std::sync::OnceLock;
+        static VLAD: OnceLock<Vlad> = OnceLock::new();
+        VLAD.get_or_init(|| {
+            #[cfg(not(feature = "fips"))]
+            let codec = Codec::LamportMerkleBlake3512Priv;
+            #[cfg(feature = "fips")]
+            let codec = Codec::LamportMerkleSha2512Priv;
+            let key = multi_key::Builder::new_from_random_bytes_with_depth(
+                codec,
+                1,
+                &mut rand_010::rng(),
+            )
+            .expect("the vlad key builder stages")
+            .try_build()
+            .expect("the vlad key mints");
+            multi_vlad::Builder::default()
+                .with_signing_key(&key)
+                .with_message(&crate::wire::vlad_message_bytes(&test_lock()))
+                .try_build_advance()
+                .expect("the vlad signs")
+                .0
+        })
+        .clone()
+    }
+
     /// one entry built under the null provider, with no ops and the
     /// bindings the test stages
     fn test_entry(bindings: Vec<LockBinding>) -> Result<Entry, Error> {
         Builder::default()
-            .with_vlad(&Vlad::default())
+            .with_vlad(&test_vlad())
             .with_seqno(&SeqNo::FIRST)
             .try_build(
                 &Kvp::new(),
@@ -1108,7 +1142,7 @@ mod tests {
         u64::from(Codec::ProvenanceLogEntry).encode_into_buffer(&mut out);
         version.encode_into_buffer(&mut out);
         // the vlad and the null links
-        out.extend(Vlad::default().encode_into());
+        out.extend(test_vlad().encode_into());
         let null: Vec<u8> = Cid::null().encode_into();
         out.extend_from_slice(&null);
         out.extend_from_slice(&null);
@@ -1453,15 +1487,32 @@ mod tests {
         let address = crate::entry::entry_cid(&multihash_of(ENTRY_ADDRESS_DIGEST_LEN))
             .expect("the address CID builds");
 
-        // one non-CID multihash form decodes as the CIDv0 form, whose
-        // version codec is not the version one
+        // the bare multihash frame carries no version: the link frame
+        // opens with the version codec, so the multihash bytes alone
+        // reject at the frame
         let address_bytes = Vec::<u8>::from(&multihash_of(ENTRY_ADDRESS_DIGEST_LEN));
-        let (cidv0, rest) =
-            Cid::try_decode_from(&address_bytes).expect("the multihash frame decodes");
-        assert!(rest.is_empty(), "the multihash frame ends the wire");
+        let why =
+            Cid::try_decode_from(&address_bytes).expect_err("the bare multihash frame rejects");
         assert!(
-            matches!(check_link(&cidv0), Err(EntryError::InvalidLinkVersion(_))),
-            "the CIDv0 link rejects"
+            matches!(
+                why,
+                multi_cid::Error::Cid(multi_cid::CidError::UnknownCidVersion)
+            ),
+            "the bare multihash frame rejects: {why:?}"
+        );
+
+        // and the v0 frame carries the sha2-256 hash: the multiformats
+        // bytes of the multihash alone are the v0 form, whose link
+        // rejects at the version codec the rule names
+        let mut sha2_frame = Vec::new();
+        u64::from(Codec::Sha2256).encode_into_buffer(&mut sha2_frame);
+        32_u64.encode_into_buffer(&mut sha2_frame);
+        sha2_frame.extend_from_slice(&[7u8; 32]);
+        let (v0, rest) = Cid::try_decode_from(&sha2_frame).expect("the v0 frame decodes");
+        assert!(rest.is_empty(), "the v0 frame ends the wire");
+        assert!(
+            matches!(check_link(&v0), Err(EntryError::InvalidLinkVersion(_))),
+            "the v0 link rejects at its version codec"
         );
 
         // one target codec outside the provenance-log-entry codec

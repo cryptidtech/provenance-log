@@ -8,7 +8,7 @@
 //! cross-checks of the verify (PL-05), the lipmaa range and the fork
 //! genesis rule (PL-06), the decode malleability rejections of the
 //! frames (PL-10), the entry-count cap at the append (PL-17), and the
-//! decode rejection of the MPCitH wire form (the family removal). The
+//! decode rejection of the `MPCitH` wire form (the family removal). The
 //! RED run of this file fails at the base commit, and the fixes of the
 //! phase turn every pin green.
 //!
@@ -20,7 +20,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{Site, append_site_entry, digest_of, public_bytes, standing_bindings};
+use common::{Site, append_site_entry, digest_of, public_bytes, standing_bindings, zero_entry};
 use multi_cid::Cid;
 use multi_codec::Codec;
 use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _, Null as _, TryDecodeFrom};
@@ -206,7 +206,7 @@ fn filler_link(index: u64) -> Cid {
 #[test]
 fn pl02_the_non_canonical_multikey_publication_rejects_at_the_decode() {
     let site = Site::new();
-    let canonical = public_bytes(&site.signer.key());
+    let canonical = public_bytes(site.signer.key());
     // the aliased form: the canonical key wire, then two loose octets
     // the base key decode drops without a rejection
     let mut blob = canonical.clone();
@@ -268,7 +268,7 @@ fn pl05_the_entry_link_a_reappend_carries_rejects() {
 #[test]
 fn pl05_the_verify_rejects_the_foot_link_outside_the_chain() {
     let site = site_with_one_append();
-    let mut tampered = site.log.clone();
+    let mut tampered = site.log;
     tampered.foot = Cid::null();
     let item = tampered
         .verify()
@@ -292,7 +292,7 @@ fn pl05_the_verify_rejects_the_foot_link_outside_the_chain() {
 #[test]
 fn pl05_the_verify_rejects_the_head_link_outside_the_chain() {
     let site = site_with_one_append();
-    let mut tampered = site.log.clone();
+    let mut tampered = site.log;
     tampered.head = Cid::null();
     let item = tampered
         .verify()
@@ -538,8 +538,11 @@ fn pl10_the_log_decode_requires_the_ascending_link_order() {
     let one = appended_entry(&site);
     let genesis_link = genesis.address().clone();
     let one_link = one.address().clone();
-    // the wire outside the ascending order: the later link first
-    let outside = [(one_link.clone(), &one), (genesis_link.clone(), &genesis)];
+    // the wire outside the ascending order: the addresses of the
+    // content ride the keys of the site, so the pairs sort by their
+    // links into the descending form, whatever the keys made
+    let mut outside = [(one_link.clone(), &one), (genesis_link.clone(), &genesis)];
+    outside.sort_by(|a, b| b.0.cmp(&a.0));
     let descending = wire_log(&site.vlad, &genesis_link, &one_link, &outside);
     let Err(error) = <Log as TryDecodeFrom>::try_decode_from(&descending) else {
         panic!("the log decode rejects the links outside the ascending order");
@@ -574,8 +577,8 @@ fn pl10_the_entry_decode_requires_the_canonical_reencode() {
 
 /// the append enforces the entry count of the log
 ///
-/// The map of the log carries one filler link per entry of the cap,
-/// over one thin entry whose vlad is the default form, and the next
+/// the map of the log carries one filler link per entry of the cap,
+/// over one thin entry whose vlad is the null form, and the next
 /// append rejects on the count before any replay runs: the base
 /// replays the filled log and rejects on its entry rules instead, and
 /// the fix names the cap rejection.
@@ -583,19 +586,16 @@ fn pl10_the_entry_decode_requires_the_canonical_reencode() {
 fn pl17_the_append_enforces_the_entry_count_of_the_log() {
     let mut site = site_with_one_append();
     let one = appended_entry(&site);
-    // the thin filler: the map stores one decoded entry per filler
-    // link, whose default vlad and zero fields keep the fixture inside
-    // the memory of the suite process
-    let fillers = entry_from_wire(&wire_entry(
-        &Vlad::default(),
-        &Cid::null(),
-        &Cid::null(),
-        1,
-        &[],
-    ));
+    // the thin filler: the map stores one entry per filler link, whose
+    // zero fields keep the fixture inside the memory of the suite
+    // process, and whose null vlad the build rules keep
+    let fillers = zero_entry(&[]);
     let count = provenance_log::limits::MAX_ENTRIES_PER_LOG;
     let span = u64::try_from(count).expect("the entry count cap fits a u64");
-    for index in 0..span {
+    // the fill stops at the cap: the map carries the entries of the
+    // site log first, and the fillers ride the links above their count
+    let existing = u64::try_from(site.log.entries.len()).expect("the logged count fits a u64");
+    for index in existing..span {
         site.log.entries.insert(filler_link(index), fillers.clone());
     }
     assert_eq!(site.log.entries.len(), count, "the fixture fills the map");
@@ -613,8 +613,8 @@ fn pl17_the_append_enforces_the_entry_count_of_the_log() {
 // the family removal: the MPCitH wire rejects
 // ---------------------------------------------------------------------------
 
-/// the wire id one of the family carries the MPCitH family at the base,
-/// and the phase fix removes the family from the set: both the wire
+/// the wire id one of the family carries the `MPCitH` wire form at the
+/// base, and the family set keeps the form outside: both the wire
 /// form and the canonical name form reject
 #[test]
 fn mp08_the_mpcith_family_rejects_at_every_form() {

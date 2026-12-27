@@ -1046,8 +1046,9 @@ mod tests {
 
     /// `hash` and `check_preimage` reject the extendable-output shake
     /// codecs through the unknown-codec error, and `check_preimage`
-    /// rejects a digest whose bytes are shorter than the output length
-    /// of the codec its framing names
+    /// rejects a digest whose framing the family decode holds outside
+    /// the forms the served hash codecs run, and a blake3 digest whose
+    /// length the served blake3 output does not run
     #[test]
     fn test_the_hash_rules_reject_the_shake_codecs_and_a_short_digest() {
         // one multihash framing of raw digest bytes: the multiformats
@@ -1081,9 +1082,21 @@ mod tests {
                 "expected the shake rejection for {codec:?}"
             );
         }
-        // one sha2-512 framing of 16 digest bytes is shorter than the
-        // 64 bytes the codec produces, in either build the test runs
+        // one sha2-512 framing of 16 digest bytes rejects at the
+        // framing: the family decode binds the fixed-output codecs to
+        // their policy length, ahead of the preimage check
         let digest = framed_digest_bytes(multi_codec::Codec::Sha2512, &[0x00u8; 16]);
+        let error = PlogProvider::new(Purpose::EventAuthorization, vec![])
+            .check_preimage(b"data", &digest)
+            .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::CodecDecode(_)),
+            "expected the digest framing rejection, got {error:?}"
+        );
+        // one blake3 framing of 40 digest bytes carries a digest the
+        // served blake3 output does not run, whose length gate of the
+        // check rejects it, in either build the test runs
+        let digest = framed_digest_bytes(multi_codec::Codec::Blake3, &[0x00u8; 40]);
         let error = PlogProvider::new(Purpose::EventAuthorization, vec![])
             .check_preimage(b"data", &digest)
             .unwrap_err();
@@ -1091,8 +1104,8 @@ mod tests {
             matches!(
                 error,
                 ProviderError::DigestLength {
-                    expected: 64,
-                    got: 16,
+                    expected: 32 | 64,
+                    got: 40,
                     ..
                 }
             ),
