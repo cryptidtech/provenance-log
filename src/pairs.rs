@@ -335,6 +335,26 @@ impl OneTimePairs {
             );
         }
     }
+
+    /// the exclusion of one record's pairs from this record
+    ///
+    /// Consumed state loses every key position the other record carries:
+    /// a pair the other record consumes leaves this record's sets, whose
+    /// emptied sets leave the record. The contested sets stay, for a
+    /// contested pair rides its recorded position and no pair exclusion
+    /// un-records it.
+    pub fn exclude(&mut self, other: &Self) {
+        for (key, positions) in other.pairs.iter() {
+            if let Some(consumed) = self.pairs.get_mut(key) {
+                for position in positions {
+                    consumed.remove(position);
+                }
+                if consumed.is_empty() {
+                    self.pairs.remove(key);
+                }
+            }
+        }
+    }
 }
 
 impl TryFrom<&[u8]> for OneTimePairs {

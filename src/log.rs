@@ -1283,6 +1283,7 @@ fn check_lipmaa(entry: &Entry, entries: &[(Cid, &Entry)]) -> Result<(), crate::E
 }
 
 /// the committed state one fork position fixes
+#[derive(Clone)]
 struct ForkState {
     /// the entry position of the fork in the pass order, which carries
     /// none for a fork before the first entry
@@ -1378,10 +1379,11 @@ struct ForkRun {
 /// continuity against the previous sequence number, the previous link,
 /// and the lipmaa rules come first, then the lock runs over a fresh
 /// provider of the candidate alone. Seed and record seed are the same
-/// record, for there is no committed site seed in a fork: the seed
-/// carries none of the leaves the entries at and after the fork
-/// position consumed, and no state passes from one candidate to the
-/// next.
+/// caller-chosen record, and no state passes from one candidate to the
+/// next: the append arms replay the record the entries before the fork
+/// position leave, whose plain form carries none of the leaves the
+/// entries at and after the fork position consumed, and the candidate
+/// arms overlay the site's committed record of the spent leaves.
 ///
 /// # Errors
 ///
@@ -2221,13 +2223,49 @@ impl Log {
             return Err(LogError::ForkNotGenesis { seqno: raw_seqno }.into());
         }
 
+        // the site's committed record, whose leaves the candidates'
+        // validation sees beyond the replay record the position leaves
+        let committed_seed = OneTimePairs::parse(&self.consumed_one_time).map_err(|why| {
+            ProposalError::ConsumedState {
+                msg: why.to_string(),
+            }
+        })?;
+
+        // the incumbent's own consumed pairs at the position, which the
+        // replay of the plain fork yields: a pair a candidate shares with
+        // the incumbent keeps contesting the position through the
+        // shared-pair report below
+        let incumbent_set = entries
+            .get(fork.position)
+            .filter(|(_, own)| own.seqno().as_u64() == first.seqno().as_u64())
+            .and_then(|(_, own)| {
+                validate_fork_candidate(own, &vlad_bytes, &fork, &entries, &factory).ok()
+            })
+            .map(|run| run.reported.consumed);
+
+        // the candidate-validation seed: the replay record the position
+        // leaves over the site's committed record, and the incumbent's
+        // own consumed pairs leave it, for a leaf the incumbent spent
+        // alone the site record keeps while the incumbent stands
+        let mut overlay = fork.seed.clone();
+        overlay.merge(&committed_seed);
+        if let Some(incumbent) = incumbent_set.as_ref() {
+            overlay.exclude(incumbent);
+        }
+        let mut fork_candidates = fork.clone();
+        fork_candidates.seed = overlay;
+
         // the verified candidates, in call order, each over its own
-        // provider, and each with the seed of the fork position
+        // provider, and each with the overlay seed of the fork position
         let mut verified: Vec<(usize, ForkRun)> = Vec::new();
         for (index, candidate) in candidates.iter().enumerate() {
-            if let Ok(run) =
-                validate_fork_candidate(candidate, &vlad_bytes, &fork, &entries, &factory)
-            {
+            if let Ok(run) = validate_fork_candidate(
+                candidate,
+                &vlad_bytes,
+                &fork_candidates,
+                &entries,
+                &factory,
+            ) {
                 verified.push((index, run));
             }
         }
@@ -2245,13 +2283,6 @@ impl Log {
         // candidate's own, and the incumbent's at the position when the
         // map carries one. A pair two or more of them consumed alike
         // contested the position, whose candidates all drop.
-        let incumbent_set = entries
-            .get(fork.position)
-            .filter(|(_, own)| own.seqno().as_u64() == first.seqno().as_u64())
-            .and_then(|(_, own)| {
-                validate_fork_candidate(own, &vlad_bytes, &fork, &entries, &factory).ok()
-            })
-            .map(|run| run.reported.consumed);
         let mut consumed: Vec<OneTimePairs> = verified
             .iter()
             .map(|(_, run)| run.reported.consumed.clone())
@@ -2387,14 +2418,29 @@ impl Log {
             // the log's own entry carries the same rules, and its
             // replay failure is the replay failure of the log itself
             let own = validate_fork_candidate(own_entry, &vlad_bytes, &fork, &entries, &factory)?;
-            let competitor =
-                match validate_fork_candidate(entry, &vlad_bytes, &fork, &entries, &factory) {
-                    Ok(run) => run,
-                    // a candidate that does not verify leaves the list,
-                    // and with no candidate to compare the log remains the
-                    // same
-                    Err(_) => return Ok(false),
-                };
+            // the competitor's seed: the replay record the position
+            // leaves over the site's committed record, and the
+            // incumbent's own consumed pairs leave it, for a pair a
+            // candidate shares with the incumbent keeps contesting the
+            // position through the shared-pair report below
+            let mut overlay = fork.seed.clone();
+            overlay.merge(&committed_seed);
+            overlay.exclude(&own.reported.consumed);
+            let mut fork_competitor = fork.clone();
+            fork_competitor.seed = overlay;
+            let competitor = match validate_fork_candidate(
+                entry,
+                &vlad_bytes,
+                &fork_competitor,
+                &entries,
+                &factory,
+            ) {
+                Ok(run) => run,
+                // a candidate that does not verify leaves the list,
+                // and with no candidate to compare the log remains the
+                // same
+                Err(_) => return Ok(false),
+            };
             // the contest the position holds: a pair the incumbent and
             // the competitor consumed alike drops both, whose report
             // the site's record keeps
