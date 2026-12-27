@@ -1548,7 +1548,9 @@ impl Log {
     /// # Errors
     ///
     /// Reports [`EntryError::InvalidVersion`] for an entry whose version
-    /// differs from the current entry version, the link rejection
+    /// differs from the current entry version, the count rejection
+    /// [`LogError::TooManyEntries`] for an append whose log already
+    /// carries the entry count of the cap, the link rejection
     /// [`LogError::DuplicateEntry`] for a re-append of a link the map
     /// already carries, the import failure
     /// [`ProposalError::ConsumedState`] for a malformed committed
@@ -1580,6 +1582,14 @@ impl Log {
         entry: &Entry,
         factory: F,
     ) -> Result<(), crate::Error> {
+        // the entry-count cap of the log: the map carries one entry per
+        // link, and an append at the cap would carry the count of the
+        // log outside its limit, whose rejection the replay never
+        // reaches
+        let count = self.entries.len();
+        if count >= crate::limits::MAX_ENTRIES_PER_LOG {
+            return Err(LogError::TooManyEntries(count, crate::limits::MAX_ENTRIES_PER_LOG).into());
+        }
         // the log plays only its own current entry version
         if entry.version() != Version::CURRENT {
             return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
