@@ -186,7 +186,7 @@ impl RecoverySite {
         for item in log.verify() {
             consumed.merge(&item.expect("the site log replays").consumed);
         }
-        log.consumed_one_time = consumed.export();
+        log.consumed_one_time = consumed.export().expect("the consumed record exports");
 
         // the leaf-one state the recovery possession proof left: the
         // split hands the shares to the guardians and leaves the site

@@ -267,11 +267,11 @@ fn bench_one_time_record(c: &mut Criterion) {
     }
 
     c.bench_function("one-time record export", |b| {
-        b.iter(|| black_box(record.export()));
+        b.iter(|| black_box(record.export().expect("the record exports")));
     });
 
     c.bench_function("one-time record parse", |b| {
-        let wire = record.export();
+        let wire = record.export().expect("the record exports");
         b.iter(|| black_box(OneTimePairs::parse(&wire).expect("the record parses")));
     });
 }

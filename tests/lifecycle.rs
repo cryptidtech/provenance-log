@@ -1077,7 +1077,8 @@ fn the_foreign_entry_proof_rejects_at_the_decode_and_the_other_names_stay_raw() 
     // the wire and the readable forms
     let entry = genesis.genesis_entry;
     let foreign_bytes: &[u8] = b"tampered proof bytes";
-    let foreign = multi_base::encode(multi_base::Base::Base58Btc, foreign_bytes);
+    let foreign = multi_base::encode(multi_base::Base::Base58Btc, foreign_bytes)
+        .expect("base58btc encoding is valid");
     // the readable form carries the entry proof, whose swap to the
     // foreign bytes rejects at the typed decode of the reading
     let mut json = serde_json::to_value(&entry).expect("the genesis entry serializes");
@@ -1172,7 +1173,8 @@ fn the_foreign_key_value_rejects_at_the_readable_decode() {
     // the update under /keys/ whose byte string decodes to no multikey
     // rejects at the typed decode of the reading
     let garbage = [0xde_u8, 0xad];
-    let encoded = multi_base::encode(multi_base::Base::Base58Btc, garbage);
+    let encoded = multi_base::encode(multi_base::Base::Base58Btc, garbage)
+        .expect("base58btc encoding is valid");
     let mut json = json;
     let ops = json
         .get_mut("ops")

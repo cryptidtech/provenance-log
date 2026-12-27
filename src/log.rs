@@ -224,9 +224,15 @@ impl<'a> TryDecodeFrom<'a> for Log {
     type Error = crate::Error;
 
     /// The decoder reads the canonical multiformats sigil frame, whose
-    /// sigil varuint opens the frame.
+    /// sigil varuint opens the frame, and the complete form rejects
+    /// the bytes after the log: the log decodes as one whole frame,
+    /// so two byte forms of one log never decode.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        crate::serde::multiformats::log::parse(bytes)
+        let (log, rest) = crate::serde::multiformats::log::parse(bytes)?;
+        if !rest.is_empty() {
+            return Err(LogError::TrailingOctets(rest.len()).into());
+        }
+        Ok((log, rest))
     }
 }
 

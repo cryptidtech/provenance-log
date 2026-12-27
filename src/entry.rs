@@ -202,10 +202,15 @@ impl<'a> TryDecodeFrom<'a> for Entry {
     type Error = Error;
 
     /// The decoder reads the canonical multiformats sigil frame, whose
-    /// sigil varuint opens the frame and whose trailing bytes fall out
-    /// of the parse.
+    /// sigil varuint opens the frame and whose trailing bytes the
+    /// complete form rejects: the entry decodes as one whole frame, so
+    /// two byte forms of one entry never decode.
     fn try_decode_from(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        crate::serde::multiformats::entry::parse(bytes)
+        let (entry, rest) = crate::serde::multiformats::entry::parse(bytes)?;
+        if !rest.is_empty() {
+            return Err(EntryError::TrailingOctets(rest.len()).into());
+        }
+        Ok((entry, rest))
     }
 }
 
@@ -219,7 +224,22 @@ impl<'a> TryDecodeFrom<'a> for Entry {
 pub(crate) fn container_of_frame(bytes: &[u8]) -> Result<(Multiproof, &[u8]), Error> {
     let (frame, rest) = Varbytes::try_decode_from(bytes)?;
     let inner = frame.to_inner();
-    let (lock, _) = Multiproof::try_decode_from(inner.as_slice())?;
+    // the envelope bounds the container, whose complete decode fills
+    // the slice: the bytes the container decode leaves inside the
+    // envelope are the tail of the container, and the decode names
+    // the container rule instead of the proof framing
+    let (lock, inner_rest) =
+        Multiproof::try_decode_from(inner.as_slice()).map_err(|error| -> Error {
+            match error {
+                multi_proof::Error::TrailingBytes(loose) => {
+                    EntryError::LockContainerTail(loose).into()
+                }
+                other => other.into(),
+            }
+        })?;
+    if !inner_rest.is_empty() {
+        return Err(EntryError::LockContainerTail(inner_rest.len()).into());
+    }
     Ok((lock, rest))
 }
 

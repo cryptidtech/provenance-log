@@ -44,7 +44,7 @@
 
 use crate::engine::{LockInstruction, PlogEngine};
 use crate::entry::Entry;
-use crate::key::Key;
+use crate::key::{KEY_SEPARATOR, Key};
 use crate::lock::ProofName;
 use crate::op::Op;
 use crate::pairs::Kvp;
@@ -523,7 +523,12 @@ impl<C> RunCore<'_, C> {
                 "key" => match op {
                     Some(op) => op.value().map(value_payload),
                     None => seat.as_ref().and_then(|path| {
-                        let primary = format!("{}/primary", path.as_str());
+                        // the primary key of one seat: the canonical join
+                        // of the seat path with the primary name, whose
+                        // root and folder seats carry the trailing
+                        // separator
+                        let body = path.as_str().trim_end_matches(KEY_SEPARATOR);
+                        let primary = format!("{}/primary", body);
                         state_value(self.committed, &primary)
                     }),
                 },

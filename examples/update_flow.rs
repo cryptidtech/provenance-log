@@ -218,7 +218,7 @@ fn site_genesis() -> Site {
             readback(&report.state),
         );
     }
-    log.consumed_one_time = consumed.export();
+    log.consumed_one_time = consumed.export().expect("the consumed record exports");
     println!("ledger: the opening record seeds the committed log");
 
     let governing = genesis_entry.locks().to_vec();

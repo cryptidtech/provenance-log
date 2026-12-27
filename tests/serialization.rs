@@ -230,7 +230,7 @@ fn the_one_time_record_export_round_trips() {
     record.insert(b"keys/primary", 1);
     record.insert(b"keys/primary", 4);
     record.insert(b"keys/recovery", 2);
-    let export = record.export();
+    let export = record.export().expect("the record exports");
     let replayed = OneTimePairs::parse(&export).expect("the record export parses");
     assert_eq!(replayed, record, "the record round trip holds");
     // the imported record holds the same keys and positions
