@@ -1110,7 +1110,13 @@ mod tests {
     ///
     /// The verification decodes the commit of the `vlad` proof and
     /// checks it against the digest the VLAD carries, so a commit the
-    /// ceremony never minted rejects closed at the run.
+    /// ceremony never minted rejects closed at the run. The flip lands
+    /// inside the carried key material, not on the container's tags or
+    /// tail: a tag flip trips the commit-form and key-gate layers
+    /// ahead of the digest, while a payload flip keeps the commit form
+    /// and its message intact, so the rejection lands exactly on the
+    /// digest comparison the check names [`multi_vlad::VladError::
+    /// CommitMismatch`].
     #[test]
     fn test_a_tampered_vlad_commit_proof_rejects() {
         let genesis = ceremony().expect("the ceremony runs");
@@ -1123,7 +1129,7 @@ mod tests {
             .proof(&ProofName::vlad())
             .expect("the genesis entry carries the vlad proof")
             .to_vec();
-        let last = flipped.len() - 1;
+        let last = flipped.len() / 2;
         flipped[last] ^= 0x01;
         let mut tampered = Entry::staged(
             Version::CURRENT,
@@ -1157,8 +1163,13 @@ mod tests {
             .expect("the one item")
             .expect_err("the tampered commit rejects");
         assert!(
-            matches!(why, Error::Multivlad(_) | Error::Proposal(_)),
-            "the tampered commit rejects at the replay: {why:?}",
+            matches!(
+                why,
+                Error::Multivlad(multi_vlad::Error::Vlad(
+                    multi_vlad::VladError::CommitMismatch
+                ))
+            ),
+            "the tampered commit rejects with the commit mismatch: {why:?}",
         );
     }
 
