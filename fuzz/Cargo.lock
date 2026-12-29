@@ -1082,9 +1082,9 @@ dependencies = [
 
 [[package]]
 name = "multi-cbor"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc929231b348a2266e96dbf49a79508e49e63ce48d6637bf2d6bcafa863cecc5"
+checksum = "2424cf7f085545c10b1a26d226c34204a0eadf8e4d166a02592d3f47113adda4"
 dependencies = [
  "half",
  "serde",
@@ -1092,9 +1092,9 @@ dependencies = [
 
 [[package]]
 name = "multi-cid"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecd3ab8427694042a97152151341ecad0c09ac5684a3ca0ef811be193895843b"
+checksum = "3eb67a4967238f24f0930f46714a836c749436475e478de3ae1b479c6c5e6464"
 dependencies = [
  "multi-base",
  "multi-cbor",
@@ -1122,9 +1122,9 @@ dependencies = [
 
 [[package]]
 name = "multi-hash"
-version = "6.0.0"
+version = "6.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "709fa050d40d1b88df56d5484f26a9ef635f8073b28d397b015d77ad8c56bc47"
+checksum = "c128f57c40673d83d3861f74fa28e4535985c7ea42f01e354d1c97187e003894"
 dependencies = [
  "blake2",
  "blake3",
@@ -1209,9 +1209,9 @@ dependencies = [
 
 [[package]]
 name = "multi-proof"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d17b3971052f0f1425e88460b60f597bde3083b4cee101442d180b29b8623b0"
+checksum = "37883e97c4322a003009d97d60a1b2b1984a073f6c2ac5154cabb0ab89ff7ee6"
 dependencies = [
  "multi-base",
  "multi-codec",
@@ -1253,9 +1253,9 @@ dependencies = [
 
 [[package]]
 name = "multi-sponge"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f16d6fba249e6735a62fe37bcac40eb8873fa17822a421439f2c1d089a67afd"
+checksum = "5cc6bcc498223998b8affe91e2628921adde9e82e492d7ba17eac8000d94bd57"
 dependencies = [
  "blake2",
  "digest",
@@ -1266,9 +1266,9 @@ dependencies = [
 
 [[package]]
 name = "multi-trait"
-version = "2.0.0"
+version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93a0052deb1cc49d4c2ae89056e44f32efee5de02a38d416a5a22551bcbabc27"
+checksum = "30142f6ea986329b3f9b2b4ab13f3ac3e4246724fab252030faf653536fa68fb"
 dependencies = [
  "thiserror",
  "unsigned-varint",
@@ -1276,9 +1276,9 @@ dependencies = [
 
 [[package]]
 name = "multi-transcript"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e48c32de822cef2a5160e0dda7b450c821319cb1afee2359a6de4b5b0672f3"
+checksum = "01b9364a7391a98bbedf020e1f0fb2339c2d499207f533a3e82a7ad30b5ee7c3"
 dependencies = [
  "multi-base",
  "multi-trait",
@@ -1291,9 +1291,9 @@ dependencies = [
 
 [[package]]
 name = "multi-util"
-version = "4.0.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4fe4a45e00406b889c6f9131702f6e163385a27595d4ed5f3a2a132469e0eb9"
+checksum = "853f0423fb42a3f24099e55dd70d39950e71cc6f012f89600664b9a3eb63815f"
 dependencies = [
  "multi-base",
  "multi-codec",
