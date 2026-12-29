@@ -1059,16 +1059,15 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "frodo-kem-rs"
-version = "0.9.2"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d03ca37311f71940d8e032105c608da2f4d04c2af239efe5e2c413ddecbee5c0"
+checksum = "0bccc41b4d6ce780f18734fbe8cf0b66f91ab09a5d3b164c45e4c13792e7a981"
 dependencies = [
  "aes",
  "ctutils",
  "hybrid-array",
  "kem",
  "rand_core 0.10.1",
- "serdect",
  "shake",
  "thiserror",
  "zeroize",
@@ -1543,9 +1542,9 @@ dependencies = [
 
 [[package]]
 name = "multi-cid"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecd3ab8427694042a97152151341ecad0c09ac5684a3ca0ef811be193895843b"
+checksum = "3eb67a4967238f24f0930f46714a836c749436475e478de3ae1b479c6c5e6464"
 dependencies = [
  "multi-base",
  "multi-cbor",
@@ -1600,9 +1599,9 @@ dependencies = [
 
 [[package]]
 name = "multi-key"
-version = "6.0.0"
+version = "6.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e86a581248e9f274dc0d86b6b439781788caed2e45ebc56db3db96f849110db"
+checksum = "d8e54f6cead22086622c3bb88784eb2e2e084af132e463c015acee5f07ea4435"
 dependencies = [
  "aes-gcm",
  "bcrypt-pbkdf",
@@ -1677,9 +1676,9 @@ dependencies = [
 
 [[package]]
 name = "multi-sig"
-version = "5.0.0"
+version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a47d947ac87bd76ba4ef025c15fb772bd3d93ab79581409b7ce71175c40e8199"
+checksum = "0fdc763506505c53502ae81552e6413855d3b57510b3c173957a2166588212d4"
 dependencies = [
  "blake2",
  "blake3",
@@ -1756,12 +1755,14 @@ dependencies = [
 
 [[package]]
 name = "multi-vlad"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02ef7fb6d0424a159f026da90c3607f36cf139a2cd6210476f299285cbcb4daf"
+checksum = "579c41b1bc670eff61d89273f67c324208840c81b2442a0b10d8fba3cd890fbe"
 dependencies = [
  "multi-base",
+ "multi-cid",
  "multi-codec",
+ "multi-hash",
  "multi-key",
  "multi-sig",
  "multi-trait",
@@ -2187,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "provenance-log"
-version = "10.0.0"
+version = "11.0.0"
 dependencies = [
  "criterion",
  "curve25519-dalek",

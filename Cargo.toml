@@ -1,6 +1,6 @@
 [package]
 name = "provenance-log"
-version = "10.0.0"
+version = "11.0.0"
 edition = "2024"
 rust-version = "1.99"
 authors = ["Dave Grantham <dwg@linuxprogrammer.org>"]
@@ -117,7 +117,7 @@ multi-hash = { version = "6", default-features = false, features = [
     "sha3",
     "shake",
 ] }
-multi-key = { version = "6", default-features = false, features = [
+multi-key = { version = "6.1", default-features = false, features = [
     "bcrypt",
     "bls12-381",
     "chacha20",
@@ -139,7 +139,7 @@ multi-key = { version = "6", default-features = false, features = [
     "xmss",
 ] }
 multi-proof = { version = "0.10", default-features = false }
-multi-sig = { version = "5", default-features = false, features = [
+multi-sig = { version = "5.0.1", default-features = false, features = [
     "bls12-381",
     "chacha20",
     "lamport",
@@ -152,7 +152,7 @@ multi-sponge = { version = "0.8", default-features = false, features = [
 multi-transcript = { version = "0.7", default-features = false }
 multi-trait = { version = "2.0", default-features = false }
 multi-util = { version = "4", default-features = false }
-multi-vlad = { version = "0.11", default-features = false }
+multi-vlad = { version = "0.12", default-features = false }
 unsigned-varint = { version = "0.8", default-features = false }
 serde = { version = "1.0", default-features = false, features = [
     "alloc",

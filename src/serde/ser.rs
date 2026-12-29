@@ -164,7 +164,17 @@ impl ser::Serialize for Entry {
             let ops: Vec<super::readable::ReadableOp> = self.ops.iter().map(readable_op).collect();
             let mut ss = serializer.serialize_struct("Entry", 8)?;
             ss.serialize_field("version", &self.version.as_u64())?;
-            ss.serialize_field("vlad", &self.vlad)?;
+            // the slot: the genesis entry carries the full VLAD, and
+            // every entry above it carries the CID of the VLAD, as its
+            // own field name
+            match self.vlad() {
+                crate::entry::EntryVlad::Full(vlad) => {
+                    ss.serialize_field("vlad", vlad)?;
+                }
+                crate::entry::EntryVlad::Cid(cid) => {
+                    ss.serialize_field("vlad_cid", cid)?;
+                }
+            }
             ss.serialize_field("prev", &self.prev)?;
             ss.serialize_field("lipmaa", &self.lipmaa)?;
             ss.serialize_field("seqno", &self.seqno.as_u64())?;

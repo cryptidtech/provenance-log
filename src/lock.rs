@@ -150,7 +150,7 @@ pub fn binding_path_reserved(path: &Key) -> bool {
 
 /// the validated name of one proof of the proofs map of an entry
 ///
-/// A proof name takes one of five forms, and each decimal index in a
+/// A proof name takes one of six forms, and each decimal index in a
 /// name is a count with no leading zero:
 ///
 /// - `entry`: the run of the binding at `/` over the entry.
@@ -161,6 +161,8 @@ pub fn binding_path_reserved(path: &Key) -> bool {
 ///   or replaced binding `k` of the new list.
 /// - `unbind/<k>/lock/<j>`: the run of previous binding `j` for the
 ///   removed binding `k` of the previous list.
+/// - `vlad`: the identity-commit proof of the genesis entry, whose value
+///   is the combined commit the VLAD names.
 ///
 /// The order of the names is the plain string order of the canonical
 /// forms, so the proofs map of the wire encodes in ascending order.
@@ -172,6 +174,12 @@ impl ProofName {
     #[must_use]
     pub fn entry() -> Self {
         Self(String::from("entry"))
+    }
+
+    /// the name of the identity-commit proof of the genesis entry
+    #[must_use]
+    pub fn vlad() -> Self {
+        Self(String::from("vlad"))
     }
 
     /// the name of the run of previous binding `j` for op `i`
@@ -250,6 +258,7 @@ impl ProofName {
         let segments: Vec<&str> = form.split('/').collect();
         match segments.as_slice() {
             ["entry"] => Ok(Self::entry()),
+            ["vlad"] => Ok(Self::vlad()),
             ["op", op, "lock", binding] => {
                 Ok(Self::op_lock(index_of(op, form)?, index_of(binding, form)?))
             }

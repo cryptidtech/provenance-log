@@ -125,7 +125,8 @@ fn proofs_from_readable<E: Error>(
 /// Reports the serde error of every entry rule of the wire.
 fn entry_from_readable<E: Error>(
     version: u64,
-    vlad: Vlad,
+    vlad: Option<Vlad>,
+    vlad_cid: Option<Cid>,
     prev: &Cid,
     lipmaa: &Cid,
     seqno: u64,
@@ -186,15 +187,35 @@ fn entry_from_readable<E: Error>(
             name: crate::entry::ENTRY_PROOF_NAME.to_owned(),
         }));
     }
+    // the slot form: the genesis entry carries the full VLAD and every
+    // entry above it carries the CID of the VLAD, so the two readable
+    // fields resolve keyed to the sequence number: the field the rule
+    // requires not rejects at its own error, and an entry whose fields
+    // carry no VLAD identifier rejects closed
+    let seqno = SeqNo::new(seqno);
+    let vlad = match (seqno == SeqNo::FIRST, vlad, vlad_cid) {
+        (true, _, Some(_)) => {
+            return Err(E::custom(EntryError::GenesisCarriesVladCid.to_string()));
+        }
+        (false, Some(_), _) => {
+            return Err(E::custom(EntryError::LaterEntryCarriesVlad.to_string()));
+        }
+        (true, Some(vlad), None) => crate::entry::EntryVlad::Full(vlad),
+        (false, None, Some(cid)) => crate::entry::EntryVlad::Cid(cid),
+        (_, None, None) => {
+            return Err(E::custom("the entry carries no VLAD identifier"));
+        }
+    };
     let mut entry = Entry::staged(
         version,
         vlad,
         prev.clone(),
         lipmaa.clone(),
-        SeqNo::new(seqno),
+        seqno,
         ops,
         locks,
-    );
+    )
+    .map_err(|e| E::custom(e.to_string()))?;
     for (name, proof_bytes) in named_proofs {
         entry.insert_proof(name, proof_bytes);
     }
@@ -370,8 +391,12 @@ impl<'de> Deserialize<'de> for Entry {
 }
 
 /// the field names of the readable entry
+///
+/// The slot rides two field names: the genesis entry carries the `vlad`
+/// field, and every entry above it carries the `vlad_cid` field, so the
+/// readable entry carries one of the two as its sequence number names.
 const ENTRY_FIELDS: &[&str] = &[
-    "version", "vlad", "prev", "lipmaa", "seqno", "ops", "locks", "proofs",
+    "version", "vlad", "vlad_cid", "prev", "lipmaa", "seqno", "ops", "locks", "proofs",
 ];
 
 /// the readable collector of the entry struct
@@ -380,6 +405,8 @@ const ENTRY_FIELDS: &[&str] = &[
 enum EntryField {
     Version,
     Vlad,
+    #[serde(rename = "vlad_cid")]
+    VladCid,
     Prev,
     Lipmaa,
     Seqno,
@@ -404,6 +431,7 @@ impl<'de> Visitor<'de> for EntryVisitor {
     {
         let mut version: Option<u64> = None;
         let mut vlad: Option<Vlad> = None;
+        let mut vlad_cid: Option<Cid> = None;
         let mut prev: Option<Cid> = None;
         let mut lipmaa: Option<Cid> = None;
         let mut seqno: Option<u64> = None;
@@ -417,6 +445,9 @@ impl<'de> Visitor<'de> for EntryVisitor {
                 }
                 EntryField::Vlad => {
                     vlad = Some(map.next_value()?);
+                }
+                EntryField::VladCid => {
+                    vlad_cid = Some(map.next_value()?);
                 }
                 EntryField::Prev => {
                     prev = Some(map.next_value()?);
@@ -439,14 +470,21 @@ impl<'de> Visitor<'de> for EntryVisitor {
             }
         }
         let version = version.ok_or_else(|| Error::missing_field("version"))?;
-        let vlad = vlad.ok_or_else(|| Error::missing_field("vlad"))?;
+        // the slot: the readable entry carries one of the two slot
+        // fields, and an entry that carries neither rejects ahead of the
+        // build
+        if vlad.is_none() && vlad_cid.is_none() {
+            return Err(Error::custom("the entry carries no VLAD identifier"));
+        }
         let prev = prev.ok_or_else(|| Error::missing_field("prev"))?;
         let lipmaa = lipmaa.ok_or_else(|| Error::missing_field("lipmaa"))?;
         let seqno = seqno.ok_or_else(|| Error::missing_field("seqno"))?;
         let ops = ops.ok_or_else(|| Error::missing_field("ops"))?;
         let locks = locks.ok_or_else(|| Error::missing_field("locks"))?;
         let proofs = proofs.unwrap_or_default();
-        entry_from_readable(version, vlad, &prev, &lipmaa, seqno, ops, locks, proofs)
+        entry_from_readable(
+            version, vlad, vlad_cid, &prev, &lipmaa, seqno, ops, locks, proofs,
+        )
     }
 }
 
@@ -607,5 +645,164 @@ impl<'de> Visitor<'de> for LogBinaryVisitor {
 
     fn visit_byte_buf<E: Error>(self, bytes: Vec<u8>) -> Result<Log, E> {
         self.visit_bytes(bytes.as_slice())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::entry::{Entry, EntryVlad};
+    use crate::types::{SeqNo, Version};
+    use multi_cid::Cid;
+    use multi_trait::Null as _;
+    use multi_vlad::Vlad;
+
+    /// the test VLAD of the readable forms, one key-carrying VLAD over
+    /// the suite the build defaults to
+    fn test_vlad() -> Vlad {
+        use crate::proof::{Family, Purpose};
+        use multi_proof::PublicValue;
+        use std::sync::OnceLock;
+        static VLAD: OnceLock<Vlad> = OnceLock::new();
+        VLAD.get_or_init(|| {
+            #[cfg(not(feature = "fips"))]
+            let codec = multi_codec::Codec::LamportMerkleBlake3512Priv;
+            #[cfg(feature = "fips")]
+            let codec = multi_codec::Codec::LamportMerkleSha2512Priv;
+            let key = multi_key::Builder::new_from_random_bytes_with_depth(
+                codec,
+                1,
+                &mut rand_010::rng(),
+            )
+            .expect("the vlad key builder stages")
+            .try_build()
+            .expect("the vlad key mints");
+            let message =
+                multi_proof::Builder::<Purpose, Family, crate::engine::PlogEngine>::engine(
+                    Purpose::EventAuthorization,
+                    Family::Signature,
+                )
+                .public_values(vec![
+                    PublicValue::Bytes(b"one".to_vec()),
+                    PublicValue::Bytes(b"two".to_vec()),
+                ])
+                .verifier(vec![
+                    crate::engine::LockInstruction::Push(multi_transcript::ValueIndex::new(0)),
+                    crate::engine::LockInstruction::Push(multi_transcript::ValueIndex::new(1)),
+                    crate::engine::LockInstruction::CheckEqVerify,
+                ])
+                .try_build()
+                .expect("the test container compiles");
+            multi_vlad::Builder::default()
+                .with_signing_key(&key)
+                .with_message(&crate::wire::vlad_message_bytes(&message))
+                .try_build_advance()
+                .expect("the vlad signs")
+                .0
+                .vlad
+        })
+        .clone()
+    }
+
+    /// one staged entry the readable JSON builds from
+    fn staged_entry(slot: EntryVlad, seqno: u64) -> Entry {
+        Entry::staged(
+            Version::CURRENT,
+            slot,
+            Cid::null(),
+            Cid::null(),
+            SeqNo::new(seqno),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("the staged entry stages")
+    }
+
+    /// the rule CID of the test VLAD
+    fn rule_cid() -> Cid {
+        crate::entry::log_vlad_cid(&test_vlad()).expect("the rule CID mints")
+    }
+
+    /// the readable genesis entry carrying both VLAD fields rejects
+    /// keyed to the sequence number
+    ///
+    /// The readable slot resolves from the `vlad` and `vlad_cid`
+    /// fields: the genesis entry carries the VLAD alone, so the extra
+    /// CID field rejects at the keyed slot rule.
+    #[test]
+    fn test_the_readable_genesis_entry_rejects_both_vlad_fields() {
+        let genesis = staged_entry(EntryVlad::Full(test_vlad()), 0);
+        let mut readable = serde_json::to_value(&genesis).expect("the entry serializes");
+        readable
+            .as_object_mut()
+            .expect("the readable entry is a map")
+            .insert(
+                String::from("vlad_cid"),
+                serde_json::to_value(rule_cid()).expect("the CID serializes"),
+            );
+        let error = serde_json::from_value::<Entry>(readable)
+            .expect_err("the both-fields genesis entry rejects");
+        assert!(
+            error
+                .to_string()
+                .contains("the genesis entry carries the VLAD CID"),
+            "the both-fields genesis entry rejects keyed: {error}",
+        );
+    }
+
+    /// the readable later entry carrying both VLAD fields rejects keyed
+    /// to the sequence number
+    #[test]
+    fn test_the_readable_later_entry_rejects_both_vlad_fields() {
+        let later = staged_entry(EntryVlad::Cid(rule_cid()), 1);
+        let mut readable = serde_json::to_value(&later).expect("the entry serializes");
+        readable
+            .as_object_mut()
+            .expect("the readable entry is a map")
+            .insert(
+                String::from("vlad"),
+                serde_json::to_value(test_vlad()).expect("the VLAD serializes"),
+            );
+        let error = serde_json::from_value::<Entry>(readable)
+            .expect_err("the both-fields later entry rejects");
+        assert!(
+            error
+                .to_string()
+                .contains("carries a full VLAD in its VLAD slot"),
+            "the both-fields later entry rejects keyed: {error}",
+        );
+    }
+
+    /// the readable entry carrying the CID alone rejects at the genesis
+    /// sequence number
+    #[test]
+    fn test_the_readable_genesis_entry_rejects_the_cid_only_slot() {
+        let later = staged_entry(EntryVlad::Cid(rule_cid()), 1);
+        let mut readable = serde_json::to_value(&later).expect("the entry serializes");
+        readable
+            .as_object_mut()
+            .expect("the readable entry is a map")
+            .insert(String::from("seqno"), serde_json::Value::from(0u64));
+        let error =
+            serde_json::from_value::<Entry>(readable).expect_err("the cid-only genesis rejects");
+        assert!(
+            error
+                .to_string()
+                .contains("the genesis entry carries the VLAD CID"),
+            "the cid-only genesis entry rejects keyed: {error}",
+        );
+    }
+
+    /// the readable genesis entry whose `vlad` field carries the null
+    /// VLAD rejects
+    ///
+    /// The null VLAD names no identity: the readable form rejects it
+    /// through the multi-vlad structural rules the field decode runs.
+    #[test]
+    fn test_the_readable_genesis_entry_rejects_the_null_vlad() {
+        let genesis = staged_entry(EntryVlad::Full(Vlad::null()), 0);
+        let readable = serde_json::to_value(&genesis).expect("the entry serializes");
+        if let Ok(entry) = serde_json::from_value::<Entry>(readable) {
+            panic!("the null-VLAD readable genesis entry must reject: {entry:?}");
+        }
     }
 }

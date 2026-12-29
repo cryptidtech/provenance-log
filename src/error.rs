@@ -110,6 +110,31 @@ pub enum EntryError {
     /// **Recovery**: Call `builder.with_vlad(&vlad)` before building.
     #[error("missing vlad")]
     MissingVlad,
+
+    /// The genesis entry carries the VLAD CID in its VLAD slot
+    ///
+    /// The slot form keys to the sequence number: the genesis entry
+    /// carries the full VLAD, and every entry above it carries the CID
+    /// of the VLAD. A genesis entry whose slot holds a CID rejects at
+    /// the canonical constructor, at the build, and at the decode.
+    ///
+    /// **Recovery**: stage the full VLAD the log mints at the genesis
+    /// entry, and carry the VLAD CID on the entries above it.
+    #[error("the genesis entry carries the VLAD CID in its VLAD slot")]
+    GenesisCarriesVladCid,
+
+    /// An entry above the genesis carries a full VLAD in its VLAD slot
+    ///
+    /// The slot form keys to the sequence number: the genesis entry
+    /// carries the full VLAD, and every entry above it carries the CID
+    /// of the VLAD. A later entry whose slot holds a full VLAD rejects
+    /// at the canonical constructor, at the build, and at the decode,
+    /// so the ride the commit put on every frame stays gone.
+    ///
+    /// **Recovery**: stage the CID of the log VLAD on the entries above
+    /// the genesis entry.
+    #[error("the entry above the genesis carries a full VLAD in its VLAD slot")]
+    LaterEntryCarriesVlad,
     /// The version codec of an entry link is not the CID version one
     ///
     /// The links of an entry carry CID version one, or the null CID of a
@@ -349,6 +374,20 @@ pub enum LogError {
     /// the null VLAD the log rules reject.
     #[error("missing vlad")]
     MissingVlad,
+
+    /// The VLAD CID of an entry above the genesis carries a codec
+    /// outside the log rule
+    ///
+    /// A later entry carries the CID of the log VLAD, and the CID of the
+    /// rule form is a CID version one whose target codec is the VLAD
+    /// sigil. A CID whose codec leaves the rule rejects ahead of the
+    /// identity comparison, so a foreign codec names its rejection
+    /// instead of riding the VLAD mismatch of the pass.
+    ///
+    /// **Recovery**: carry the CID the entry-address digest rule mints,
+    /// whose target codec is the VLAD sigil.
+    #[error("the entry carries the VLAD CID codec {0:?}, outside the VLAD CID rule of the log")]
+    VladCidCodec(multi_codec::Codec),
     /// Entry link mismatch
     ///
     /// The content address of an entry does not match the link the entry

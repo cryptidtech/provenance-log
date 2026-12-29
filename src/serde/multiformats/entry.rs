@@ -96,8 +96,10 @@ pub fn encode_body_into(entry: &Entry, out: &mut Vec<u8>) {
     u64::from(crate::entry::SIGIL).encode_into_buffer(out);
     // add in the version
     entry.version.as_u64().encode_into_buffer(out);
-    // add in the vlad
-    entry.vlad.encode_into_buffer(out);
+    // add in the vlad slot: the genesis entry carries the VLAD wire
+    // and every entry above it carries the CID, under the entry's slot
+    // form
+    out.extend_from_slice(&entry.vlad_bytes());
     // add in the prev link, the canonical CID encoding
     entry.prev.encode_into_buffer(out);
     // add in the lipmaa link, the canonical CID encoding
@@ -140,8 +142,16 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     if !version.is_supported() {
         return Err(EntryError::InvalidVersion(version_raw as usize).into());
     }
-    // decode the vlad
-    let (vlad, ptr) = Vlad::try_decode_from(ptr)?;
+    // decode the vlad slot: the genesis entry carries the VLAD wire,
+    // whose sigil lead opens the slot, and every entry above it carries
+    // the CID of the VLAD, whose version-one lead opens the slot, so the
+    // two forms are disjoint and the slot branches on the form
+    let (vlad, ptr) = if let Ok((vlad, rest)) = Vlad::try_decode_from(ptr) {
+        (crate::entry::EntryVlad::Full(vlad), rest)
+    } else {
+        let (cid, rest) = Cid::try_decode_from(ptr)?;
+        (crate::entry::EntryVlad::Cid(cid), rest)
+    };
     // decode the links and validate their form
     let (prev, ptr) = Cid::try_decode_from(ptr)?;
     crate::entry::check_link(&prev)?;
@@ -259,7 +269,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     }
     // digest the complete consumed span into the entry address, so
     // the staged entry seals to the address of its own wire
-    let mut entry = Entry::staged(version, vlad, prev, lipmaa, seqno, ops, locks);
+    let mut entry = Entry::staged(version, vlad, prev, lipmaa, seqno, ops, locks)?;
     for (name, proof_bytes) in proofs {
         entry.insert_proof(name, proof_bytes);
     }
@@ -273,4 +283,164 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
         return Err(EntryError::NonCanonicalEncoding.into());
     }
     Ok((entry, ptr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+    use crate::entry::SIGIL;
+    use crate::error::{EntryError, Error};
+    use crate::lock::ProofName;
+    use crate::types::Version;
+    use multi_cid::Cid;
+    use multi_codec::Codec;
+    use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _, Null as _};
+    use multi_vlad::Vlad;
+
+    /// a hand-built wire of one version, with the null VLAD slot, the
+    /// null links, the sequence number, and the empty sections
+    fn wire_of(version: u64, seqno: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        u64::from(SIGIL).encode_into_buffer(&mut out);
+        version.encode_into_buffer(&mut out);
+        out.extend_from_slice(&Vec::from(&Vlad::null()));
+        let null: Vec<u8> = Cid::null().encode_into();
+        out.extend_from_slice(&null);
+        out.extend_from_slice(&null);
+        seqno.encode_into_buffer(&mut out);
+        0u64.encode_into_buffer(&mut out);
+        0u64.encode_into_buffer(&mut out);
+        0u64.encode_into_buffer(&mut out);
+        out
+    }
+
+    /// the version 8 wire of the 10 model rejects at the decode
+    ///
+    /// The 11 wire raises the entry version to 9, and the version rule
+    /// the decode already carries rejects every version outside the
+    /// current one, so the 8 wire rejects closed.
+    #[test]
+    fn test_the_version_8_wire_rejects() {
+        let wire = wire_of(8, 0);
+        let why = parse(&wire).expect_err("the version 8 wire rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::InvalidVersion(8))),
+            "the version 8 wire rejects at the version rule: {why:?}",
+        );
+    }
+
+    /// the test VLAD of the slot forms, one key-carrying VLAD over the
+    /// suite the build defaults to
+    fn test_vlad() -> Vlad {
+        use crate::proof::{Family, Purpose};
+        use multi_proof::PublicValue;
+        use std::sync::OnceLock;
+        static VLAD: OnceLock<Vlad> = OnceLock::new();
+        VLAD.get_or_init(|| {
+            #[cfg(not(feature = "fips"))]
+            let codec = Codec::LamportMerkleBlake3512Priv;
+            #[cfg(feature = "fips")]
+            let codec = Codec::LamportMerkleSha2512Priv;
+            let key = multi_key::Builder::new_from_random_bytes_with_depth(
+                codec,
+                1,
+                &mut rand_010::rng(),
+            )
+            .expect("the vlad key builder stages")
+            .try_build()
+            .expect("the vlad key mints");
+            let message =
+                multi_proof::Builder::<Purpose, Family, crate::engine::PlogEngine>::engine(
+                    Purpose::EventAuthorization,
+                    Family::Signature,
+                )
+                .public_values(vec![
+                    PublicValue::Bytes(b"one".to_vec()),
+                    PublicValue::Bytes(b"two".to_vec()),
+                ])
+                .verifier(vec![
+                    crate::engine::LockInstruction::Push(multi_transcript::ValueIndex::new(0)),
+                    crate::engine::LockInstruction::Push(multi_transcript::ValueIndex::new(1)),
+                    crate::engine::LockInstruction::CheckEqVerify,
+                ])
+                .try_build()
+                .expect("the test container compiles");
+            multi_vlad::Builder::default()
+                .with_signing_key(&key)
+                .with_message(&crate::wire::vlad_message_bytes(&message))
+                .try_build_advance()
+                .expect("the vlad signs")
+                .0
+                .vlad
+        })
+        .clone()
+    }
+
+    /// the multisig frame the genesis typed ingest reads, one decodable
+    /// multisig over fixed bytes
+    fn null_multisig_frame() -> Vec<u8> {
+        let fixed = multi_sig::Builder::new(Codec::EddsaMsig)
+            .with_message_bytes(b"null provider")
+            .with_signature_bytes(&[0xaa, 0xbb])
+            .try_build()
+            .expect("the fixed multisig frame builds");
+        Vec::from(&fixed)
+    }
+
+    /// the framed wire of the forged entry the test writes at the byte
+    /// level: the slot the test carries, the null links, the sequence
+    /// number, the empty ops and bindings, and the entry proof whose
+    /// multisig the genesis typed ingest reads
+    fn forged_wire(slot: &[u8], seqno: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        u64::from(SIGIL).encode_into_buffer(&mut out);
+        Version::CURRENT.as_u64().encode_into_buffer(&mut out);
+        out.extend_from_slice(slot);
+        let null: Vec<u8> = Cid::null().encode_into();
+        out.extend_from_slice(&null);
+        out.extend_from_slice(&null);
+        seqno.encode_into_buffer(&mut out);
+        0u64.encode_into_buffer(&mut out);
+        0u64.encode_into_buffer(&mut out);
+        // the one proof, whose name and frame the counts the wire names
+        1u64.encode_into_buffer(&mut out);
+        let name = ProofName::entry();
+        let name = name.as_str();
+        crate::entry::wire_count(name.len()).encode_into_buffer(&mut out);
+        out.extend_from_slice(name.as_bytes());
+        let proof = null_multisig_frame();
+        crate::entry::wire_count(proof.len()).encode_into_buffer(&mut out);
+        out.extend_from_slice(&proof);
+        out
+    }
+
+    /// the genesis wire whose slot carries the CID rejects at the
+    /// sequence-number rule of the slot form
+    ///
+    /// The slot form keys to the sequence number: the genesis entry
+    /// carries the full VLAD, and every entry above it carries the CID
+    /// of the VLAD. A genesis wire whose slot holds the CID rejects at
+    /// the decode.
+    #[test]
+    fn test_the_genesis_wire_rejects_the_cid_slot() {
+        let cid = crate::entry::log_vlad_cid(&test_vlad()).expect("the rule CID mints");
+        let wire = forged_wire(&cid.encode_into(), 0);
+        let why = parse(&wire).expect_err("the genesis wire with the CID slot rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::GenesisCarriesVladCid)),
+            "the genesis wire rejects the CID slot: {why:?}",
+        );
+    }
+
+    /// the later wire whose slot carries the full VLAD rejects at the
+    /// sequence-number rule of the slot form
+    #[test]
+    fn test_the_later_wire_rejects_the_full_vlad_slot() {
+        let wire = forged_wire(&test_vlad().encode_into(), 1);
+        let why = parse(&wire).expect_err("the later wire with the full VLAD slot rejects");
+        assert!(
+            matches!(why, Error::Entry(EntryError::LaterEntryCarriesVlad)),
+            "the later wire rejects the full VLAD slot: {why:?}",
+        );
+    }
 }

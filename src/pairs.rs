@@ -674,6 +674,7 @@ fn under_ctx_path(canonical: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Kvp, OneTimePairs, RESERVED_PATHS, guard_pairs, reserved_node_op, under_ctx_path};
+    use crate::entry::EntryVlad;
     use crate::error::KvpError;
     use crate::key::Key;
     use crate::op::Op;
@@ -732,7 +733,7 @@ mod tests {
     fn entry_with_ops(ops: &[Op]) -> Entry {
         Entry {
             version: Version::CURRENT,
-            vlad: Vlad::default(),
+            vlad: EntryVlad::Full(Vlad::default()),
             prev: Cid::null(),
             lipmaa: Cid::null(),
             seqno: SeqNo::FIRST,
