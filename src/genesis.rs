@@ -1115,8 +1115,7 @@ mod tests {
     /// tail: a tag flip trips the commit-form and key-gate layers
     /// ahead of the digest, while a payload flip keeps the commit form
     /// and its message intact, so the rejection lands exactly on the
-    /// digest comparison the check names [`multi_vlad::VladError::
-    /// CommitMismatch`].
+    /// digest comparison the check names, `VladError::CommitMismatch`.
     #[test]
     fn test_a_tampered_vlad_commit_proof_rejects() {
         let genesis = ceremony().expect("the ceremony runs");
