@@ -116,14 +116,34 @@ pub fn fixture_vlad() -> Vlad {
         .expect("the fixture vlad key builder stages")
         .try_build()
         .expect("the fixture vlad key mints");
-    VladBuilder::default()
+    let (minted, _successor) = VladBuilder::default()
         .with_signing_key(&key)
         .with_message(&provenance_log::wire::vlad_message_bytes(
             &(*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
         ))
         .try_build_advance()
-        .expect("the fixture vlad signs")
-        .0
+        .expect("the fixture vlad signs");
+    minted.vlad
+}
+
+/// the CID of the VLAD the entry rule pins, computed from one VLAD
+///
+/// The genesis entry carries the full VLAD, and every entry above it
+/// carries this CID: `CIDv1` over the vlad sigil, whose digest rides the
+/// commit-digest codec of the build, BLAKE3 in the standard build and
+/// SHA2-512 under `fips`.
+///
+/// # Panics
+///
+/// Panics when the rule CID of a well formed fixture VLAD rejects: the
+/// suite treats the fixture vlad as sound.
+#[must_use]
+pub fn rule_vlad_cid(vlad: &Vlad) -> Cid {
+    #[cfg(feature = "fips")]
+    let codec = Codec::Sha2512;
+    #[cfg(not(feature = "fips"))]
+    let codec = Codec::Blake3;
+    vlad.cid(codec).expect("the rule VLAD CID mints")
 }
 
 /// mints one `ML-DSA` signature key
@@ -554,13 +574,14 @@ impl Site {
         // stateful key
         let genesis_container = provenance_log::transcripts::genesis_lock(&ephemeral_public)
             .expect("the fixture genesis lock builds");
-        let (vlad, leaf_one) = VladBuilder::default()
+        let (minted, leaf_one) = VladBuilder::default()
             .with_signing_key(&ephemeral)
             .with_message(&provenance_log::wire::vlad_message_bytes(
                 &genesis_container,
             ))
             .try_build_advance()
             .expect("the site VLAD builds");
+        let vlad = minted.vlad;
 
         // the genesis entry: the two key publications, the root binding,
         // the standing key-publication binding at /keys, and the run
@@ -588,6 +609,7 @@ impl Site {
         let mut signer = Signer::with_keys(vec![primary, recovery.clone(), leaf_one]);
         let provider = signer.provider(Purpose::EventAuthorization);
         let input = BuildInputs {
+            vlad_commit: Some(Vec::from(&minted.commit)),
             bindings: bindings.clone(),
             governing: Vec::new(),
             op_signers: vec![Some(primary_public), Some(recovery_public.clone())],
@@ -792,6 +814,7 @@ pub fn standing_inputs(
             |binding| binding.lock().clone(),
         );
     BuildInputs {
+        vlad_commit: None,
         authorization_lock,
         authorization_signer: signer.public(),
         bindings,
@@ -815,6 +838,7 @@ pub fn inputs_over(
     governing: Vec<LockBinding>,
 ) -> BuildInputs {
     BuildInputs {
+        vlad_commit: None,
         authorization_lock,
         authorization_signer,
         bindings,
@@ -883,8 +907,16 @@ pub fn build_entry(
             .unwrap_or_else(|why| panic!("the op of {} applies: {why}", op.path().as_str()));
     }
     let provider = signer.provider(Purpose::EventAuthorization);
-    let built = provenance_log::entry::Builder::new()
-        .with_vlad(vlad)
+    // the slot form keys to the sequence number: the genesis entry
+    // carries the full VLAD, and every entry above it carries the CID
+    // of the VLAD the rule pins
+    let builder = if seqno == SeqNo::FIRST {
+        provenance_log::entry::Builder::new().with_vlad(vlad)
+    } else {
+        let cid = rule_vlad_cid(vlad);
+        provenance_log::entry::Builder::new().with_vlad_cid(&cid)
+    };
+    let built = builder
         .with_prev(prev)
         .with_lipmaa(lipmaa)
         .with_seqno(&seqno)
@@ -926,6 +958,7 @@ pub fn published_entry(
     ops.push(data_op("/fork/pair", payload));
     let bindings = site.standing_pair();
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: site.canonical_root.lock().clone(),
         authorization_signer: signer.public(),
         bindings: bindings.clone(),
@@ -987,6 +1020,7 @@ pub fn append_site_entry(
     // root binding, and the standing key-publication binding at /keys
     let governing = standing_bindings(site);
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: site.root_lock.clone(),
         authorization_signer: site.signer.public(),
         bindings,
@@ -1221,6 +1255,7 @@ fn store_only_entry(ops: &[Op], vlad: &Vlad) -> Entry {
     )
     .expect("the root binds");
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: (*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
         authorization_signer: Vec::from(b"null handle"),
         bindings: vec![binding],
@@ -1289,6 +1324,7 @@ pub fn raw_entry(ops: &[Op]) -> Entry {
     )
     .expect("the root binds");
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: (*provenance_log::transcripts::ENTRY_AUTHORIZATION_LOCK).clone(),
         authorization_signer: Vec::from(b"null handle"),
         bindings: vec![binding],
@@ -1555,6 +1591,7 @@ pub fn primary_candidate(
     ops.push(data_op("/fork/pair", payload));
     let bindings = site.standing_pair();
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: site.canonical_root.lock().clone(),
         authorization_signer: site.primary_public.clone(),
         bindings: bindings.clone(),
@@ -1670,11 +1707,12 @@ impl RecoverySite {
         let identity_public = public_bytes(&identity);
         let genesis_lock = provenance_log::transcripts::genesis_lock(&identity_public)
             .expect("the fixture genesis lock builds");
-        let (vlad, identity_leaf) = VladBuilder::default()
+        let (minted, identity_leaf) = VladBuilder::default()
             .with_signing_key(&identity)
             .with_message(&provenance_log::wire::vlad_message_bytes(&genesis_lock))
             .try_build_advance()
             .expect("the fixture site VLAD builds");
+        let vlad = minted.vlad;
 
         let ops = vec![
             data_op(PRIMARY_PATH, &primary_public),
@@ -1703,6 +1741,7 @@ impl RecoverySite {
         let mut signer = Signer::with_keys(vec![primary, recovery, identity_leaf]);
         let provider = signer.provider(Purpose::EventAuthorization);
         let input = BuildInputs {
+            vlad_commit: Some(Vec::from(&minted.commit)),
             bindings,
             governing: Vec::new(),
             op_signers: vec![Some(primary_public.clone()), Some(recovery_public.clone())],
@@ -1898,7 +1937,11 @@ pub fn recovery_authorized_entry(
     for op in &ops {
         proposed.apply_op(op).expect("the recovery op applies");
     }
+    // both passes ride the entry above the genesis, so the slot carries
+    // the CID of the site's VLAD under the rule
+    let site_cid = rule_vlad_cid(&site.vlad);
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings: bindings.clone(),
         governing: bindings.clone(),
         op_signers: op_signers.clone(),
@@ -1909,7 +1952,7 @@ pub fn recovery_authorized_entry(
         genesis: false,
     };
     let pass_one = provenance_log::entry::Builder::new()
-        .with_vlad(&site.vlad)
+        .with_vlad_cid(&site_cid)
         .with_prev(prev)
         .with_lipmaa(lipmaa)
         .with_seqno(&seqno)
@@ -1941,6 +1984,7 @@ pub fn recovery_authorized_entry(
     let pass_two_provider = PlogProvider::new(Purpose::EventAuthorization, fresh_keys)
         .persist_with(|_successor: &Multikey| {});
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings: bindings.clone(),
         governing: bindings,
         // the second pass pins the same possession handles the ops
@@ -1953,7 +1997,7 @@ pub fn recovery_authorized_entry(
         genesis: false,
     };
     let pass_two = provenance_log::entry::Builder::new()
-        .with_vlad(&site.vlad)
+        .with_vlad_cid(&site_cid)
         .with_prev(prev)
         .with_lipmaa(lipmaa)
         .with_seqno(&seqno)

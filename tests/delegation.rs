@@ -93,6 +93,7 @@ fn a_delegation_binding_authorizes_its_published_key() {
         site.keys_binding.clone(),
     ]);
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: delegation,
         authorization_signer: delegate_public,
         bindings: site_governing.clone(),
@@ -146,6 +147,7 @@ fn the_delegation_chain_rotates_to_a_second_delegate() {
     ]);
     let bindings = Vec::from([delegation_binding("/keys/relay"), site.keys_binding.clone()]);
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: verifier("/keys/delegate"),
         authorization_signer: first_public,
         bindings,
@@ -174,6 +176,7 @@ fn the_delegation_chain_rotates_to_a_second_delegate() {
     let mut second_signer = Signer::with_keys(Vec::from([second]));
     let site_governing = Vec::from([delegation_binding("/keys/relay"), site.keys_binding.clone()]);
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: verifier("/keys/relay"),
         authorization_signer: second_public,
         bindings: site_governing.clone(),
@@ -227,6 +230,7 @@ fn a_binding_without_its_published_key_rejects_the_next_stage() {
     let mut ml_signer = Signer::with_keys(Vec::from([ml]));
     let site_governing = vec![binding];
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: ghost,
         authorization_signer: ml_public,
         bindings: site_governing.clone(),
@@ -280,6 +284,7 @@ fn a_foreign_proof_codec_rejects_under_the_binding() {
         site.keys_binding.clone(),
     ]);
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: verifier("/keys/delegate"),
         authorization_signer: foreign_public,
         bindings: site_governing.clone(),
@@ -375,6 +380,7 @@ fn a_key_publication_without_the_keys_binding_rejects_the_build() {
     let bindings = Vec::from([site.root_binding.clone()]);
     let op = data_op("/keys/relay", &delegate_public);
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: site.root_lock.clone(),
         authorization_signer: site.signer.public(),
         bindings: bindings.clone(),
@@ -424,6 +430,7 @@ fn a_possession_proof_of_a_foreign_key_rejects_the_publication() {
         &site.committed,
         &[data_op("/keys/relay", &delegate_public)],
         &BuildInputs {
+            vlad_commit: None,
             authorization_lock: site.root_lock.clone(),
             authorization_signer: site.signer.public(),
             bindings: bindings.clone(),
@@ -471,6 +478,7 @@ fn a_possession_proof_of_another_op_index_rejects_the_publication() {
             data_op("/keys/beta", &second_public),
         ],
         &BuildInputs {
+            vlad_commit: None,
             authorization_lock: site.root_lock.clone(),
             authorization_signer: site.signer.public(),
             bindings: bindings.clone(),

@@ -21,7 +21,7 @@ mod common;
 use common::{
     ChallengeRecorder, PRIMARY_PATH, RECOVERY_PATH, bytes_value, custom_verifier, data_op,
     flip_sign_message_byte, genesis_prover_twin, links_of, merkle_lamport_vlad_key, next_seqno,
-    public_bytes, push,
+    public_bytes, push, rule_vlad_cid,
 };
 use multi_cid::Cid;
 use multi_codec::Codec;
@@ -157,11 +157,12 @@ fn tampered_log_with_bindings(
     ring: Vec<Multikey>,
     bindings: Vec<LockBinding>,
 ) -> Log {
-    let (vlad, _leaf) = VladBuilder::default()
+    let (minted, _leaf) = VladBuilder::default()
         .with_signing_key(commit_key)
         .with_message(&vlad_message_bytes(container))
         .try_build_advance()
         .expect("the tamper VLAD builds");
+    let vlad = minted.vlad;
     let ops = vec![data_op(
         "/notes/genesis",
         b"the tampered genesis carries one plain op",
@@ -176,6 +177,7 @@ fn tampered_log_with_bindings(
     let builder = PlogProvider::new(Purpose::EventAuthorization, ring)
         .persist_with(|_successor: &Multikey| {});
     let inputs = BuildInputs {
+        vlad_commit: Some(Vec::from(&minted.commit)),
         bindings,
         governing: Vec::new(),
         op_signers: Vec::new(),
@@ -232,6 +234,7 @@ fn primary_rotation_entry(genesis: &Genesis) -> Entry {
     )
     .persist_with(|_successor: &Multikey| {});
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings: bindings.clone(),
         governing: bindings,
         op_signers: vec![Some(fresh_primary_public)],
@@ -242,7 +245,7 @@ fn primary_rotation_entry(genesis: &Genesis) -> Entry {
         genesis: false,
     };
     EntryBuilder::new()
-        .with_vlad(&genesis.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&genesis.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)
@@ -298,6 +301,7 @@ fn chained_primary_rotation(
             }
         });
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings,
         governing,
         op_signers: vec![Some(fresh_public)],
@@ -308,7 +312,7 @@ fn chained_primary_rotation(
         genesis: false,
     };
     let entry = EntryBuilder::new()
-        .with_vlad(&genesis.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&genesis.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)
@@ -370,6 +374,7 @@ fn guardian_replacement_entry(
         .persist_with(|_successor: &Multikey| {}),
     );
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings: bindings.clone(),
         governing: governing.clone(),
         op_signers: vec![
@@ -383,7 +388,7 @@ fn guardian_replacement_entry(
         genesis: false,
     };
     EntryBuilder::new()
-        .with_vlad(&genesis.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&genesis.vlad))
         .with_prev(prev)
         .with_lipmaa(lipmaa)
         .with_seqno(&seqno)
@@ -409,6 +414,7 @@ fn guardian_replacement_entry(
     )
     .persist_with(|_successor: &Multikey| {});
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings,
         governing,
         op_signers: vec![Some(fresh_primary_public), Some(fresh_recovery_public)],
@@ -419,7 +425,7 @@ fn guardian_replacement_entry(
         genesis: false,
     };
     EntryBuilder::new()
-        .with_vlad(&genesis.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&genesis.vlad))
         .with_prev(prev)
         .with_lipmaa(lipmaa)
         .with_seqno(&seqno)
@@ -483,6 +489,7 @@ fn the_recovery_tier_appends_and_rotates_both_keys() {
         .persist_with(|_successor: &Multikey| {}),
     );
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings: bindings.clone(),
         governing: governing.clone(),
         op_signers: vec![
@@ -496,7 +503,7 @@ fn the_recovery_tier_appends_and_rotates_both_keys() {
         genesis: false,
     };
     EntryBuilder::new()
-        .with_vlad(&genesis.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&genesis.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)
@@ -525,6 +532,7 @@ fn the_recovery_tier_appends_and_rotates_both_keys() {
     )
     .persist_with(|_successor: &Multikey| {});
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings,
         governing,
         op_signers: vec![Some(fresh_primary_public), Some(fresh_recovery_public)],
@@ -535,7 +543,7 @@ fn the_recovery_tier_appends_and_rotates_both_keys() {
         genesis: false,
     };
     let entry = EntryBuilder::new()
-        .with_vlad(&genesis.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&genesis.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)
@@ -816,6 +824,7 @@ fn a_primary_authorized_entry_without_its_rotation_rejects() {
     )
     .persist_with(|_successor: &Multikey| {});
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings: bindings.clone(),
         governing: bindings,
         op_signers: Vec::new(),
@@ -826,7 +835,7 @@ fn a_primary_authorized_entry_without_its_rotation_rejects() {
         genesis: false,
     };
     let entry = EntryBuilder::new()
-        .with_vlad(&genesis.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&genesis.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)
@@ -956,6 +965,7 @@ fn primary_publication_entry(genesis: &Genesis, committed: &Kvp) -> (Entry, Vec<
     )
     .persist_with(|_successor: &Multikey| {});
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings: bindings.clone(),
         governing: bindings,
         op_signers: vec![Some(fresh_public.clone()), Some(rotated_public.clone())],
@@ -966,7 +976,7 @@ fn primary_publication_entry(genesis: &Genesis, committed: &Kvp) -> (Entry, Vec<
         genesis: false,
     };
     let entry = EntryBuilder::new()
-        .with_vlad(&genesis.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&genesis.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)

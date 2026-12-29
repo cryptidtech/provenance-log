@@ -98,11 +98,12 @@ fn genesis_attempt(
     container: &Multiproof,
 ) -> Result<Log, PlogError> {
     let ephemeral_public = public_bytes(ephemeral);
-    let (vlad, leaf_one) = VladBuilder::default()
+    let (minted, leaf_one) = VladBuilder::default()
         .with_signing_key(ephemeral)
         .with_message(&wire::vlad_message_bytes(container))
         .try_build_advance()
         .expect("the fixture VLAD builds");
+    let vlad = minted.vlad;
     let primary_public = public_bytes(&ring[0]);
     let recovery_public = public_bytes(&ring[1]);
     let ops = vec![
@@ -122,6 +123,7 @@ fn genesis_attempt(
         ring
     });
     let input = BuildInputs {
+        vlad_commit: Some(Vec::from(&minted.commit)),
         bindings,
         governing: Vec::new(),
         op_signers: vec![Some(primary_public), Some(recovery_public)],
@@ -194,6 +196,7 @@ fn appended_entry(
             .unwrap_or_else(|why| panic!("the fixture op applies: {why}"));
     }
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings: bindings.to_vec(),
         governing: bindings.to_vec(),
         op_signers: Vec::new(),
@@ -203,8 +206,9 @@ fn appended_entry(
         entry_proof: None,
         genesis: false,
     };
+    let slot = common::rule_vlad_cid(vlad);
     EntryBuilder::new()
-        .with_vlad(vlad)
+        .with_vlad_cid(&slot)
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)

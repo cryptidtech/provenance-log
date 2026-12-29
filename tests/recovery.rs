@@ -316,6 +316,7 @@ fn the_recovery_proof_outranks_the_primary_proof_at_the_same_seqno() {
     let mut primary_signer = Signer::with_keys(vec![site.signer.key_of(0).clone()]);
     let bindings = site.standing_pair();
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: site.canonical_root.lock().clone(),
         authorization_signer: site.primary_public.clone(),
         bindings: bindings.clone(),
