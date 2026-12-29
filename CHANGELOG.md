@@ -64,6 +64,25 @@ then takes `multi-key = "6.x"` and `multi-vlad = "0.12"` in place of the
 git pins this branch carries: `[patch.crates-io]` for multi-key, so
 multi-vlad resolves the same multi-key, and a git `rev` for multi-vlad.
 
+### Fixed
+
+- **A mixed-algorithm standing set verifies.** The standing
+  entry-authorization lock probes `/keys/recovery` before
+  `/keys/primary`, and the provider aborted the run when the
+  signature's algorithm did not pair with the probed key, so a log
+  whose primary is stateless (ML-DSA, FN-DSA) and whose recovery is
+  merkle-Lamport could never verify a primary-signed entry. The
+  signature checks now report the pairing mismatch as a failed check
+  (the new `ProviderError::AlgorithmMismatch { signature, key }` names
+  the pair for callers of `signature::pair`), so the lock falls through
+  to its next key: a primary-signed update and a recovery-signed
+  rotation both verify over the mixed set, a signature that matches
+  neither key fails every check and rejects the entry, a malformed
+  signature or an unregistered codec still errors as before, and the
+  precedence of the checks is unchanged (a recovery pass still beats a
+  primary pass in fork choice). The `mixed_algorithms` suite pins the
+  behaviour in the `pqc` and the classic builds.
+
 ### Added
 
 - **The VLAD address.** `entry::vlad_address(&Vlad)` is one CID

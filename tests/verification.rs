@@ -141,10 +141,11 @@ fn a_foreign_signer_rejects_the_append() {
         None,
     )
     .and_then(|mut context| context.evaluate());
-    // the foreign signature rides a codec the committed key pairs not,
-    // and the provider reports the pairing before any check passes
+    // the foreign signature rides a codec the committed keys pair not:
+    // the pairing mismatch is a failed check, not an abort, so the run
+    // completes with no passing check and the lock admits nothing
     assert!(
-        matches!(&run, Err(EvalError::Provider { .. })),
+        matches!(&run, Ok(EvalOutcome::Verified(None))),
         "the foreign proof passes no check: {run:?}",
     );
 }

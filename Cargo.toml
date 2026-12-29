@@ -249,6 +249,11 @@ path = "tests/identity.rs"
 required-features = ["multiformats"]
 
 [[test]]
+name = "mixed_algorithms"
+path = "tests/mixed_algorithms.rs"
+required-features = ["multiformats"]
+
+[[test]]
 name = "log_creation"
 path = "tests/log_creation.rs"
 required-features = ["multiformats"]
