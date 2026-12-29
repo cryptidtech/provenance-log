@@ -5,6 +5,64 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.0.0] - 2026-12-28
+
+The compact VLAD release. The VLAD is a multi-vlad 0.12 compact
+identifier whose canonical wire no longer embeds the one-time key
+material, the entry wire reads version 9, and the VLAD slot of an
+entry carries the full VLAD at the genesis entry and the rule CID of
+the log VLAD at every later entry.
+
+**Migration note:** logs of 10.x do not decode under this release and
+11.0.0 logs do not decode under a 10.x reader, because the VLAD bytes,
+the entry bytes, and the CIDs change. Mint the site over this release
+to carry the new wire, or keep a 10.x reader for 10.x logs.
+
+### Added
+
+- `Entry::vlad_cid` reads the rule CID of a later entry's slot, and
+  the readable serde form carries the `vlad` field at the genesis
+  entry and the `vlad_cid` field at every later entry.
+- The keyed builder constructors stage the slot: `with_vlad` holds the
+  genesis slot and `with_vlad_cid` holds the later slot, and each
+  rejects the shape the other sequence position requires.
+
+### Changed
+
+- **Breaking:** the entry wire reads version 9. The VLAD slot holds
+  the full VLAD at the genesis entry and the CID of the log VLAD at
+  every later entry: a genesis entry with a CID slot and a later
+  entry with a full slot reject, the multiformats frame checks the
+  sigil against the sequence position, and the resolver recomputes
+  the rule CID of the log VLAD under the entry-address digest rule
+  and rejects a mismatch with the structured
+  `LogError::VladCidCodec`. The genesis ceremony mints the VLAD
+  through the advanced build, names its commit proof `vlad`, and the
+  resolver checks the genesis commit against the decoded proof.
+- **Breaking:** the VLAD is compact. Its canonical wire is a
+  218-octet identifier instead of the 98,534-octet frame with the
+  embedded one-time key, and the one-time key material of the
+  genesis ceremony rides the proofs of the genesis entry.
+- **Size:** the canonical frame of a later entry is 3,771 octets
+  under the 10.0.0 fixture shape, down from 102,236 (−98,465 octets);
+  the genesis entry is 208,076 (+224, the one-time material rides its
+  proofs over the compact slot), and the whole four-entry log is
+  220,025, down from 613,512.
+- The `/vlad` context reference resolves the rule CID the entry's
+  slot carries.
+
+### Fixed
+
+- The 1.101 clippy `FromStr` lint on the str parse impls (#22).
+
+### Dependencies
+
+- multi-vlad 0.11 → 0.12, whose compact VLAD form carries the
+  compact identifiers and the advanced genesis build.
+- multi-key 6 → 6.1 and multi-sig 5 → 5.0.1.
+- CI: actions/checkout 4.4.0 → 7.0.1 (#20) and the
+  dtolnay/rust-toolchain action pin update (#21).
+
 ## [10.0.0] - 2026-12-27
 
 The hardening release. The MPC-in-the-head proof family is removed,
