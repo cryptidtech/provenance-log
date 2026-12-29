@@ -33,20 +33,28 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   under a `pqc` verifier, the default build: it rejects with
   `KemPathNotKemKey`. Build every writer and verifier of one log over
   the same profile, as the `pqc` default already asks.
-- HQC public keys pass the encapsulation gate. `KEM_CODECS` carries `Hqc128Pub` 0x124a, `Hqc192Pub` 0x124b, and `Hqc256Pub` 0x124c after the sntrup rows in every build, the `pqc` profile included, since HQC is post-quantum: 20 codecs in the standard build and 16 under `pqc`. `encapsulate` seals to an HQC recipient through the multi-key HQC view, and `is_kem_codec` reports them as KEM codecs.
-- Three gate-pending KEM suites in the scheme-suite registry, `hqc-128-vg-v1`, `hqc-192-vg-v1`, and `hqc-256-vg-v1`, after the sntrup rows, so every `KEM_CODECS` entry still pairs with a registered KEM suite in registry row order. Like the sntrup rows they carry no proof system and fail closed (`CAP_UNSET`). `SCHEME_SUITES` grows from 58 to 61 rows.
-
+- **HQC public keys pass the encapsulation gate.** `KEM_CODECS` carries
+  `Hqc128Pub` 0x124a, `Hqc192Pub` 0x124b, and `Hqc256Pub` 0x124c after
+  the sntrup rows in every build, the `pqc` profile included, since HQC
+  is post-quantum: 20 codecs in the standard build and 16 under `pqc`.
+  `encapsulate` seals to an HQC recipient through the multi-key HQC
+  view, and `is_kem_codec` reports them as KEM codecs.
+- **Three gate-pending HQC suites.** The scheme-suite registry carries
+  `hqc-128-vg-v1`, `hqc-192-vg-v1`, and `hqc-256-vg-v1` after the sntrup
+  rows, so every `KEM_CODECS` entry still pairs with a registered KEM
+  suite in registry row order. Like the sntrup rows they carry no proof
+  system and fail closed (`CAP_UNSET`). `SCHEME_SUITES` grows from 58 to
+  61 rows.
 
 ### Changed
 
 - **`/kem/` is reserved.** 12.0.0 and every release before it accepted
   any non-`Multikey` value under `/kem/`, because the prefix carried no
-  rule. A 12.0.0 log that
-  used `/kem/` for plain data (a string, a nil, or bytes that decode to
-  no `Multikey`) no longer decodes: the typed ingest rejects it with
-  `KemPathNotMultikey`. The prefix is reserved from this release on,
-  and the break ships as a minor because 12.0.0 released on 2026-12-30
-  with no known log under the prefix.
+  rule. A 12.0.0 log that used `/kem/` for plain data (a string, a
+  nil, or bytes that decode to no `Multikey`) no longer decodes: the
+  typed ingest rejects it with `KemPathNotMultikey`. The prefix is
+  reserved from this release on, and the break ships as a minor because
+  12.0.0 released on 2026-12-30 with no known log under the prefix.
 - **The outside-tree rejection.** `ProposalError::MultikeyOutsideKeysPath`
   now names both reserved trees in its message: a `Multikey` value
   outside `/keys/` and `/kem/` rejects as before.
@@ -58,10 +66,34 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Tests
 
-- An HQC-128/192/256 encapsulate round trip through the provider: the sealed output opens to the plaintext under the held key and fails against a foreign plaintext.
-- `KEM_CODECS` admits the three HQC codecs in every build and follows the gate-pending KEM rows of the registry in order.
-- The `scheme_suite` known-answer pins of the KEM list move to the 20-codec list (regenerated with `PLOG_KAT_REGEN=1`), and the KEM counts move to 20 and 16.
+- An HQC-128/192/256 encapsulate round trip through the provider: the
+  sealed output opens to the plaintext under the held key and fails
+  against a foreign plaintext.
+- `KEM_CODECS` admits the three HQC codecs in every build and follows
+  the gate-pending KEM rows of the registry in order.
+- The `scheme_suite` known-answer pins of the KEM list move to the
+  20-codec list (regenerated with `PLOG_KAT_REGEN=1`), and the KEM
+  counts move to 20 and 16.
+- The `mixed_algorithms` suite: a stateless ML-DSA primary beside a
+  merkle-Lamport recovery, in the `pqc` and the classic builds.
+### Fixed
 
+- **A mixed-algorithm standing set verifies.** The standing
+  entry-authorization lock probes `/keys/recovery` before
+  `/keys/primary`, and the provider aborted the run when the
+  signature's algorithm did not pair with the probed key, so a log
+  whose primary is stateless (ML-DSA, FN-DSA) and whose recovery is
+  merkle-Lamport could never verify a primary-signed entry. The
+  signature checks now report the pairing mismatch as a failed check
+  (the new `ProviderError::AlgorithmMismatch { signature, key }` names
+  the pair for callers of `signature::pair`), so the lock falls through
+  to its next key: a primary-signed update and a recovery-signed
+  rotation both verify over the mixed set, a signature that matches
+  neither key fails every check and rejects the entry, a malformed
+  signature or an unregistered codec still errors as before, and the
+  precedence of the checks is unchanged (a recovery pass still beats a
+  primary pass in fork choice). The `mixed_algorithms` suite pins the
+  behaviour in the `pqc` and the classic builds.
 
 ## [12.0.0] - 2026-12-30
 

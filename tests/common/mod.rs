@@ -555,8 +555,21 @@ impl Site {
     /// the site construction as sound.
     #[must_use]
     pub fn new() -> Self {
-        let primary = ml_dsa_key();
-        let recovery = ml_dsa_key();
+        Self::with_standing_keys(ml_dsa_key(), ml_dsa_key())
+    }
+
+    /// runs the fixture ceremony over the given standing keys
+    ///
+    /// The primary and the recovery key may ride different algorithms:
+    /// a stateless primary beside a stateful merkle-Lamport recovery is
+    /// the mixed-algorithm site the standing lock probes key by key.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a well formed fixture step rejects: the suite treats
+    /// the site construction as sound.
+    #[must_use]
+    pub fn with_standing_keys(primary: Multikey, recovery: Multikey) -> Self {
         // the ephemeral identity key of the genesis model: leaf zero signs
         // the combined commit of the VLAD, leaf one signs the genesis
         // proof, and the secret drops after the two signatures

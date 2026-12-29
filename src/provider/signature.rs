@@ -178,7 +178,7 @@ pub const fn acceptable_key_codecs(proof: Codec) -> &'static [Codec] {
 ///
 /// Reports [`ProviderError::CodecNotRegistered`] when the signature
 /// codec names no registered suite, and
-/// [`ProviderError::Signature`] when the codec's algorithm does not
+/// [`ProviderError::AlgorithmMismatch`] when the codec's algorithm does not
 /// accept the public key's codec.
 pub fn pair(ms: &Multisig, public: &Multikey) -> Result<Codec, ProviderError> {
     let codec = ms.codec();
@@ -187,9 +187,10 @@ pub fn pair(ms: &Multisig, public: &Multikey) -> Result<Codec, ProviderError> {
         return Err(ProviderError::CodecNotRegistered(codec));
     }
     if !acceptable.contains(&public.codec()) {
-        return Err(ProviderError::Signature(format!(
-            "codec {codec} does not pair with the public key algorithm"
-        )));
+        return Err(ProviderError::AlgorithmMismatch {
+            signature: codec,
+            key: public.codec(),
+        });
     }
     Ok(codec)
 }
@@ -691,8 +692,14 @@ mod tests {
         let ml_dsa87 = derived_pub_multikey(Codec::MlDsa87Priv);
         let err = pair(&ms, &ml_dsa87).unwrap_err();
         assert!(
-            matches!(err, ProviderError::Signature(_)),
-            "expected the named pairing rejection"
+            matches!(
+                err,
+                ProviderError::AlgorithmMismatch {
+                    signature: Codec::MlDsa65Msig,
+                    key: Codec::MlDsa87Pub,
+                }
+            ),
+            "expected the named pairing rejection: {err:?}"
         );
         // a codec outside the registered suites rejects as unregistered
         let foreign = multisig_with_sig(Codec::Bls12381G1Mldsa65Msig, &[0x11u8; 8]);
