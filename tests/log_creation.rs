@@ -262,6 +262,7 @@ fn the_entry_builder_rejects_an_unsupported_version() {
     // rejects at the build, before any prover run
     let governing = vec![site.root_binding.clone()];
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: site.root_lock.clone(),
         authorization_signer: Vec::from(b"the version rejects first"),
         bindings: governing.clone(),
@@ -386,6 +387,7 @@ fn an_entry_adding_a_secondary_binding_appends() {
     // op rides the authorization of the standing root binding alone
     let governing = standing_bindings(&site);
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: site.root_lock.clone(),
         authorization_signer: site.signer.public(),
         bindings,

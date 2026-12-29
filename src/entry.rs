@@ -3,9 +3,11 @@
 //! The entry of a provenance log
 //!
 //! An entry is one authenticated state change of the log. The fields sit
-//! in the wire in one order: the version, the VLAD, the previous link, the
-//! lipmaa link, the sequence number, the operations, the lock bindings,
-//! and the proofs.
+//! in the wire in one order: the version, the VLAD slot, the previous
+//! link, the lipmaa link, the sequence number, the operations, the lock
+//! bindings, and the proofs. The VLAD slot carries the compact VLAD of
+//! the log at the genesis entry, and the CID of the VLAD on every entry
+//! above it, so the commit bytes ride the genesis entry alone.
 //!
 //! The lock bindings are the full binding set of the log after the entry,
 //! in ascending path order, with one binding per path. The binding at the
@@ -69,6 +71,45 @@ pub const ENTRY_ADDRESS_DIGEST_LEN: usize = 64;
 /// the proof name of the entry-authorization proof
 pub const ENTRY_PROOF_NAME: &str = "entry";
 
+/// the VLAD slot of one entry
+///
+/// The genesis entry carries the full compact VLAD of the log, and every
+/// entry above the genesis carries the CID of the VLAD alone: the commit
+/// bytes the VLAD names ride the [`ProofName::vlad`] proof of the genesis
+/// entry, and no entry above it re-carries them. The two forms are
+/// disjoint in their leading octets on the wire, and the canonical
+/// constructor keys each form to its sequence number, so a genesis entry
+/// that carries a CID and a later entry that carries a full VLAD reject
+/// alike.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryVlad {
+    /// the full compact VLAD of the log, which the genesis entry carries
+    Full(Vlad),
+    /// the CID of the log VLAD, which every entry above the genesis
+    /// carries
+    Cid(Cid),
+}
+
+impl EntryVlad {
+    /// the canonical constructor of one VLAD slot form
+    ///
+    /// The constructor accepts the full VLAD only at sequence number 0,
+    /// and the CID only above it.
+    ///
+    /// # Errors
+    ///
+    /// Reports [`EntryError::GenesisCarriesVladCid`] for a CID at the
+    /// genesis sequence number, and [`EntryError::LaterEntryCarriesVlad`]
+    /// for a full VLAD above it.
+    pub fn new(form: Self, seqno: SeqNo) -> Result<Self, EntryError> {
+        match (&form, seqno == SeqNo::FIRST) {
+            (EntryVlad::Cid(_), true) => Err(EntryError::GenesisCarriesVladCid),
+            (EntryVlad::Full(_), false) => Err(EntryError::LaterEntryCarriesVlad),
+            _ => Ok(form),
+        }
+    }
+}
+
 /// An Entry holds one authenticated state change of a provenance log
 ///
 /// The operations apply to the name-value store. The lock bindings are
@@ -84,7 +125,7 @@ pub struct Entry {
     /// the entry wire version
     pub(crate) version: Version,
     /// long lived address for this provenance log
-    pub(crate) vlad: Vlad,
+    pub(crate) vlad: EntryVlad,
     /// the CID of the previous entry address
     pub(crate) prev: Cid,
     /// lipmaa link provides O(log n) traversal between entries, in the
@@ -317,6 +358,84 @@ pub fn canonical_address(canonical: &[u8]) -> Result<Cid, Error> {
     entry_cid(&entry_address(canonical)?)
 }
 
+/// the CID of one compact VLAD under the entry-address digest rule
+///
+/// Rule P2: the digest of the canonical multiformats bytes of the VLAD
+/// under the entry-address codec, the 64-octet BLAKE3 output under the
+/// default build and the SHA2-512 digest under the `fips` build, in one
+/// CIDv1 whose target codec is the VLAD sigil. The genesis entry mints
+/// its VLAD CID under this rule, and the log compares every entry's
+/// carried slot value against it.
+///
+/// # Errors
+///
+/// Reports the multi-vlad rejection of the CID build: the null VLAD
+/// names no CID, and the digest and CID build rejections surface
+/// unchanged.
+pub(crate) fn log_vlad_cid(vlad: &Vlad) -> Result<Cid, Error> {
+    #[cfg(feature = "fips")]
+    {
+        vlad.cid(Codec::Sha2512).map_err(Error::from)
+    }
+    #[cfg(not(feature = "fips"))]
+    {
+        vlad.cid(Codec::Blake3).map_err(Error::from)
+    }
+}
+
+/// the VLAD CID the log's own VLAD carries, in the closed form of a null
+/// identity
+///
+/// A non-null VLAD always mints its CID under the rule, and a null VLAD
+/// names no CID: the log builds store the null CID in its place, whose
+/// comparison no entry of a validation passes, so a log that carries the
+/// null VLAD rejects closed at its first validation.
+#[must_use]
+pub(crate) fn log_vlad_cid_or_null(vlad: &Vlad) -> Cid {
+    log_vlad_cid(vlad).unwrap_or_else(|_| Cid::null())
+}
+
+/// the digest codec the rule pins
+///
+/// The entry-address digest rule shares its codec with the VLAD CID
+/// rule: the 64-octet digest of the default build runs blake3, and the
+/// digest of the `fips` build runs sha2-512.
+#[must_use]
+pub(crate) fn rule_digest_codec() -> Codec {
+    #[cfg(feature = "fips")]
+    {
+        Codec::Sha2512
+    }
+    #[cfg(not(feature = "fips"))]
+    {
+        Codec::Blake3
+    }
+}
+
+/// the VLAD CID one entry carries under the rule
+///
+/// The genesis entry computes the CID from the full VLAD its slot
+/// carries, and every entry above the genesis carries the CID alone, so
+/// the comparisons of the log carry one CID form per log. The carried
+/// CID whose multihash rides another codec than [`rule_digest_codec`]
+/// rejects at the rule even where its bytes name the same VLAD under
+/// another digest.
+///
+/// # Errors
+///
+/// Reports the multi-vlad rejection of the CID build: a null VLAD names
+/// no CID. Reports [`LogError::VladCidCodec`] for a carried CID whose
+/// digest codec is not the rule codec.
+pub(crate) fn check_entry_vlad_cid(entry: &Entry) -> Result<Cid, Error> {
+    let carried = entry.vlad_cid()?;
+    let rule = rule_digest_codec();
+    let carried_codec = CodecInfo::codec(&carried.hash);
+    if carried_codec != rule {
+        return Err(crate::error::LogError::VladCidCodec(carried_codec).into());
+    }
+    Ok(carried)
+}
+
 /// the entry link form, or a rejection
 ///
 /// A link is either the null CID, or one CID whose version codec is the
@@ -389,10 +508,41 @@ impl Entry {
         self.seqno
     }
 
-    /// the canonical byte form of the VLAD of the log
+    /// the VLAD slot of the entry: the full VLAD of the log at the
+    /// genesis entry, or the CID of the VLAD above it
+    #[must_use]
+    pub const fn vlad(&self) -> &EntryVlad {
+        &self.vlad
+    }
+
+    /// the wire bytes of the VLAD slot
+    ///
+    /// The genesis entry carries the encoded VLAD, and every later entry
+    /// carries the CID bytes of the VLAD, so the wire encoder writes
+    /// these bytes as the slot.
     #[must_use]
     pub fn vlad_bytes(&self) -> Vec<u8> {
-        self.vlad.encode_into()
+        match &self.vlad {
+            EntryVlad::Full(vlad) => vlad.encode_into(),
+            EntryVlad::Cid(cid) => cid.encode_into(),
+        }
+    }
+
+    /// the CID of the log VLAD under the entry-address digest rule
+    ///
+    /// The genesis entry computes the CID from the full VLAD it carries,
+    /// and every later entry returns the CID it carries, so the value is
+    /// one rule CID per log either way.
+    ///
+    /// # Errors
+    ///
+    /// Reports the multi-vlad rejection of the CID build: the null VLAD
+    /// names no CID.
+    pub fn vlad_cid(&self) -> Result<Cid, Error> {
+        match &self.vlad {
+            EntryVlad::Full(vlad) => log_vlad_cid(vlad),
+            EntryVlad::Cid(cid) => Ok(cid.clone()),
+        }
     }
 
     /// the CID of the previous link
@@ -491,17 +641,25 @@ impl Entry {
     ///
     /// The staged entry carries the empty proofs map until the build adds
     /// them, and the build recomputes the address when the entry is
-    /// complete.
+    /// complete. The VLAD slot form follows the sequence number through
+    /// the canonical constructor of [`EntryVlad`]: the full VLAD at the
+    /// genesis sequence number, and the CID above it.
+    ///
+    /// # Errors
+    ///
+    /// Reports the slot-form rejection of [`EntryError`] when the slot
+    /// form contradicts the sequence number.
     pub(crate) fn staged(
         version: Version,
-        vlad: Vlad,
+        vlad: EntryVlad,
         prev: Cid,
         lipmaa: Cid,
         seqno: SeqNo,
         ops: Vec<Op>,
         locks: Vec<LockBinding>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, Error> {
+        let vlad = EntryVlad::new(vlad, seqno)?;
+        Ok(Self {
             version,
             vlad,
             prev,
@@ -511,7 +669,7 @@ impl Entry {
             locks,
             proofs: BTreeMap::new(),
             address: Cid::null(),
-        }
+        })
     }
 
     /// add one named proof to a staged entry
@@ -540,6 +698,15 @@ impl Entry {
 /// a run resolves the written keys against the proposed state.
 #[derive(Clone)]
 pub struct BuildInputs {
+    /// the combined identity commit the genesis VLAD names
+    ///
+    /// The genesis build stages the commit as the [`ProofName::vlad`]
+    /// proof of the genesis entry, whose bytes the verification decodes
+    /// and holds to the digest the VLAD carries. A genesis build without
+    /// the commit rejects, and a build above the genesis rejects a
+    /// staged commit: no entry above the genome re-carries the commit
+    /// bytes.
+    pub vlad_commit: Option<Vec<u8>>,
     /// the new binding set: the full binding set of the log after the
     /// entry, whose canonical form sorts by path and rejects one path
     /// twice
@@ -592,6 +759,7 @@ pub struct BuildInputs {
 impl fmt::Debug for BuildInputs {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("BuildInputs")
+            .field("vlad_commit", &self.vlad_commit.is_some())
             .field("bindings", &self.bindings.len())
             .field("governing", &self.governing.len())
             .field("op_signers", &self.op_signers.len())
@@ -612,7 +780,7 @@ impl fmt::Debug for BuildInputs {
 #[derive(Debug, Default)]
 pub struct Builder {
     version: Option<Version>,
-    vlad: Option<Vlad>,
+    vlad: Option<EntryVlad>,
     prev: Option<Cid>,
     lipmaa: Option<Cid>,
     seqno: Option<SeqNo>,
@@ -638,9 +806,21 @@ impl Builder {
     }
 
     /// Set the VLAD of the log
+    ///
+    /// The build carries the full VLAD at the genesis entry: the slot
+    /// form of a later build names the CID through
+    /// [`Builder::with_vlad_cid`].
     #[must_use]
     pub fn with_vlad(mut self, vlad: &Vlad) -> Self {
-        self.vlad = Some(vlad.clone());
+        self.vlad = Some(EntryVlad::Full(vlad.clone()));
+        self
+    }
+
+    /// Set the CID of the log VLAD, which the builds above the genesis
+    /// entry carry
+    #[must_use]
+    pub fn with_vlad_cid(mut self, cid: &Cid) -> Self {
+        self.vlad = Some(EntryVlad::Cid(cid.clone()));
         self
     }
 
@@ -747,9 +927,10 @@ impl Builder {
         };
         proposal::check_keys_rule(&ops, governing)?;
         // the schedule the build runs, and the proof cap over its runs:
-        // one proof per required run, plus the entry authorization
+        // one proof per required run, plus the entry authorization, and
+        // the genesis commit proof at the genesis entry
         let runs = proposal::required_runs(&ops, governing, &bindings);
-        let required = runs.len().checked_add(1);
+        let required = runs.len().checked_add(usize::from(inputs.genesis) + 1);
         match required {
             Some(count) if count > MAX_PROOFS_PER_ENTRY => {
                 return Err(EntryError::TooManyProofs(count, MAX_PROOFS_PER_ENTRY).into());
@@ -759,7 +940,8 @@ impl Builder {
             }
             Some(_) => {}
         }
-        // stage the body, with the empty proofs map
+        // stage the body, with the empty proofs map: the slot form
+        // follows the sequence number through the canonical constructor
         let mut staged = Entry::staged(
             version,
             vlad,
@@ -768,7 +950,16 @@ impl Builder {
             seqno,
             ops.clone(),
             bindings.clone(),
-        );
+        )?;
+        // the genesis commit proof: the combined identity commit the
+        // VLAD names rides the `vlad` proof of the genesis entry, whose
+        // bytes the entry proof below commits to and the verification
+        // holds to the digest the VLAD carries. No entry above the
+        // genesis stages a commit: the exact-proofs rule of the gate
+        // rejects the name there.
+        if let Some(commit) = inputs.vlad_commit.as_ref() {
+            staged.insert_proof(ProofName::vlad(), commit.clone());
+        }
         // every run starts from the empty stack the run owns: the
         // interpreter replaces the caller stack with an empty one
         let mut stack = Stack::new();
@@ -893,8 +1084,8 @@ where
 mod tests {
     use super::wire_count;
     use super::{
-        BuildInputs, Builder, ENTRY_ADDRESS_DIGEST_LEN, ENTRY_PROOF_NAME, Entry, canonical_address,
-        check_link,
+        BuildInputs, Builder, ENTRY_ADDRESS_DIGEST_LEN, ENTRY_PROOF_NAME, Entry, EntryVlad,
+        canonical_address, check_link, log_vlad_cid,
     };
     use crate::error::ProposalError;
     use multi_key::Multikey;
@@ -1102,6 +1293,7 @@ mod tests {
                 .try_build_advance()
                 .expect("the vlad signs")
                 .0
+                .vlad
         })
         .clone()
     }
@@ -1117,6 +1309,7 @@ mod tests {
                 &Kvp::new(),
                 &NullProvider,
                 &BuildInputs {
+                    vlad_commit: None,
                     bindings,
                     governing: Vec::new(),
                     op_signers: Vec::new(),
@@ -1271,13 +1464,14 @@ mod tests {
         // one staged entry builds its proofs in one insert order...
         let mut entry = Entry::staged(
             Version::CURRENT,
-            Vlad::default(),
+            EntryVlad::Full(Vlad::default()),
             Cid::null(),
             Cid::null(),
             SeqNo::FIRST,
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("the staged entry stages");
         entry.insert_proof(ProofName::entry(), Vec::new());
         entry.insert_proof(ProofName::bind_lock(0, 0), Vec::new());
         entry.insert_proof(ProofName::op_lock(0, 1), Vec::new());
@@ -1285,13 +1479,14 @@ mod tests {
         // ...and its double builds them in the reverse order
         let mut double = Entry::staged(
             Version::CURRENT,
-            Vlad::default(),
+            EntryVlad::Full(Vlad::default()),
             Cid::null(),
             Cid::null(),
             SeqNo::FIRST,
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("the staged entry stages");
         double.insert_proof(ProofName::op_lock(0, 1), Vec::new());
         double.insert_proof(ProofName::bind_lock(0, 0), Vec::new());
         double.insert_proof(ProofName::entry(), Vec::new());
@@ -1318,6 +1513,181 @@ mod tests {
         );
     }
 
+    /// a later entry carries no full VLAD in its slot
+    ///
+    /// The 11 model carries the CID of the VLAD above the genesis, and
+    /// the CID of the rule form rides at 69 octets, so no VLAD wire
+    /// rides a later frame.
+    #[test]
+    fn test_the_later_entry_slot_carries_the_rule_cid() {
+        let vlad_cid = log_vlad_cid(&test_vlad()).expect("the rule CID of the test VLAD mints");
+        let later = Entry::staged(
+            Version::CURRENT,
+            EntryVlad::Cid(vlad_cid),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::new(1),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("the staged entry stages");
+        // the slot form: the CID rule, at 69 octets, whose target codec
+        // is the VLAD sigil, and no VLAD wire rides the slot
+        assert_eq!(later.vlad_bytes().len(), 69);
+        assert_eq!(later.vlad_bytes()[0], 0x01);
+        assert_ne!(&later.vlad_bytes()[..2], &[0x87, 0x24]);
+        // the genesis form carries the VLAD wire, whose sigil opens the
+        // slot
+        let genesis = Entry::staged(
+            Version::CURRENT,
+            EntryVlad::Full(test_vlad()),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::FIRST,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("the staged entry stages");
+        assert_eq!(&genesis.vlad_bytes()[..2], &[0x87, 0x24]);
+    }
+
+    /// a genesis entry with a CID in the VLAD slot rejects
+    #[test]
+    fn test_the_genesis_entry_rejects_the_vlad_cid() {
+        let vlad_cid = log_vlad_cid(&test_vlad()).expect("the rule CID of the test VLAD mints");
+        let why = Entry::staged(
+            Version::CURRENT,
+            EntryVlad::Cid(vlad_cid),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::FIRST,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect_err("the genesis entry rejects the VLAD CID in its slot");
+        assert!(
+            matches!(why, Error::Entry(EntryError::GenesisCarriesVladCid)),
+            "the genesis entry rejects the VLAD CID: {why:?}",
+        );
+    }
+
+    /// a later entry with a full VLAD in the slot rejects
+    #[test]
+    fn test_the_later_entry_rejects_the_full_vlad() {
+        let why = Entry::staged(
+            Version::CURRENT,
+            EntryVlad::Full(test_vlad()),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::new(1),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect_err("the later entry rejects a full VLAD in its slot");
+        assert!(
+            matches!(why, Error::Entry(EntryError::LaterEntryCarriesVlad)),
+            "the later entry rejects the full VLAD: {why:?}",
+        );
+    }
+
+    /// a later entry whose CID rides a foreign digest codec rejects at
+    /// the rule check of the log identity
+    ///
+    /// The rule pins one digest codec per build: the log recomputes the
+    /// CID of its VLAD over the entry-address codec, so a carried CID
+    /// whose multihash rides another codec rejects at the rule even
+    /// where its bytes name the same VLAD under another digest.
+    #[test]
+    fn test_the_later_entry_cid_digest_rule_rejects_the_foreign_codec() {
+        #[cfg(not(feature = "fips"))]
+        let foreign = {
+            test_vlad()
+                .cid(Codec::Sha2512)
+                .expect("the foreign CID mints")
+        };
+        #[cfg(feature = "fips")]
+        let foreign = {
+            test_vlad()
+                .cid(Codec::Blake3)
+                .expect("the foreign CID mints")
+        };
+        let later = Entry::staged(
+            Version::CURRENT,
+            EntryVlad::Cid(foreign),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::new(1),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("the foreign entry stages");
+        let why = super::check_entry_vlad_cid(&later)
+            .expect_err("the foreign digest codec rejects at the rule");
+        assert!(
+            matches!(why, Error::Log(crate::error::LogError::VladCidCodec(_))),
+            "the foreign digest codec rejects at the rule: {why:?}",
+        );
+    }
+
+    /// the wire carrying the same proof name twice rejects at the
+    /// canonical framing of the proofs map
+    ///
+    /// The proofs map carries one proof per name, so the wire that
+    /// frames one name twice re-encodes to a different entry, and the
+    /// duplicate rejects at the canonical rule.
+    #[test]
+    fn test_the_duplicate_proof_name_rejects_the_canonical_wire() {
+        let wire = hand_ops_wire(
+            9,
+            &[],
+            &[],
+            &[
+                ("vlad", b"first".as_slice()),
+                ("vlad", b"second".as_slice()),
+            ],
+        );
+        let why = Entry::try_decode_from(&wire).expect_err("the duplicate proof name rejects");
+        assert!(
+            matches!(
+                why,
+                Error::Entry(EntryError::UnorderedProofs | EntryError::NonCanonicalEncoding)
+            ),
+            "the duplicate proof name rejects closed: {why:?}",
+        );
+    }
+
+    /// the slot forms mint one VLAD CID over the entry-address digest
+    /// rule: the genesis form computes it from the full VLAD, and the
+    /// later form carries it
+    #[test]
+    fn test_the_slot_forms_agree_on_one_vlad_cid() {
+        let vlad_cid = log_vlad_cid(&test_vlad()).expect("the rule CID of the test VLAD mints");
+        let genesis = Entry::staged(
+            Version::CURRENT,
+            EntryVlad::Full(test_vlad()),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::FIRST,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("the staged entry stages");
+        let later = Entry::staged(
+            Version::CURRENT,
+            EntryVlad::Cid(vlad_cid.clone()),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::new(1),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("the staged entry stages");
+        assert_eq!(
+            genesis.vlad_cid().expect("the genesis rule CID computes"),
+            later.vlad_cid().expect("the later rule CID carries")
+        );
+    }
+
     /// the wire of the current version model rejects an earlier version
     /// the version 4 wire rejects
     #[test]
@@ -1339,7 +1709,7 @@ mod tests {
         let lock = test_lock();
         // one descent, which the ascending order rejects
         let wire = hand_wire(
-            8,
+            9,
             &[("/keys/b", lock.clone()), ("/keys/a", lock.clone())],
             &[],
         );
@@ -1350,7 +1720,7 @@ mod tests {
         );
         // one repeated path, which the same order check rejects
         let wire = hand_wire(
-            8,
+            9,
             &[("/keys/a", lock.clone()), ("/keys/a", lock.clone())],
             &[],
         );
@@ -1366,7 +1736,7 @@ mod tests {
     fn test_reserved_binding_path_rejects() {
         let lock = test_lock();
         for path in ["/version/one", "/ctx/one", "/ops/0"] {
-            let wire = hand_wire(8, &[(path, lock.clone())], &[]);
+            let wire = hand_wire(9, &[(path, lock.clone())], &[]);
             let why = Entry::try_from(&wire[..]).expect_err("the reserved path rejects");
             let Error::Entry(EntryError::ReservedBindingPath { path: reserved }) = why else {
                 panic!("the reserved path rejects with its own error: {why:?}");
@@ -1381,35 +1751,35 @@ mod tests {
     fn test_proof_name_forms_and_ranges_reject() {
         let lock = test_lock();
         // a leading zero names no form
-        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("bind/01/lock/0", b"")]);
+        let wire = hand_wire(9, &[("/keys/", lock.clone())], &[("bind/01/lock/0", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the leading zero rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the leading zero rejects: {why:?}"
         );
         // an unknown form rejects
-        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("keys/primary", b"")]);
+        let wire = hand_wire(9, &[("/keys/", lock.clone())], &[("keys/primary", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the unknown form rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the unknown form rejects: {why:?}"
         );
         // the retired possession form names no form
-        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("op/7/possession", b"")]);
+        let wire = hand_wire(9, &[("/keys/", lock.clone())], &[("op/7/possession", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the retired form rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::InvalidProofName)),
             "the retired form rejects: {why:?}"
         );
         // a lock run of an op outside the entry rejects
-        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("op/7/lock/0", b"")]);
+        let wire = hand_wire(9, &[("/keys/", lock.clone())], &[("op/7/lock/0", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the op index rejects");
         let Error::Entry(EntryError::ProofIndexOutOfRange { name }) = why else {
             panic!("the op index rejects with its own error: {why:?}");
         };
         assert_eq!(name, "op/7/lock/0");
         // a bind index outside the bindings rejects
-        let wire = hand_wire(8, &[("/keys/", lock.clone())], &[("bind/1/lock/0", b"")]);
+        let wire = hand_wire(9, &[("/keys/", lock.clone())], &[("bind/1/lock/0", b"")]);
         let why = Entry::try_from(&wire[..]).expect_err("the bind index rejects");
         assert!(
             matches!(why, Error::Entry(EntryError::ProofIndexOutOfRange { .. })),
@@ -1424,7 +1794,7 @@ mod tests {
         let lock = test_lock();
         // one descent: entry names sort before the bind names
         let wire = hand_wire(
-            8,
+            9,
             &[("/keys/", lock.clone())],
             &[
                 (ProofName::entry().as_str(), b""),
@@ -1438,7 +1808,7 @@ mod tests {
         );
         // one repeated name rejects on the same order rule
         let wire = hand_wire(
-            8,
+            9,
             &[("/keys/", lock.clone())],
             &[
                 (ProofName::entry().as_str(), b""),
@@ -1569,6 +1939,7 @@ mod tests {
     fn test_build_holds_the_entry_proof_to_the_multisig() {
         // the genesis form rejects the foreign entry proof
         let foreign = || BuildInputs {
+            vlad_commit: None,
             bindings: Vec::new(),
             governing: Vec::new(),
             op_signers: Vec::new(),
@@ -1596,6 +1967,7 @@ mod tests {
                 &Kvp::new(),
                 &NullProvider,
                 &BuildInputs {
+                    vlad_commit: None,
                     entry_proof: Some(null_multisig_frame()),
                     ..foreign()
                 },
@@ -1617,6 +1989,7 @@ mod tests {
                 &Kvp::new(),
                 &NullProvider,
                 &BuildInputs {
+                    vlad_commit: None,
                     genesis: false,
                     ..foreign()
                 },
@@ -1633,6 +2006,7 @@ mod tests {
                 &Kvp::new(),
                 &NullProvider,
                 &BuildInputs {
+                    vlad_commit: None,
                     authorization_lock: test_lock(),
                     genesis: false,
                     ..foreign()

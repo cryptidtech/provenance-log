@@ -296,13 +296,19 @@ where
     // advanced ephemeral state returns for leaf 1, and after that last
     // signature the state drops with the ceremony scope and nothing of
     // the pair is ever persisted.
-    let (vlad, leaf_one) = step(
+    let (minted, leaf_one) = step(
         "identity commit",
         VladBuilder::default()
             .with_signing_key(&ephemeral)
             .with_message(&crate::wire::vlad_message_bytes(&genesis_lock))
             .try_build_advance(),
     )?;
+    // the VLAD and its combined identity commit ride apart from here: the
+    // VLAD seals the log, and the commit rides the [`ProofName::vlad`]
+    // proof of the genesis entry, whose bytes the verification holds to
+    // the digest the VLAD carries
+    let vlad = minted.vlad;
+    let commit = minted.commit;
 
     // the entry ops the ceremony fixes: the two ops that publish the
     // public keys of the standing keys
@@ -337,15 +343,18 @@ where
     // the proposed state the build prover and the entry itself play
     // over: the committed state is empty, and the ops of the entry
     // publish every name it writes
-    let staging = crate::entry::Entry::staged(
-        crate::types::Version::CURRENT,
-        vlad.clone(),
-        Cid::null(),
-        Cid::null(),
-        SeqNo::FIRST,
-        ops.clone(),
-        bindings.clone(),
-    );
+    let staging = step(
+        "genesis staging",
+        crate::entry::Entry::staged(
+            crate::types::Version::CURRENT,
+            crate::entry::EntryVlad::Full(vlad.clone()),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::FIRST,
+            ops.clone(),
+            bindings.clone(),
+        ),
+    )?;
     let mut proposed = Kvp::new();
     step("genesis staging", proposed.apply_entry_ops(&staging))?;
 
@@ -374,6 +383,7 @@ where
     // two published keys, and the genesis prover transcript over the
     // entry that carries them last
     let input = BuildInputs {
+        vlad_commit: Some(Vec::from(&commit)),
         bindings,
         governing: Vec::new(),
         op_signers: vec![Some(primary_public.clone()), Some(recovery_public.clone())],
@@ -980,7 +990,14 @@ mod tests {
                 .is_some(),
             "the recovery publication proof rides at op/1/lock/1"
         );
-        assert_eq!(genesis.genesis_entry.proofs().count(), 3);
+        // the proofs: the two publication runs, the genesis
+        // authorization run, and the identity commit the VLAD names,
+        // whose proof the 11 model rides at the `vlad` name
+        assert_eq!(genesis.genesis_entry.proofs().count(), 4);
+        assert!(
+            genesis.genesis_entry.proof(&ProofName::vlad()).is_some(),
+            "the genesis entry carries the identity commit at the vlad proof"
+        );
 
         // the one-entry log verifies through the replay
         let items: Vec<_> = genesis.log.verify().collect();
@@ -1058,13 +1075,14 @@ mod tests {
         let vlad_bytes = genesis.genesis_entry.vlad_bytes();
         let mut tampered = Entry::staged(
             Version::CURRENT,
-            genesis.vlad.clone(),
+            crate::entry::EntryVlad::Full(genesis.vlad.clone()),
             Cid::null(),
             Cid::null(),
             SeqNo::FIRST,
             genesis.genesis_entry.ops().to_vec(),
             genesis.genesis_entry.locks().to_vec(),
-        );
+        )
+        .expect("the staged tampered entry stages");
         for (name, bytes) in genesis.genesis_entry.proofs() {
             let replacement = if name.as_str() == "entry" {
                 vlad_bytes.clone()
@@ -1084,6 +1102,73 @@ mod tests {
         assert!(
             matches!(rejected.into_iter().next(), Some(Err(_))),
             "the leaf-pair genesis run rejects"
+        );
+    }
+
+    /// a genesis entry whose `vlad` proof carries a commit that does
+    /// not hash to the VLAD digest rejects at the replay
+    ///
+    /// The verification decodes the commit of the `vlad` proof and
+    /// checks it against the digest the VLAD carries, so a commit the
+    /// ceremony never minted rejects closed at the run. The flip lands
+    /// inside the carried key material, not on the container's tags or
+    /// tail: a tag flip trips the commit-form and key-gate layers
+    /// ahead of the digest, while a payload flip keeps the commit form
+    /// and its message intact, so the rejection lands exactly on the
+    /// digest comparison the check names, `VladError::CommitMismatch`.
+    #[test]
+    fn test_a_tampered_vlad_commit_proof_rejects() {
+        let genesis = ceremony().expect("the ceremony runs");
+
+        // the tampered entry: one flipped commit octet under the `vlad`
+        // proof name, resealed over the same body so the address
+        // matches the wire
+        let mut flipped = genesis
+            .genesis_entry
+            .proof(&ProofName::vlad())
+            .expect("the genesis entry carries the vlad proof")
+            .to_vec();
+        let last = flipped.len() / 2;
+        flipped[last] ^= 0x01;
+        let mut tampered = Entry::staged(
+            Version::CURRENT,
+            crate::entry::EntryVlad::Full(genesis.vlad.clone()),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::FIRST,
+            genesis.genesis_entry.ops().to_vec(),
+            genesis.genesis_entry.locks().to_vec(),
+        )
+        .expect("the staged tampered entry stages");
+        for (name, bytes) in genesis.genesis_entry.proofs() {
+            let replacement = if name == &ProofName::vlad() {
+                flipped.clone()
+            } else {
+                bytes.to_vec()
+            };
+            tampered.insert_proof(name.clone(), replacement);
+        }
+        let tampered = tampered.seal().expect("the tampered entry seals");
+        let log = crate::log::Builder::new()
+            .with_vlad(&genesis.vlad)
+            .append_entry(&tampered)
+            .try_build()
+            .expect("the tampered log builds");
+        let rejected: Vec<_> = log.verify().collect();
+        assert_eq!(rejected.len(), 1, "the one entry reports one item");
+        let why = rejected
+            .into_iter()
+            .next()
+            .expect("the one item")
+            .expect_err("the tampered commit rejects");
+        assert!(
+            matches!(
+                why,
+                Error::Multivlad(multi_vlad::Error::Vlad(
+                    multi_vlad::VladError::CommitMismatch
+                ))
+            ),
+            "the tampered commit rejects with the commit mismatch: {why:?}",
         );
     }
 

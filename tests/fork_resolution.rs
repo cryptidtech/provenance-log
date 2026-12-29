@@ -157,11 +157,13 @@ fn leaf_site() -> LeafSite {
     // signs the commit and its leaf one signs the genesis proof
     let genesis_lock = provenance_log::transcripts::genesis_lock(&identity_public)
         .expect("the leaf site genesis lock builds");
-    let (vlad, leaf_one) = VladBuilder::default()
+    let (minted, leaf_one) = VladBuilder::default()
         .with_signing_key(&identity)
         .with_message(&provenance_log::wire::vlad_message_bytes(&genesis_lock))
         .try_build_advance()
         .expect("the leaf site VLAD builds");
+    let commit = Vec::from(&minted.commit);
+    let vlad = minted.vlad;
     let ops = vec![
         data_op("/keys/primary", &primary_public),
         data_op("/keys/recovery", &recovery_public),
@@ -184,6 +186,8 @@ fn leaf_site() -> LeafSite {
     let mut signer = Signer::with_keys(vec![primary, recovery, leaf_one]);
     let provider = signer.provider(provenance_log::proof::Purpose::EventAuthorization);
     let input = BuildInputs {
+        // the genesis identity commit rides the build
+        vlad_commit: Some(commit),
         bindings,
         governing: Vec::new(),
         op_signers: vec![Some(primary_public), Some(recovery_public)],
@@ -228,6 +232,7 @@ fn leaf_site() -> LeafSite {
 #[must_use]
 fn leaf_inputs(site: &LeafSite, bindings: Vec<LockBinding>) -> BuildInputs {
     BuildInputs {
+        vlad_commit: None,
         authorization_lock: site.root_lock.clone(),
         authorization_signer: site.signer.public(),
         bindings,
@@ -345,6 +350,7 @@ fn a_fork_of_unverifiable_candidates_rejects_unresolvable() {
     let mut first = ring.clone();
     let bindings = Vec::from([site.root_binding.clone(), site.keys_binding.clone()]);
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: site.root_lock.clone(),
         authorization_signer: outsider_public,
         bindings,

@@ -19,8 +19,8 @@ mod common;
 use common::{
     NullProvider, Signer, Site, append_entry_over, append_site_entry, build_entry, bytes_value,
     custom_lock, custom_verifier, data_op, delete_op, folder_lock, links_of, ml_dsa_key_of,
-    next_seqno, public_bytes, push, reference, stage_appended_entry, standing_bindings,
-    standing_inputs, stateful_key, value_op,
+    next_seqno, public_bytes, push, reference, rule_vlad_cid, stage_appended_entry,
+    standing_bindings, standing_inputs, stateful_key, value_op,
 };
 use multi_cid::Cid;
 use multi_codec::Codec;
@@ -417,6 +417,7 @@ fn a_new_root_binding_takes_effect_for_the_following_entries() {
     // lock reads second: the pass counts the failed first check
     let mut primary = Signer::with_keys(vec![site.signer.key().clone()]);
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: two_path.clone(),
         authorization_signer: public_bytes(primary.key()),
         bindings: standing_pair.clone(),
@@ -451,6 +452,7 @@ fn a_new_root_binding_takes_effect_for_the_following_entries() {
         data_op("/keys/primary", &rotated_primary_public),
     ];
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: two_path,
         authorization_signer: public_bytes(&fresh_recovery),
         bindings: standing_pair.clone(),
@@ -491,7 +493,8 @@ fn the_genesis_entry_carries_exactly_its_published_proofs() {
     // the genesis runs the VLAD's genesis lock, whose binding list the
     // entry carries: the root binding of the genesis lock, and the
     // standing key-publication binding at /keys, whose runs carry the
-    // possession proofs of the published keys
+    // possession proofs of the published keys, and the genesis VLAD
+    // pair whose vlad proof the entry publishes
     assert!(site.log.entries[&site.log.foot].is_genesis());
     let genesis = &site.log.entries[&site.log.foot];
     assert_eq!(genesis.locks().len(), 2);
@@ -508,8 +511,8 @@ fn the_genesis_entry_carries_exactly_its_published_proofs() {
     let names: Vec<&str> = genesis.proof_names().map(ProofName::as_str).collect();
     assert_eq!(
         names,
-        vec!["entry", "op/0/lock/1", "op/1/lock/1"],
-        "the publication proofs of the published keys ride their run names",
+        vec!["entry", "op/0/lock/1", "op/1/lock/1", "vlad"],
+        "the genesis publishes the entry proof, the run-named proofs, and the vlad proof",
     );
     // the root binding of the genesis entry is the genesis lock the VLAD
     // carries as its message: the compare the gate holds a genesis
@@ -715,6 +718,7 @@ fn a_lock_without_a_prover_rejects_the_proof_run() {
     // run, before the seal
     let site_governing = vec![site.root_binding.clone()];
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: lock,
         authorization_signer: site.signer.public(),
         bindings: site_governing.clone(),
@@ -1134,6 +1138,7 @@ fn custom_inputs(
             |binding| binding.lock().clone(),
         );
     BuildInputs {
+        vlad_commit: None,
         authorization_lock,
         authorization_signer: signer.public(),
         bindings,
@@ -1665,7 +1670,7 @@ fn the_possession_proof_a_key_publication_misses_rejects_the_append() {
     );
     let provider = site.signer.provider(Purpose::EventAuthorization);
     let built = entry::Builder::new()
-        .with_vlad(&site.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&site.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)
@@ -1753,7 +1758,7 @@ fn a_kem_publication_rejects_a_signature_possession_proof() {
     }
     let provider = site.signer.provider(Purpose::EventAuthorization);
     let built = entry::Builder::new()
-        .with_vlad(&site.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&site.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)
@@ -1799,7 +1804,7 @@ fn a_kem_key_publication_fails_closed_in_every_build() {
     }
     let provider = site.signer.provider(Purpose::EventAuthorization);
     let built = entry::Builder::new()
-        .with_vlad(&site.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&site.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)
@@ -1846,7 +1851,7 @@ fn an_x25519_publication_rejects_the_keys_rule() {
     }
     let provider = site.signer.provider(Purpose::EventAuthorization);
     let built = entry::Builder::new()
-        .with_vlad(&site.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&site.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)
@@ -1896,7 +1901,7 @@ fn a_kem_publication_rejects_the_keys_rule_in_every_build() {
         }
         let provider = site.signer.provider(Purpose::EventAuthorization);
         let built = entry::Builder::new()
-            .with_vlad(&site.vlad)
+            .with_vlad_cid(&rule_vlad_cid(&site.vlad))
             .with_prev(&prev)
             .with_lipmaa(&lipmaa)
             .with_seqno(&seqno)
@@ -1938,7 +1943,7 @@ fn a_kem_publication_rejects_the_keys_rule_in_every_build() {
         }
         let provider = site.signer.provider(Purpose::EventAuthorization);
         let built = entry::Builder::new()
-            .with_vlad(&site.vlad)
+            .with_vlad_cid(&rule_vlad_cid(&site.vlad))
             .with_prev(&prev)
             .with_lipmaa(&lipmaa)
             .with_seqno(&seqno)
@@ -1973,7 +1978,7 @@ fn a_delete_under_the_keys_prefix_rejects_the_keys_rule() {
     let ops = [delete_op("/keys/old")];
     let provider = site.signer.provider(Purpose::EventAuthorization);
     let built = entry::Builder::new()
-        .with_vlad(&site.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&site.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)
@@ -2005,7 +2010,7 @@ fn a_delete_under_the_keys_prefix_rejects_the_keys_rule() {
     }
     let provider = site.signer.provider(Purpose::EventAuthorization);
     let built = entry::Builder::new()
-        .with_vlad(&site.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&site.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seqno)
@@ -2435,6 +2440,7 @@ fn eleven_bindings_on_one_target_run_root_first() {
         &site.committed,
         &[value_op(target, Value::Str(String::from("deep")))],
         &BuildInputs {
+            vlad_commit: None,
             authorization_lock: site.root_lock.clone(),
             authorization_signer: site.signer.public(),
             bindings: list.clone(),
@@ -2487,6 +2493,7 @@ fn a_subfolder_binding_runs_after_its_parent_binding() {
         &site.committed,
         &[value_op("/a/b/x", Value::Str(String::from("deep")))],
         &BuildInputs {
+            vlad_commit: None,
             authorization_lock: site.root_lock.clone(),
             authorization_signer: site.signer.public(),
             bindings: list.clone(),
@@ -2524,6 +2531,7 @@ fn a_subfolder_binding_runs_after_its_parent_binding() {
         &site.committed,
         &[value_op("/a/b/x", Value::Str(String::from("deep")))],
         &BuildInputs {
+            vlad_commit: None,
             authorization_lock: site.root_lock.clone(),
             authorization_signer: site.signer.public(),
             bindings: list.clone(),
@@ -2575,6 +2583,7 @@ fn a_failed_root_binding_stops_the_entry_before_the_leaf_binding() {
         &site.committed,
         &[value_op("/a/b/x", Value::Str(String::from("deep")))],
         &BuildInputs {
+            vlad_commit: None,
             authorization_lock: site.root_lock.clone(),
             authorization_signer: parent_public.clone(),
             bindings: list.clone(),

@@ -27,6 +27,10 @@ historical entries.
 - Virtual key-value store: entries contain operations that modify a virtual key-value store, and the entry's bindings list carries the lock each operation's position answers to.
 - Delegation support: fine-grained authority delegation through bindings added to, removed from, or replaced in the entry's bindings list, each gated over the governing list the entry before it landed.
 - Forking support: multiple logs can share history via VLAD identifiers.
+- Compact log identifiers: the VLAD wire carries the combined commit
+  of the genesis ceremony alone, the genesis entry's slot carries the
+  full VLAD, and every later entry's slot carries the CID of the log
+  VLAD under the entry-address digest rule.
 
 ## Install
 
@@ -46,11 +50,14 @@ provenance-log crate by path:
   mints the published set, the adopted set prints, and a fresh verifier replays
   the log from the pinned foot.
 - `update_flow`: one authorized update appended behind a site genesis. The
-  example mints `ML-DSA` standing keys, seals the site's own
-  entry-authorization lock, publishes both keys with their possession proofs,
-  re-binds the root to the canonical entry-authorization lock on the first
-  update, and the log accepts the entry through `Log::try_append`, whose
-  replay re-verifies the whole log over the committed record.
+  example mints `ML-DSA` standing keys over fixed seeds, runs the ceremony
+  shape of the canonical genesis — the ephemeral `Lamport²` identity key
+  mints the VLAD commit over the canonical genesis container, and the
+  genesis entry binds the standing entry-authorization and key-publication
+  locks and publishes both keys with their possession proofs — and the
+  update entry whose slot carries the CID of the log VLAD joins through
+  `Log::try_append`, whose replay re-verifies the whole log over the
+  committed record.
 
 ```sh
 cargo run --example genesis

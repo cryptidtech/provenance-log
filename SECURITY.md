@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 10.0.x  | :white_check_mark: |
-| < 10.0  | :x: |
+| 11.0.x  | :white_check_mark: |
+| < 11.0  | :x: |
 
 ## Reporting a Vulnerability
 
@@ -13,14 +13,18 @@ Report vulnerabilities by email to dwg@linuxprogrammer.org. Do not file public i
 
 ## Scope of This Document
 
-This document describes the security model of the 10.0.0 design of the
-`provenance-log` crate. 10.0.0 reads wire version 8 alone: the
+This document describes the security model of the 11.0.0 design of the
+`provenance-log` crate. 11.0.0 reads wire version 9 alone: the
 verifier-only genesis model binds the root lock to the standing
-entry-authorization lock, and the combined commit of the VLAD
-verifies against the ephemeral key of the canonical container. An
-8.0.0 log does not verify in 10.0.0 — its genesis rides the withdrawn
-wire version 7 — so a version-7 log needs a new genesis: recreate the
-log from a fresh genesis ceremony, because no migration ships. The
+entry-authorization lock, the combined commit of the VLAD verifies
+against the ephemeral key of the canonical container, the VLAD is the
+compact identifier whose wire carries no key material, and the VLAD
+slot of an entry carries the full VLAD at the genesis entry and the
+CID of the log VLAD at every later entry. A 10.x log does not verify
+in 11.0.0 — its VLAD bytes, its entry bytes, and its CIDs ride the
+withdrawn wire version 8 — so a version-8 log needs a new genesis:
+recreate the log from a fresh genesis ceremony, because no migration
+ships. The
 genesis lock mints over the one-time merkle `Lamport²` keys of the
 `BLAKE3-512` family at depth one, the recovery path runs the
 threshold lock, and a rotation publishes a fresh `/keys/recovery` key
@@ -31,7 +35,7 @@ its own provider rows, and a `pqc` build and a non-`pqc` build never
 verify the entries of each other. The feature flags change the accepted set of
 providers and codecs, and the flags are consensus-critical: `pqc`,
 `fips`, and `compat` each change the set an entry verifies under,
-while every set verifies the same wire 8. A log whose entries one
+while every set verifies the same wire 9. A log whose entries one
 node verifies under one feature set of this crate verifies under that
 one set alone, and a verifier of one log keeps one feature set for
 the life of the log line. The feature sets one release line fixes

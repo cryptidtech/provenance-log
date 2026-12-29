@@ -118,12 +118,21 @@ fn entry_from_wire(wire: &[u8]) -> provenance_log::Entry {
 /// canonical header walk of the frame
 ///
 /// The spans index the open frame, so the splice of one field keeps
-/// every later field on its canonical form.
+/// every later field on its canonical form. The slot walk reads the
+/// full VLAD at the genesis entry and the CID of the log VLAD at every
+/// later entry, the forms the version-9 slot carries.
 #[must_use]
 fn entry_header_spans(wire: &[u8]) -> ((usize, usize), (usize, usize)) {
     let (_, rest1) = Codec::try_decode_from(wire).expect("the wire opens with the sigil frame");
     let (_, rest2) = u64::try_decode_from(rest1).expect("the wire carries the version");
-    let (_, rest3) = Vlad::try_decode_from(rest2).expect("the wire carries the vlad");
+    let rest3 = if let Ok((_, rest)) = Vlad::try_decode_from(rest2) {
+        // the genesis slot carries the full VLAD
+        rest
+    } else {
+        // the later slot carries the CID of the log VLAD
+        let (_, rest) = Cid::try_decode_from(rest2).expect("the wire carries the vlad slot");
+        rest
+    };
     let (_, rest4) = Cid::try_decode_from(rest3).expect("the wire carries the prev link");
     let (_, rest5) = Cid::try_decode_from(rest4).expect("the wire carries the lipmaa link");
     let (_, rest6) = u64::try_decode_from(rest5).expect("the wire carries the sequence number");
@@ -1073,7 +1082,11 @@ fn pl03_the_leaf_index_of_the_xmss_attribute_may_not_leave_its_bytes() {
 /// Panics when a well formed build step rejects: the suites treat the
 /// build side of the fixture as sound.
 #[must_use]
-fn pl04_genesis_log(vlad: &Vlad, authorization_signer: &Multikey, ring: Vec<Multikey>) -> Log {
+fn pl04_genesis_log(
+    minted: &multi_vlad::Minted,
+    authorization_signer: &Multikey,
+    ring: Vec<Multikey>,
+) -> Log {
     let ops = vec![data_op(
         "/notes/genesis",
         b"the leaf-rule genesis carries one plain op",
@@ -1095,6 +1108,9 @@ fn pl04_genesis_log(vlad: &Vlad, authorization_signer: &Multikey, ring: Vec<Mult
     let builder = PlogProvider::new(Purpose::EventAuthorization, ring)
         .persist_with(|_successor: &Multikey| {});
     let inputs = BuildInputs {
+        // the genesis identity commit rides the build: the proof the
+        // verification holds the genesis entry to
+        vlad_commit: Some(Vec::from(&minted.commit)),
         bindings,
         governing: Vec::new(),
         op_signers: Vec::new(),
@@ -1105,13 +1121,13 @@ fn pl04_genesis_log(vlad: &Vlad, authorization_signer: &Multikey, ring: Vec<Mult
         genesis: true,
     };
     let entry = EntryBuilder::new()
-        .with_vlad(vlad)
+        .with_vlad(&minted.vlad)
         .with_seqno(&SeqNo::FIRST)
         .with_ops(&ops)
         .try_build(&Kvp::new(), &proposed, &builder, &inputs)
         .expect("the leaf-rule genesis entry builds");
     LogBuilder::new()
-        .with_vlad(vlad)
+        .with_vlad(&minted.vlad)
         .append_entry(&entry)
         .try_build()
         .expect("the leaf-rule genesis log builds")
@@ -1128,12 +1144,12 @@ fn pl04_the_honest_leaf_order_of_a_genesis_pair_verifies() {
     let identity = merkle_lamport_vlad_key();
     let container =
         genesis_lock(&public_bytes(&identity)).expect("the canonical genesis container builds");
-    let (vlad, leaf_one) = VladBuilder::default()
+    let (minted, leaf_one) = VladBuilder::default()
         .with_signing_key(&identity)
         .with_message(&vlad_message_bytes(&container))
         .try_build_advance()
         .expect("the identity commit builds");
-    let log = pl04_genesis_log(&vlad, &leaf_one, Vec::from([leaf_one.clone()]));
+    let log = pl04_genesis_log(&minted, &leaf_one, Vec::from([leaf_one.clone()]));
     let rejection = log.verify().find_map(Result::err);
     assert!(
         rejection.is_none(),
@@ -1157,14 +1173,14 @@ fn pl04_the_genesis_pass_may_not_rerun_the_leaf_the_identity_commit_spent() {
         genesis_lock(&public_bytes(&identity)).expect("the canonical genesis container builds");
     // the identity commit rides leaf 0: the honest combined form of the
     // ceremony
-    let (vlad, _leaf_one) = VladBuilder::default()
+    let (minted, _leaf_one) = VladBuilder::default()
         .with_signing_key(&identity)
         .with_message(&vlad_message_bytes(&container))
         .try_build_advance()
         .expect("the identity commit builds");
     // the genesis entry's provider holds the very leaf-0 state the
     // commit signed, so its detached authorization proof rides leaf 0
-    let log = pl04_genesis_log(&vlad, &identity, Vec::from([identity.clone()]));
+    let log = pl04_genesis_log(&minted, &identity, Vec::from([identity.clone()]));
     let rejection = log.verify().find_map(Result::err);
     assert!(
         matches!(
@@ -1183,9 +1199,10 @@ fn pl04_the_genesis_pass_may_not_rerun_the_leaf_the_identity_commit_spent() {
 /// whose identifying bytes the entry can carry, and the detached
 /// genesis proof of leaf 0 completes the pair: every cryptographic
 /// form of the two leaves verifies, and only the leaf order the
-/// ceremony fixes says the pair apart. The resolve reads the leaf the
-/// identity commit's bytes carry and holds it to leaf 0, so a
-/// re-wrapped identity commit rejects before any run of the entry.
+/// ceremony fixes says the pair apart. The mint reads the leaf the
+/// combined signature carries and holds the commit to leaf 0, so the
+/// leaf-1 re-sign rejects at the build and the re-wrapped identity
+/// commit never reaches a log.
 #[test]
 fn pl04_a_rewrapped_identity_commit_at_the_next_leaf_rejects() {
     let identity = merkle_lamport_vlad_key();
@@ -1199,20 +1216,21 @@ fn pl04_a_rewrapped_identity_commit_at_the_next_leaf_rejects() {
         .with_message(&vlad_message_bytes(&container))
         .try_build_advance()
         .expect("the burned leaf builds");
-    let (flipped, _spent) = VladBuilder::default()
+    // the re-wrap signs its commit over the advanced state, whose leaf
+    // the detached genesis proof of the ceremony rides alone
+    let Err(error) = VladBuilder::default()
         .with_signing_key(&advanced)
         .with_message(&vlad_message_bytes(&container))
         .try_build_advance()
-        .expect("the re-wrapped identity commit builds");
-    // the detached genesis proof rides the leaf-0 state of the key
-    let log = pl04_genesis_log(&flipped, &identity, Vec::from([identity.clone()]));
-    let rejection = log.verify().find_map(Result::err);
+    else {
+        panic!("the re-wrapped identity commit build rejects at the leaf gate");
+    };
     assert!(
         matches!(
-            &rejection,
-            Some(Error::Proposal(ProposalError::VladSignatureInvalid { .. })),
+            error,
+            multi_vlad::Error::Vlad(multi_vlad::VladError::LeafIndex(1))
         ),
-        "the identity commit whose leaf leaves the first leaf rejects: {rejection:?}"
+        "the re-wrapped commit names the leaf gate: {error:?}"
     );
 }
 
@@ -1406,17 +1424,19 @@ fn mp04_a_combined_signature_over_a_foreign_message_rejects() {
     let identity = merkle_lamport_vlad_key();
     let container =
         genesis_lock(&public_bytes(&identity)).expect("the canonical genesis container builds");
-    let (vlad, _spent) = VladBuilder::default()
+    let (minted, _spent) = VladBuilder::default()
         .with_signing_key(&identity)
         .with_message(&vlad_message_bytes(&container))
         .try_build_advance()
         .expect("the identity commit builds");
-    let wire = Vec::<u8>::from(vlad.multisig());
+    // the combined signature the commit carries: the bytes that embed
+    // the leaf-0 signature over the container message
+    let wire = Vec::from(&minted.commit);
     let public = public_bytes(&identity);
     // the honest expected message, whose bytes the signature embeds
     let honest = PlogProvider::new(Purpose::EventAuthorization, Vec::new());
     let passed = honest
-        .check_combined_signature(&wire, vlad.message(), &public)
+        .check_combined_signature(&wire, minted.vlad.message(), &public)
         .expect("the honest combined check reports");
     assert!(
         passed.passed(),

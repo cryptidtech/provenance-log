@@ -38,6 +38,25 @@ use std::time::Duration;
 const THRESHOLD: usize = 2;
 const SHARE_COUNT: usize = 3;
 
+/// the CID of the VLAD the entry rule pins, computed from one VLAD
+///
+/// The later entries the benches append carry this CID in their slot:
+/// `CIDv1` over the vlad sigil, whose digest rides the commit-digest
+/// codec of the build, BLAKE3 in the standard build and SHA2-512 under
+/// `fips`.
+///
+/// # Panics
+///
+/// Panics when the rule CID of a well formed VLAD rejects: the setup
+/// treats the ceremony vlad as sound.
+fn rule_vlad_cid(vlad: &multi_vlad::Vlad) -> Cid {
+    #[cfg(feature = "fips")]
+    let codec = Codec::Sha2512;
+    #[cfg(not(feature = "fips"))]
+    let codec = Codec::Blake3;
+    vlad.cid(codec).expect("the rule VLAD CID mints")
+}
+
 /// the count of the paths the state benchmark fills
 const NODE_COUNT: usize = 64;
 
@@ -187,6 +206,7 @@ fn rotating_entry(
         }
     });
     let inputs = BuildInputs {
+        vlad_commit: None,
         bindings: bindings.clone(),
         governing: bindings,
         op_signers: Vec::from([Some(fresh_public)]),
@@ -197,7 +217,7 @@ fn rotating_entry(
         genesis: false,
     };
     let entry = entry::Builder::new()
-        .with_vlad(&set.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&set.vlad))
         .with_prev(&prev)
         .with_lipmaa(&lipmaa)
         .with_seqno(&seq)

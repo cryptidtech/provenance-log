@@ -68,12 +68,35 @@ is always `RunAuthority::Genesis`, whose ephemeral handle the resolve
 carries: the genesis entry's authorization never reads the binding
 the genesis itself installs.
 
+## The VLAD slot of an entry
+
+The slot an entry carries marks its place on the log line:
+
+- The genesis entry carries the full VLAD whose combined commit proof
+  the entry stages, and the resolve checks that commit against the
+  VLAD the decode rebuilt.
+- Every later entry carries the CID of the log VLAD under the
+  entry-address digest rule: a CIDv1 over the vlad sigil whose digest
+  rides the build's digest codec, the 64-octet `BLAKE3-512` output in
+  the default build and the `SHA2-512` digest under `fips`.
+
+The resolve recomputes the rule CID of the log VLAD for every later
+entry and rejects a mismatch with the structured
+`LogError::VladCidCodec`, so a later entry whose slot names another
+identifying form, or whose digest codec is not the rule codec, never
+joins. The `/vlad` reference of a run resolves to the rule CID bytes
+the later slot carries, and the readable serde form carries the
+`vlad` field at the genesis entry and the `vlad_cid` field at every
+later entry.
+
 ## Where the log reads the rules
 
 The facts of this document stand at:
 
 - `src/context.rs`: the arms of `flow_check` and `flow_verify`, and
   the `evaluate` that decides a run from one verdict.
+- `src/entry.rs`: the entry-address digest rule whose CID the later
+  slots carry.
 - `src/lock.rs`: the grant rule, whose scan reads the verifier
   transcript for the checks that carry a pass.
 - `src/log.rs`: the authorization rejection of the replay, whose

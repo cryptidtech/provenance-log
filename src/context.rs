@@ -287,7 +287,12 @@ impl<C> RunCore<'_, C> {
                 return Some(self.entry.encode_without_proof(Some(&ProofName::entry())));
             }
             "/version" => return Some(self.entry.version().as_u64().encode_into()),
-            "/vlad" => return Some(self.entry.vlad_bytes()),
+            // the identity key: the entry carries the CID the rule form
+            // mints over the log VLAD, whose bytes the runs resolve, and
+            // an entry whose slot names no CID resolves no value
+            "/vlad" => {
+                return self.entry.vlad_cid().ok().map(|cid| cid.encode_into());
+            }
             "/prev" => return Some(self.entry.prev().encode_into()),
             "/lipmaa" => return Some(self.entry.lipmaa().encode_into()),
             "/seqno" => return Some(self.entry.seqno().as_u64().encode_into()),
@@ -1417,6 +1422,7 @@ mod tests {
                 &Kvp::new(),
                 &PermissiveProvider,
                 &BuildInputs {
+                    vlad_commit: None,
                     bindings: Vec::new(),
                     governing: Vec::new(),
                     op_signers: Vec::new(),

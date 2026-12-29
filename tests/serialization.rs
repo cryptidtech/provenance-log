@@ -16,7 +16,7 @@ mod common;
 
 use common::{
     Site, append_site_entry, build_entry, data_op, folder_lock, ml_dsa_key_of, next_seqno,
-    public_bytes, push, value_op,
+    public_bytes, push, rule_vlad_cid, value_op,
 };
 use multi_codec::Codec;
 use multi_proof::{Builder, FullSet, PublicValue};
@@ -547,6 +547,7 @@ fn the_builder_rejects_required_runs_above_the_proof_cap() {
         .map(|index| value_op(&deep_target, Value::Str(format!("deep{index}"))))
         .collect::<Vec<_>>();
     let inputs = BuildInputs {
+        vlad_commit: None,
         authorization_lock: site.root_lock.clone(),
         authorization_signer: site.signer.public(),
         bindings: list.clone(),
@@ -562,7 +563,7 @@ fn the_builder_rejects_required_runs_above_the_proof_cap() {
     }
     let provider = site.signer.provider(Purpose::EventAuthorization);
     let built = provenance_log::entry::Builder::new()
-        .with_vlad(&site.vlad)
+        .with_vlad_cid(&rule_vlad_cid(&site.vlad))
         .with_seqno(&seqno)
         .with_prev(&links.0)
         .with_lipmaa(&links.1)

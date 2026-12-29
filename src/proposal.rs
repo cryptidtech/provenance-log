@@ -60,6 +60,7 @@ use crate::proof::{Multiproof, Purpose};
 use crate::value::Value;
 use multi_codec::Codec;
 use multi_proof::PublicValue;
+use multi_sig::Multisig;
 use multi_trait::TryDecodeFrom;
 use multi_util::CodecInfo;
 use multi_vlad::Vlad;
@@ -565,6 +566,12 @@ pub(crate) fn check_exact_proofs(
         required.insert(run.name);
     }
     required.insert(ProofName::entry());
+    // the identity commit: exactly one `vlad` proof rides the genesis
+    // entry, whose commit the verification resolves against the VLAD,
+    // and no entry above the genesis carries the name
+    if entry.seqno() == crate::types::SeqNo::FIRST {
+        required.insert(ProofName::vlad());
+    }
     for name in entry.proof_names() {
         if !required.contains(name) {
             return Err(ProposalError::ExtraProof {
@@ -648,6 +655,38 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
         if genesis != rebuilt {
             return Err(ProposalError::GenesisLockNotCanonical.into());
         }
+        // the identity commit rides the `vlad` proof of the genesis
+        // entry, whose bytes the gate decodes as one multisig and holds
+        // to the digest the VLAD carries, and the proof carries no bytes
+        // past the commit
+        let commitment = entry
+            .proof(&ProofName::vlad())
+            .ok_or_else(|| LogError::VerifyFailed {
+                msg: "the genesis entry carries no identity commit proof".to_string(),
+                seqno: Some(entry.seqno().as_u64()),
+                entry_link: Some(entry.address().clone()),
+            })?;
+        let (commitment, commit_tail) =
+            Multisig::try_decode_from(commitment).map_err(|why| LogError::VerifyFailed {
+                msg: format!("the identity commit of the genesis entry does not decode: {why}"),
+                seqno: Some(entry.seqno().as_u64()),
+                entry_link: Some(entry.address().clone()),
+            })?;
+        if !commit_tail.is_empty() {
+            return Err(LogError::VerifyFailed {
+                msg:
+                    "the identity commit proof of the genesis entry carries bytes after the commit"
+                        .to_string(),
+                seqno: Some(entry.seqno().as_u64()),
+                entry_link: Some(entry.address().clone()),
+            }
+            .into());
+        }
+        // the commit carries the combined form the identity rule
+        // serves: the bytes of the commit digest to the digest the VLAD
+        // carries, so a commit the ceremony never minted rejects ahead
+        // of the signature run
+        vlad.check_commit(&commitment)?;
         // the VLAD commitment: the combined signature embeds the
         // container bytes as its message, and the slot public key
         // verifies the signature through the multi-key verify view, the
@@ -656,7 +695,6 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
         // the public form: a multi-vlad `verify` call needs the spent
         // private codec and a published log carries only the public
         // bytes.
-        let commitment = vlad.multisig();
         if commitment.message.as_slice() != vlad.message() {
             return Err(ProposalError::VladSignatureInvalid {
                 why: "the combined signature does not carry the container bytes it commits"
@@ -670,7 +708,7 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
             .map_err(|why| ProposalError::VladSignatureInvalid {
                 why: why.to_string(),
             })?;
-        multi_key::VerifyView::verify(&*view, commitment, Some(&commitment.message)).map_err(
+        multi_key::VerifyView::verify(&*view, &commitment, Some(&commitment.message)).map_err(
             |why| ProposalError::VladSignatureInvalid {
                 why: why.to_string(),
             },
@@ -684,7 +722,7 @@ pub(crate) fn resolve_runs(entry: &Entry, governing: &[LockBinding]) -> Result<R
         // the commit spent rides the ledger seed of the genesis run
         let codec = commitment.codec();
         if crate::provider::is_stateful_codec(codec) {
-            let leaf = crate::provider::stateful_leaf_index(codec, commitment).map_err(|why| {
+            let leaf = crate::provider::stateful_leaf_index(codec, &commitment).map_err(|why| {
                 crate::Error::from(ProposalError::VladSignatureInvalid {
                     why: why.to_string(),
                 })
@@ -1188,6 +1226,96 @@ mod tests {
                     if name == "op/0/lock/0",
             ),
             "the extra name rejects at the exact-proofs rule: {rejected:?}",
+        );
+    }
+
+    /// the genesis entry whose proofs lack the `vlad` commit rejects at
+    /// the exact-proofs rule
+    ///
+    /// The 11 genesis carries exactly one `vlad` proof, whose commit
+    /// the verification resolves, so a genesis entry whose proof map
+    /// lacks the name rejects at the required set of the rule.
+    #[test]
+    fn test_the_exact_proofs_rule_requires_the_vlad_proof_at_genesis() {
+        use crate::entry::{Entry, EntryVlad};
+        use crate::lock::ProofName;
+        use crate::types::{SeqNo, Version};
+        use multi_cid::Cid;
+        use multi_trait::Null as _;
+
+        // the ceremony genesis entry, rebuilt over the same body and
+        // proofs without the `vlad` commit
+        let set = crate::genesis::run(2, 3, &mut rand_010::rng()).expect("the ceremony runs");
+        let genesis = &set.genesis_entry;
+        let vlad = match genesis.vlad() {
+            EntryVlad::Full(vlad) => vlad.clone(),
+            other @ EntryVlad::Cid(_) => {
+                panic!("the genesis entry carries the full VLAD: {other:?}")
+            }
+        };
+        let mut rebuilt = Entry::staged(
+            Version::CURRENT,
+            EntryVlad::Full(vlad),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::FIRST,
+            genesis.ops().to_vec(),
+            genesis.locks().to_vec(),
+        )
+        .expect("the rebuilt genesis entry stages");
+        for (name, bytes) in genesis.proofs() {
+            if name == &ProofName::vlad() {
+                continue;
+            }
+            rebuilt.insert_proof(name.clone(), bytes.to_vec());
+        }
+        let rebuilt = rebuilt.seal().expect("the rebuilt genesis entry seals");
+        let governing = genesis.locks().to_vec();
+        let rejected = super::check_exact_proofs(&rebuilt, &governing);
+        assert!(
+            matches!(
+                &rejected,
+                Err(crate::Error::Proposal(ProposalError::MissingProof { name }))
+                    if name == "vlad",
+            ),
+            "the genesis entry requires the vlad proof: {rejected:?}",
+        );
+    }
+
+    /// the entry above the genesis whose proofs carry the `vlad` name
+    /// rejects at the exact-proofs rule
+    ///
+    /// An entry above sequence number 0 carries no `vlad` proof: the
+    /// extra name rejects at the exact-proofs rule.
+    #[test]
+    fn test_the_exact_proofs_rule_rejects_the_vlad_proof_above_genesis() {
+        use crate::entry::{Entry, EntryVlad};
+        use crate::lock::ProofName;
+        use crate::types::{SeqNo, Version};
+        use multi_cid::Cid;
+        use multi_trait::Null as _;
+
+        let later = Entry::staged(
+            Version::CURRENT,
+            EntryVlad::Cid(Cid::null()),
+            Cid::null(),
+            Cid::null(),
+            SeqNo::new(1),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("the later entry stages");
+        let mut later = later;
+        later.insert_proof(ProofName::entry(), Vec::from([0x01u8]));
+        later.insert_proof(ProofName::vlad(), Vec::from([0x01u8]));
+        let rejected = super::check_exact_proofs(&later, &Vec::new());
+        assert!(
+            matches!(
+                &rejected,
+                Err(crate::Error::Proposal(ProposalError::ExtraProof { name }))
+                    if name == "vlad",
+            ),
+            "the non-genesis vlad proof rejects at the exact-proofs rule: {rejected:?}",
         );
     }
 }
