@@ -890,7 +890,7 @@ impl Builder {
         // resolve the staged body fields
         let version = self.version.unwrap_or(Version::CURRENT);
         if !version.is_supported() {
-            return Err(EntryError::InvalidVersion(version.as_u64() as usize).into());
+            return Err(EntryError::InvalidVersion(version.as_u64()).into());
         }
         let vlad = self.vlad.ok_or(EntryError::MissingVlad)?;
         let seqno = self.seqno.unwrap_or(SeqNo::FIRST);

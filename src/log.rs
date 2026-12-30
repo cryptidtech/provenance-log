@@ -2286,7 +2286,7 @@ impl Log {
         }
         // the log plays only its own current entry version
         if entry.version() != Version::CURRENT {
-            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+            return Err(EntryError::InvalidVersion(entry.version().as_u64()).into());
         }
         // the link the entry carries its content address at: a link the
         // map already carries re-appends the same entry, and the anchor
@@ -2393,7 +2393,7 @@ impl Log {
         // the log plays only its own current entry version, which the
         // append checks ahead of the chain rules
         if entry.version() != Version::CURRENT {
-            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+            return Err(EntryError::InvalidVersion(entry.version().as_u64()).into());
         }
         // the lipmaa rules of the chain: the seqno and the previous link
         // are the facts the verified chain carried, and the lipmaa rules
@@ -2837,7 +2837,7 @@ impl Log {
     ) -> Result<bool, crate::Error> {
         // the log plays only its own current entry version
         if entry.version() != Version::CURRENT {
-            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+            return Err(EntryError::InvalidVersion(entry.version().as_u64()).into());
         }
         // the replace works at each sequence number after the genesis
         // entry, which no competitor trades away

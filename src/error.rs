@@ -103,7 +103,7 @@ pub enum EntryError {
     ///
     /// **Recovery**: Check that the entry was created with a compatible version of this library.
     #[error("Invalid provenance entry version {0}")]
-    InvalidVersion(usize),
+    InvalidVersion(u64),
 
     /// VLAD identifier not provided to builder
     ///
@@ -548,7 +548,7 @@ pub enum LogError {
     /// **Recovery**: check that the log was created with a compatible
     /// version of this library.
     #[error("Invalid provenance log version {0}")]
-    InvalidVersion(usize),
+    InvalidVersion(u64),
 
     /// The entry-authorization run passed with no check detail
     ///

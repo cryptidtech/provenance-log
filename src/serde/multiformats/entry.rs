@@ -140,7 +140,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     let (version_raw, ptr) = u64::try_decode_from(ptr).map_err(canonical_varint)?;
     let version = Version::new(version_raw);
     if !version.is_supported() {
-        return Err(EntryError::InvalidVersion(version_raw as usize).into());
+        return Err(EntryError::InvalidVersion(version_raw).into());
     }
     // decode the vlad slot: the genesis entry carries the VLAD wire,
     // whose sigil lead opens the slot, and every entry above it carries
