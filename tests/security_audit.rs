@@ -705,6 +705,40 @@ fn pl20_the_vlad_led_slot_of_the_entry_frame_reports_the_vlad_rejection() {
     );
 }
 
+/// the null vlad of the entry slot rejects as the vlad error
+///
+/// The null VLAD carries a wire form of its own: a slot whose bytes
+/// encode the null sentinel still leads with the vlad codec, so the
+/// slot decode runs the VLAD path, and the structural rules of the
+/// VLAD reject the sentinel as `Error::Multivlad`, never with the CID
+/// error of the slot decode.
+#[test]
+fn pl20_the_null_vlad_of_the_entry_slot_rejects_as_multivlad() {
+    let site = site_with_one_append();
+    let entry = appended_entry(&site);
+    let wire = entry.encode_canonical();
+    // the slot span: the rule CID the entry carries, between the sigil
+    // and the version frames, ahead of the previous link
+    let carried = entry
+        .vlad_cid()
+        .expect("the appended entry carries the rule CID");
+    let version_width = varint_width(Version::CURRENT.as_u64());
+    let slot_span = (
+        varint_width(u64::from(SIGIL)) + version_width,
+        varint_width(u64::from(SIGIL)) + version_width + carried.encode_into().len(),
+    );
+    // the null-vlad slot: the wire bytes of the null sentinel
+    let slot: Vec<u8> = Vec::from(&Vlad::null());
+    let spliced = splice(&wire, slot_span, &slot);
+    let Err(error) = <provenance_log::Entry as TryDecodeFrom>::try_decode_from(&spliced) else {
+        panic!("the null-vlad slot of the entry frame decodes");
+    };
+    assert!(
+        matches!(error, Error::Multivlad(_)),
+        "the null-vlad slot names the vlad rejection: {error:?}",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // PL-17: the entry-count cap at the append
 // ---------------------------------------------------------------------------
