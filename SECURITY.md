@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 11.0.x  | :white_check_mark: |
-| < 11.0  | :x: |
+| 12.0.x  | :white_check_mark: |
+| < 12.0  | :x: |
 
 ## Reporting a Vulnerability
 
@@ -86,3 +86,12 @@ The fork resolution carries its own rules:
 - A recovery key that the owner replaced stays valid for a fork below that replacement. The owner accepts this risk.
 - The recovery key is a threshold key, and a cohort member destroys the share when the cohort changes.
 - The authorization run of an entry must pass on a signature check or a threshold check. A pass with no check detail fails the verification of the entry.
+
+## CI Trust Model
+
+The CI runs on self-hosted runners. Those runners execute code from
+branches of this same repository, so a pushed branch builds on them
+with repository-scoped permissions. The `if:` guards exclude forked
+pull requests: a fork pull request never runs on the self-hosted pool.
+The maintainers accept the remaining same-repository trust risk
+(this records the accepted risk of audit finding XC-11).
