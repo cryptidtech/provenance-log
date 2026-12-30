@@ -156,6 +156,77 @@ fn test_the_readable_entry_rejects_an_invalid_proof_name() {
     }
 }
 
+/// the readable entry rejects a repeated proof name
+///
+/// The proofs map of the readable entry carries one entry per name: an
+/// object whose names repeat folds the pairs into one map entry under
+/// the plain map decode only, so the decode of the readable form holds
+/// every name to one occurrence, and the map whose name rides twice
+/// rejects. The decode runs from the string form, whose pairs stay
+/// pairs: the value form drops the duplicates ahead of the decode.
+#[test]
+fn test_the_readable_entry_rejects_a_repeated_proof_name() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let text = serde_json::to_string(&entry).expect("the entry serializes");
+    // the repeated name rides the proofs map first, whose pair carries
+    // the value the map keeps: the repeat names the name, not the proof
+    let encoded = encode_multibase(
+        Base::Base58Btc,
+        entry
+            .proof(&ProofName::entry())
+            .expect("the entry carries the entry proof"),
+    )
+    .expect("base58btc encoding is valid");
+    let patched = text.replace(
+        "\"proofs\":{",
+        &format!("\"proofs\":{{\"entry\":\"{encoded}\","),
+    );
+    assert_ne!(patched, text, "the repeated name patches the proofs map");
+    let error = serde_json::from_str::<Entry>(&patched)
+        .expect_err("the repeated proof name of the readable entry rejects");
+    assert!(
+        error
+            .to_string()
+            .contains("the entry carries the same proof name twice"),
+        "the readable rejection names the repeated proof: {error}",
+    );
+}
+
+/// the readable entry rejects a repeated proofs field
+///
+/// The readable entry carries one proofs field: an object whose proofs
+/// field rides twice replaces the first map with the second under the
+/// plain field decode only, so the decode holds every field to one
+/// occurrence, and the entry whose proofs field rides twice rejects.
+/// The decode runs from the string form, whose fields stay fields: the
+/// value form drops the duplicates ahead of the decode.
+#[test]
+fn test_the_readable_entry_rejects_a_repeated_proofs_field() {
+    let entry = kv_entry(&[value_op("/one", Value::Str("one".to_string()))]);
+    let text = serde_json::to_string(&entry).expect("the entry serializes");
+    let encoded = encode_multibase(
+        Base::Base58Btc,
+        entry
+            .proof(&ProofName::entry())
+            .expect("the entry carries the entry proof"),
+    )
+    .expect("base58btc encoding is valid");
+    // the second proofs field rides the entry tail, whose map carries
+    // one valid proof: the repeat names the field, and the map of the
+    // second field stays the map the first field carries
+    let patched = format!(
+        "{},\"proofs\":{{\"entry\":\"{encoded}\"}}}}",
+        &text[..text.len() - 1],
+    );
+    assert_ne!(patched, text, "the repeated field patches the entry");
+    let error = serde_json::from_str::<Entry>(&patched)
+        .expect_err("the repeated proofs field of the readable entry rejects");
+    assert!(
+        error.to_string().contains("duplicate field `proofs`"),
+        "the readable rejection names the repeated field: {error}",
+    );
+}
+
 #[test]
 fn test_the_log_round_trips_json() {
     let site = Site::new();

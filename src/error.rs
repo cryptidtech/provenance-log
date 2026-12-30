@@ -153,6 +153,17 @@ pub enum EntryError {
     /// The proofs map of the wire is not in ascending name order
     #[error("the proofs map of the wire is not in ascending name order")]
     UnorderedProofs,
+    /// The readable entry carries one proof name twice
+    ///
+    /// The map of the readable entry carries one entry per name: a
+    /// readable object whose names repeat folds the pairs into one map
+    /// entry under the plain map decode, so the decode of the readable
+    /// form holds every name to one occurrence, and the map whose name
+    /// rides twice rejects.
+    ///
+    /// **Recovery**: remove the repeated proof name from the entry.
+    #[error("the entry carries the same proof name twice")]
+    DuplicateProof,
     /// The binding list of the wire is not in ascending path order
     ///
     /// The canonical binding list of an entry encodes in ascending path
