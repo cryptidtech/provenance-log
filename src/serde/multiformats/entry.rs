@@ -140,17 +140,20 @@ pub fn parse(bytes: &[u8]) -> Result<(Entry, &[u8]), Error> {
     let (version_raw, ptr) = u64::try_decode_from(ptr).map_err(canonical_varint)?;
     let version = Version::new(version_raw);
     if !version.is_supported() {
-        return Err(EntryError::InvalidVersion(version_raw as usize).into());
+        return Err(EntryError::InvalidVersion(version_raw).into());
     }
     // decode the vlad slot: the genesis entry carries the VLAD wire,
     // whose sigil lead opens the slot, and every entry above it carries
-    // the CID of the VLAD, whose version-one lead opens the slot, so the
-    // two forms are disjoint and the slot branches on the form
-    let (vlad, ptr) = if let Ok((vlad, rest)) = Vlad::try_decode_from(ptr) {
-        (crate::entry::EntryVlad::Full(vlad), rest)
+    // the CID of the VLAD, whose version-one lead opens the slot, so
+    // the two forms are disjoint and the slot branches on the lead: a
+    // vlad-led slot decodes the vlad, whose rejection carries back, and
+    // every other lead decodes the CID, whose rejection carries back
+    let (vlad, ptr) = if Codec::try_decode_from(ptr).is_ok_and(|(lead, _)| lead == Codec::Vlad) {
+        let (vlad, ptr) = Vlad::try_decode_from(ptr)?;
+        (crate::entry::EntryVlad::Full(vlad), ptr)
     } else {
-        let (cid, rest) = Cid::try_decode_from(ptr)?;
-        (crate::entry::EntryVlad::Cid(cid), rest)
+        let (cid, ptr) = Cid::try_decode_from(ptr)?;
+        (crate::entry::EntryVlad::Cid(cid), ptr)
     };
     // decode the links and validate their form
     let (prev, ptr) = Cid::try_decode_from(ptr)?;

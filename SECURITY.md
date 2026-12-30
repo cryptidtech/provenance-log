@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 11.0.x  | :white_check_mark: |
-| < 11.0  | :x: |
+| 12.0.x  | :white_check_mark: |
+| < 12.0  | :x: |
 
 ## Reporting a Vulnerability
 
@@ -13,19 +13,26 @@ Report vulnerabilities by email to dwg@linuxprogrammer.org. Do not file public i
 
 ## Scope of This Document
 
-This document describes the security model of the 11.0.0 design of the
-`provenance-log` crate. 11.0.0 reads wire version 9 alone: the
+This document describes the security model of the 12.0.0 design of the
+`provenance-log` crate. 12.0.0 reads wire version 9 alone: the
 verifier-only genesis model binds the root lock to the standing
 entry-authorization lock, the combined commit of the VLAD verifies
 against the ephemeral key of the canonical container, the VLAD is the
 compact identifier whose wire carries no key material, and the VLAD
 slot of an entry carries the full VLAD at the genesis entry and the
 CID of the log VLAD at every later entry. A 10.x log does not verify
-in 11.0.0 — its VLAD bytes, its entry bytes, and its CIDs ride the
+in 12.0.0 — its VLAD bytes, its entry bytes, and its CIDs ride the
 withdrawn wire version 8 — so a version-8 log needs a new genesis:
 recreate the log from a fresh genesis ceremony, because no migration
-ships. The
-genesis lock mints over the one-time merkle `Lamport²` keys of the
+ships. The 12.0.0 rules fail closed at the decode and the walk: the
+slot of an entry decodes by its leading codec, so a VLAD-led slot
+reports the rejection of the VLAD decode, and the null sentinel of
+the slot rejects as `Error::Multivlad`; the null VLAD of a log
+closes the append fast path, and the full walk holds every entry to
+the identity the store keeps; a repeated proof name and a repeated
+readable field reject the decode.
+
+The genesis lock mints over the one-time merkle `Lamport²` keys of the
 `BLAKE3-512` family at depth one, the recovery path runs the
 threshold lock, and a rotation publishes a fresh `/keys/recovery` key
 and a fresh `/keys/primary` key, whose possession the entry proves.
@@ -86,3 +93,12 @@ The fork resolution carries its own rules:
 - A recovery key that the owner replaced stays valid for a fork below that replacement. The owner accepts this risk.
 - The recovery key is a threshold key, and a cohort member destroys the share when the cohort changes.
 - The authorization run of an entry must pass on a signature check or a threshold check. A pass with no check detail fails the verification of the entry.
+
+## CI Trust Model
+
+The CI runs on self-hosted runners. Those runners execute code from
+branches of this same repository, so a pushed branch builds on them
+with repository-scoped permissions. The `if:` guards exclude forked
+pull requests: a fork pull request never runs on the self-hosted pool.
+The maintainers accept the remaining same-repository trust risk
+(this records the accepted risk of audit finding XC-11).

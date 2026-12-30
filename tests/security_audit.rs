@@ -21,11 +21,12 @@
 mod common;
 
 use common::{
-    Site, append_site_entry, bytes_value, custom_lock, custom_verifier, data_op, digest_of,
-    genesis_prover_twin, merkle_lamport_vlad_key, public_bytes, push, reference,
-    stage_appended_entry, standing_bindings, standing_inputs, zero_entry,
+    Signer, Site, append_site_entry, bytes_value, custom_lock, custom_verifier, data_op, digest_of,
+    genesis_prover_twin, links_of, merkle_lamport_vlad_key, next_seqno, public_bytes, push,
+    reference, stage_appended_entry, standing_bindings, standing_inputs, zero_entry,
 };
 use multi_cid::Cid;
+use multi_cid::cid::Builder;
 use multi_codec::Codec;
 use multi_key::Multikey;
 use multi_proof::provider::CryptoProvider as _;
@@ -34,14 +35,14 @@ use multi_proof::{Context as _, Stack};
 use multi_sig::{AttrId, Multisig};
 use multi_trait::{EncodeInto as _, EncodeIntoBuffer as _, Null as _, TryDecodeFrom};
 use multi_transcript::TranscriptRole;
-use multi_util::Varbytes;
+use multi_util::{Varbytes, Varuint};
 use multi_vlad::{Builder as VladBuilder, Vlad};
 use provenance_log::Log;
 use provenance_log::context::EntryContext;
 use provenance_log::engine::LockInstruction;
 use provenance_log::entry::{BuildInputs, Builder as EntryBuilder, SIGIL};
 use provenance_log::error::{EntryError, Error, KeyError, LogError, ProposalError};
-use provenance_log::lock::LockBinding;
+use provenance_log::lock::{LockBinding, ProofName};
 use provenance_log::log::Builder as LogBuilder;
 use provenance_log::pairs::{Kvp, OneTimePairs};
 use provenance_log::proof::{Family, Multiproof, Purpose};
@@ -171,6 +172,15 @@ fn overlong(value: u64) -> Vec<u8> {
     Vec::from([((value & 0x7f) as u8) | 0x80, 0x00])
 }
 
+/// the varuint width of one small integer, the frame arithmetic the
+/// slot splices ride
+#[must_use]
+fn varint_width(value: u64) -> usize {
+    let mut probe = Vec::new();
+    value.encode_into_buffer(&mut probe);
+    probe.len()
+}
+
 /// the multiformats log wire of the links and entries, in the order the
 /// call carries
 ///
@@ -211,10 +221,11 @@ fn empty_log(site: &Site) -> Log {
 /// index of the call
 #[must_use]
 fn filler_link(index: u64) -> Cid {
-    let mut cid = Cid::default();
-    cid.target_codec = Codec::ProvenanceLogEntry;
-    cid.hash = digest_of(&index.to_le_bytes());
-    cid
+    Builder::new(Codec::Cidv1)
+        .with_target_codec(Codec::ProvenanceLogEntry)
+        .with_hash(&digest_of(&index.to_le_bytes()))
+        .try_build()
+        .expect("the filler link is a valid Cidv1 form")
 }
 
 // ---------------------------------------------------------------------------
@@ -642,6 +653,89 @@ fn pl10_the_entry_decode_requires_the_canonical_reencode() {
     assert!(
         matches!(error, Error::Entry(EntryError::NonCanonicalEncoding)),
         "the entry names the canonical form: {error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PL-20: the vlad-led slot of the entry frame
+// ---------------------------------------------------------------------------
+
+/// the vlad-led slot of the entry frame reports the vlad rejection
+///
+/// The slot of the entry frame branches on the leading codec: the vlad
+/// sigil opens the wire of the genesis vlad, and the version-one lead
+/// opens the wire of the CID the entries above the genesis carry, so
+/// the two leads name disjoint forms and no CID opens with the vlad
+/// sigil. The slot whose lead carries the vlad sigil and whose vlad
+/// wire carries no valid form reports the rejection of the vlad
+/// decode, which the CID fallthrough shadowed: the fallthrough turned
+/// the vlad rejection into the CID rejection of a sigil the CID
+/// version never carries.
+///
+/// # Panics
+///
+/// Panics when the vlad-led slot of the entry frame decodes, or when
+/// the rejection names the CID form.
+#[test]
+fn pl20_the_vlad_led_slot_of_the_entry_frame_reports_the_vlad_rejection() {
+    let site = site_with_one_append();
+    let entry = appended_entry(&site);
+    let wire = entry.encode_canonical();
+    // the slot span: the rule CID the entry carries, between the sigil
+    // and the version frames, ahead of the previous link
+    let carried = entry
+        .vlad_cid()
+        .expect("the appended entry carries the rule CID");
+    let version_width = varint_width(Version::CURRENT.as_u64());
+    let slot_span = (
+        varint_width(u64::from(SIGIL)) + version_width,
+        varint_width(u64::from(SIGIL)) + version_width + carried.encode_into().len(),
+    );
+    // the vlad-led slot: the vlad sigil varuint, and bytes the vlad
+    // wire carries no form of
+    let mut slot = u64::from(Codec::Vlad).encode_into();
+    slot.extend_from_slice(&[0x51, 0x52, 0x53, 0x54]);
+    let spliced = splice(&wire, slot_span, &slot);
+    let Err(error) = <provenance_log::Entry as TryDecodeFrom>::try_decode_from(&spliced) else {
+        panic!("the vlad-led slot of the entry frame decodes");
+    };
+    assert!(
+        matches!(error, Error::Multivlad(_)),
+        "the vlad-led slot names the vlad rejection: {error:?}",
+    );
+}
+
+/// the null vlad of the entry slot rejects as the vlad error
+///
+/// The null VLAD carries a wire form of its own: a slot whose bytes
+/// encode the null sentinel still leads with the vlad codec, so the
+/// slot decode runs the VLAD path, and the structural rules of the
+/// VLAD reject the sentinel as `Error::Multivlad`, never with the CID
+/// error of the slot decode.
+#[test]
+fn pl20_the_null_vlad_of_the_entry_slot_rejects_as_multivlad() {
+    let site = site_with_one_append();
+    let entry = appended_entry(&site);
+    let wire = entry.encode_canonical();
+    // the slot span: the rule CID the entry carries, between the sigil
+    // and the version frames, ahead of the previous link
+    let carried = entry
+        .vlad_cid()
+        .expect("the appended entry carries the rule CID");
+    let version_width = varint_width(Version::CURRENT.as_u64());
+    let slot_span = (
+        varint_width(u64::from(SIGIL)) + version_width,
+        varint_width(u64::from(SIGIL)) + version_width + carried.encode_into().len(),
+    );
+    // the null-vlad slot: the wire bytes of the null sentinel
+    let slot: Vec<u8> = Vec::from(&Vlad::null());
+    let spliced = splice(&wire, slot_span, &slot);
+    let Err(error) = <provenance_log::Entry as TryDecodeFrom>::try_decode_from(&spliced) else {
+        panic!("the null-vlad slot of the entry frame decodes");
+    };
+    assert!(
+        matches!(error, Error::Multivlad(_)),
+        "the null-vlad slot names the vlad rejection: {error:?}",
     );
 }
 
@@ -1463,5 +1557,273 @@ fn mp04_a_combined_signature_over_a_foreign_message_rejects() {
     assert!(
         checker.consumed_snapshot().is_empty(),
         "the failed combined check records no leaf of the run"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// X3: the null vlad of the log identity, and the probes of the audit
+// ---------------------------------------------------------------------------
+
+/// the twin of the next entry whose vlad slot carries the null CID
+///
+/// The build runs once over the standing inputs: the one-time leaves
+/// the twin's proofs spend ride the first positions the log's ledger
+/// seeds, like any next entry of the site spends them.
+#[must_use]
+fn null_slot_twin(
+    log: &Log,
+    committed: &Kvp,
+    inputs: &BuildInputs,
+    signer: &mut Signer,
+) -> provenance_log::Entry {
+    let seqno = next_seqno(log);
+    let (prev, lipmaa) = links_of(log, seqno);
+    let provider = signer.provider(Purpose::EventAuthorization);
+    let entry = EntryBuilder::new()
+        .with_vlad_cid(&Cid::null())
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&[])
+        .try_build(committed, committed, &provider, inputs)
+        .expect("the null-slot twin builds");
+    drop(provider);
+    signer.absorb();
+    entry
+}
+
+/// the append of the null-slot entry onto the log the null vlad names
+/// rejects (X3)
+///
+/// The identity of the appended entry compares against the CID the
+/// rule mints over the log's own vlad: a log whose vlad carries the
+/// null form mints no CID, and no entry identifies it. The plain CID
+/// form of the comparison carries no refusal — the null CID compares
+/// equal to the null CID — so the null-slot entry rode the fast path
+/// of the append, whose chain facts carry no identity of their own,
+/// and the log carried the entry without one identity of its own. The
+/// comparison of the fast path carries the option form, whose absence
+/// no entry CID equals, so the fast path stays closed, and the full
+/// walk of the log carries the identity rejection: no entry of the
+/// log identifies the null vlad, and the append carries the rejection
+/// of the walk.
+///
+/// # Panics
+///
+/// Panics when the append accepts the null identity of the log.
+#[test]
+fn x3_the_append_of_the_null_slot_entry_onto_the_null_vlad_log_rejects() {
+    let mut site = site_with_one_append();
+    let bindings = standing_bindings(&site);
+    let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+    // the twin whose slot carries the null CID: the fields of the next
+    // entry, whose slot names no identifier
+    let twin = null_slot_twin(&site.log, &site.committed, &inputs, &mut site.signer);
+    // the log the null vlad names: the facts of the chain stay, and
+    // the next append rides their fast path
+    site.log.vlad = Vlad::null();
+    let Err(error) = site.log.try_append(&twin) else {
+        panic!("the append of the null slot onto the null vlad log accepts");
+    };
+    let Error::Log(LogError::VerifyFailed { msg, .. }) = &error else {
+        panic!("the append rejects with the walk of the log: {error:?}");
+    };
+    assert!(
+        msg.contains("does not identify the vlad of the log")
+            || msg.contains("does not identify the VLAD of the log"),
+        "the rejection of the walk names the identity of the log: {error:?}",
+    );
+}
+
+/// the commit-plus-octet frame the spliced commit proof carries: the
+/// claim names one octet above the commit, and the octet rides behind
+/// the value
+#[must_use]
+fn commit_tail_frame(commit: &[u8]) -> Vec<u8> {
+    let mut frame =
+        (u64::try_from(commit.len()).expect("the commit length fits a u64") + 1).encode_into();
+    frame.extend_from_slice(commit);
+    frame.push(0x00);
+    frame
+}
+
+/// the genesis identity commit that carries bytes after the commit
+/// rejects at the verify
+///
+/// The commit the genesis entry carries is one combined signature
+/// frame, and the proof the genesis identity binds stops at the frame
+/// the decode consumed: the verify decodes the named proof, rejects
+/// the bytes it carries past the commit, and the walk reports the
+/// rejection on the genesis entry. The splice raises the length claim
+/// of the commit proof by one octet and carries the octet, so the wire
+/// stays self-consistent, the frame decode leaves the octet behind,
+/// and the rejection names the genesis entry.
+///
+/// # Panics
+///
+/// Panics when the spliced wire decodes the commit and the walk
+/// accepts the tail, or when the rejection names another entry.
+#[test]
+fn probe_the_genesis_commit_that_carries_bytes_rejects_at_the_verify() {
+    let identity = merkle_lamport_vlad_key();
+    let container =
+        genesis_lock(&public_bytes(&identity)).expect("the canonical genesis container builds");
+    let (minted, leaf_one) = VladBuilder::default()
+        .with_signing_key(&identity)
+        .with_message(&vlad_message_bytes(&container))
+        .try_build_advance()
+        .expect("the identity commit builds");
+    let log = pl04_genesis_log(&minted, &leaf_one, Vec::from([leaf_one.clone()]));
+    // the commit proof bytes of the genesis entry, and their one
+    // occurrence on the canonical wire
+    let genesis = log
+        .iter()
+        .find(|entry| entry.seqno().as_u64() == 0)
+        .expect("the genesis entry sits in the log");
+    let commit = genesis
+        .proof(&ProofName::vlad())
+        .expect("the genesis entry carries the identity commit proof")
+        .to_vec();
+    let wire = genesis.encode_canonical();
+    let occurrences = wire
+        .windows(commit.len())
+        .filter(|window| *window == commit.as_slice())
+        .count();
+    assert_eq!(occurrences, 1, "the commit rides the wire once");
+    let at = wire
+        .windows(commit.len())
+        .position(|window| window == commit.as_slice())
+        .expect("the commit rides the wire");
+    // the claim frame of the proof value: the varuint directly before
+    // the value names the length the proof carries, whose width the
+    // walk of the widths reads off the claim the wire carries
+    let claim_width = (1..=8usize)
+        .find(|&width| {
+            Varuint::<usize>::try_decode_from(&wire[at - width..]).is_ok_and(|(claim, rest)| {
+                rest.len() == wire.len() - at && claim.to_inner() == commit.len()
+            })
+        })
+        .expect("the proof value carries its length claim");
+    let spliced = splice(
+        &wire,
+        (at - claim_width, at + commit.len()),
+        &commit_tail_frame(&commit),
+    );
+    // the spliced wire decodes: the claim and the value agree, whose
+    // re-encode reproduces the frame, and the address reseals
+    let (entry, rest) = <provenance_log::Entry as TryDecodeFrom>::try_decode_from(&spliced)
+        .expect("the spliced genesis wire decodes");
+    assert!(rest.is_empty(), "the spliced frame reads to the end");
+    let rebuilt = LogBuilder::new()
+        .with_vlad(&minted.vlad)
+        .append_entry(&entry)
+        .try_build()
+        .expect("the log over the spliced genesis builds");
+    let rejected = rebuilt
+        .verify()
+        .next()
+        .expect("the verify walk runs over the genesis entry")
+        .expect_err("the genesis whose commit carries bytes rejects");
+    assert!(
+        matches!(
+            &rejected,
+            Error::Log(LogError::VerifyFailed { seqno: Some(0), .. })
+        ),
+        "the commit tail names the genesis rejection: {rejected:?}",
+    );
+}
+
+/// the log frame that claims an oversized vlad message rejects at the
+/// claim
+///
+/// The message of the vlad frames under one length claim, and the
+/// claim the log frame carries bounds the bytes the decode reads: the
+/// claim above the cap of the message rejects at the claim, before any
+/// byte of the claimed form allocates or decodes. The frame claims the
+/// 100 MiB message the cap stands against, whose claim the rejection
+/// carries back.
+///
+/// # Panics
+///
+/// Panics when the hostile frame decodes, or when the rejection names
+/// another rule than the claimed size.
+#[test]
+fn probe_the_log_frame_that_claims_an_oversized_vlad_message_rejects() {
+    let claim = 104_857_600usize;
+    // the hostile log wire: the sigil, the version, and the vlad whose
+    // message claim exceeds the cap, over the null links of the frame
+    let mut wire = Vec::new();
+    u64::from(SIGIL).encode_into_buffer(&mut wire);
+    Version::CURRENT.as_u64().encode_into_buffer(&mut wire);
+    wire.extend(u64::from(Codec::Vlad).encode_into());
+    (claim as u64).encode_into_buffer(&mut wire);
+    Cid::null().encode_into_buffer(&mut wire);
+    Cid::null().encode_into_buffer(&mut wire);
+    0u64.encode_into_buffer(&mut wire);
+    let Err(error) = <Log as TryDecodeFrom>::try_decode_from(&wire) else {
+        panic!("the log frame that claims the oversized message decodes");
+    };
+    let Error::Multivlad(multi_vlad::Error::Multiutil(multi_util::Error::InputTooLarge {
+        claimed,
+        max,
+    })) = &error
+    else {
+        panic!("the oversized claim names the claim rejection: {error:?}");
+    };
+    assert_eq!(*claimed, claim, "the rejection names the claim");
+    assert!(*max < claim, "the cap stands under the claim");
+}
+
+/// the wrong-codec CID of the verify walk rejects
+///
+/// The CID the entries above the genesis carry names the vlad of the
+/// log under the digest row the rule pins: the version one and the
+/// vlad target codec ride every slot CID, and the digest rides the
+/// blake3 row of the default build, so a CID whose digest names
+/// another row rejects at the identity check the verify walk runs
+/// ahead of every entry. The twin carries the vlad sigil and the
+/// sha3-512 digest: the walk names the digest row, whatever the
+/// digest codec the build pins.
+///
+/// # Panics
+///
+/// Panics when the wrong codec passes the identity of the walk.
+#[test]
+fn probe_the_wrong_codec_cid_rejects_at_the_verify_walk() {
+    let mut site = site_with_one_append();
+    let bindings = standing_bindings(&site);
+    let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    // the twin CID: the version one and the vlad target codec, whose
+    // digest names the sha3-512 row the rule keeps outside
+    let mut hasher =
+        multi_hash::Builder::new(Codec::Sha3512).expect("the sha3-512 digest row serves");
+    hasher.update([0x5au8; 64]);
+    let digest = hasher.try_build().expect("the sha3-512 digest builds");
+    let wrong = Builder::new(Codec::Cidv1)
+        .with_target_codec(Codec::Vlad)
+        .with_hash(&digest)
+        .try_build()
+        .expect("the twin cid builds");
+    let committed = site.committed.clone();
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    let twin = EntryBuilder::new()
+        .with_vlad_cid(&wrong)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(&[])
+        .try_build(&committed, &committed, &provider, &inputs)
+        .expect("the wrong-slot twin builds");
+    drop(provider);
+    site.signer.absorb();
+    let rejected = site
+        .log
+        .try_append(&twin)
+        .expect_err("the wrong codec rejects at the walk");
+    assert!(
+        matches!(rejected, Error::Log(LogError::VladCidCodec(_))),
+        "the wrong codec names the digest row: {rejected:?}",
     );
 }

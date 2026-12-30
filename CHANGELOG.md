@@ -5,6 +5,58 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.0.0] - 2026-12-30
+
+The audit-fix release. provenance-log moves to the new family majors —
+multi-cid 0.9.0 (CID-07/CID-08), multi-key 7.0.0, multi-sig 6.0.0, and
+multi-vlad 0.13.0 — and corrects the audit findings PL-20 through
+PL-24 together with X3. The wire stays at version 9: a 12.0.0 reader
+decodes the logs an 11.0.0 writer mints, and the pinned KAT vectors
+are byte-identical.
+
+### Security
+
+- **PL-20.** The slot of an entry decodes by its leading codec: a
+  `Codec::Vlad` lead takes the VLAD path and reports the VLAD
+  rejection (`Error::Multivlad`), every other lead takes the CID
+  path, and the accepted set does not change because a CID cannot
+  start with the VLAD sigil. The old fallthrough masked the VLAD
+  rejection of a VLAD-led slot as `MultiCid(Multihash(UnsupportedHash))`,
+  and the entry-slot decode of the null sentinel rejects the same way.
+- **PL-21.** The expected VLAD-CID of the verify walk and of
+  `validate_fork_candidate` carries the `Option` form, and the private
+  `log_vlad_cid_or_null` is gone: the six callers read
+  `log_vlad_cid(..).ok()`. The `None` side never equals an entry CID.
+- **X3.** The append fast path runs only when the expected slot is
+  `Some` and matches: a null VLAD of the log closes the fast path and
+  the full walk rejects the entry. The old code appended onto a
+  null-VLAD log.
+- **PL-22.** The readable proofs map holds one entry per name: a
+  repeated proof name rejects with `EntryError::DuplicateProof`, the
+  visitor stops at `MAX_PROOFS_PER_ENTRY`, every entry field and log
+  field rejects a second occurrence with `duplicate_field`, and that
+  closes the repeated-`proofs`-key route around the map guard. The
+  tests decode from the string form, whose duplicates stay pairs.
+- **PL-23.** `EntryError::InvalidVersion` and
+  `LogError::InvalidVersion` carry the rejected version as `u64`, and
+  the six cast sites drop their `as usize` truncation.
+- **PL-24.** The probes pin the bytes after the genesis commit, the
+  oversized VLAD message of a log frame (rejected as `InputTooLarge`
+  before any allocation), and the wrong-codec CID of the verify walk.
+  Probes 2 and 3 redden with their gate removed in a scratch copy, and
+  probe 1 records the three-layer defense (trailing-byte rejection,
+  transcript binding, commit-tail gate) its gate sits over.
+- The shared changes land with the release: X4 (the pinned msrv and
+  fuzz toolchains), XC-16 (the licenses gate with BSD-2-Clause and
+  Unlicense), XC-11 (the CI trust model), XC-13 (the supported table
+  names 12.0.x), and the postcard dev-dependency's default-feature
+  chain gone from the lock (heapless 0.9.4 rides only the
+  elliptic-curve-tools path).
+
+provenance-log 12.0.0 is source-incompatible with 11.0.0 through the
+family pin raise and the `InvalidVersion` payloads: update multi-cid,
+multi-key, multi-sig, multi-vlad, and provenance-log together.
+
 ## [11.0.0] - 2026-12-28
 
 The compact VLAD release. The VLAD is a multi-vlad 0.12 compact

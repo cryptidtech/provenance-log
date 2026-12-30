@@ -33,7 +33,6 @@ use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, Visitor},
 };
-use std::collections::BTreeMap;
 
 /// the value of one readable value
 ///
@@ -72,7 +71,7 @@ fn op_from_readable<E: Error>(op: super::readable::ReadableOp) -> Result<Op, E> 
 
 /// the proof names and bytes of one readable proofs map
 ///
-/// Every key is one validated proof-name form, the op and binding
+/// Every name is one validated proof-name form, the op and binding
 /// indexes of every name range over the entry, and every byte string
 /// decodes under the cap of the proof size.
 ///
@@ -80,12 +79,12 @@ fn op_from_readable<E: Error>(op: super::readable::ReadableOp) -> Result<Op, E> 
 ///
 /// Reports the serde error of every proof rule of the entry wire.
 fn proofs_from_readable<E: Error>(
-    proofs: BTreeMap<String, String>,
+    proofs: ReadableProofs,
     num_ops: usize,
     num_locks: usize,
 ) -> Result<Vec<(ProofName, Vec<u8>)>, E> {
-    let mut named = Vec::with_capacity(proofs.len());
-    for (name, encoded) in proofs {
+    let mut named = Vec::with_capacity(proofs.0.len());
+    for (name, encoded) in proofs.0 {
         // every name is one validated proof-name form
         let name = ProofName::parse(name.as_str()).map_err(|_| E::custom("invalid proof name"))?;
         // the op index and the added binding index name the entry, so
@@ -132,15 +131,15 @@ fn entry_from_readable<E: Error>(
     seqno: u64,
     ops: Vec<Op>,
     locks: Vec<LockBinding>,
-    proofs: BTreeMap<String, String>,
+    proofs: ReadableProofs,
 ) -> Result<Entry, E> {
     let version = Version::new(version);
     if !version.is_supported() {
         return Err(E::custom("the entry version is not the current version"));
     }
-    if proofs.len() > MAX_PROOFS_PER_ENTRY {
+    if proofs.0.len() > MAX_PROOFS_PER_ENTRY {
         return Err(E::custom(EntryError::TooManyProofs(
-            proofs.len(),
+            proofs.0.len(),
             MAX_PROOFS_PER_ENTRY,
         )));
     }
@@ -415,6 +414,60 @@ enum EntryField {
     Proofs,
 }
 
+/// the readable proofs map, which keeps the pairs of the input
+///
+/// The plain map decode folds the pairs of the readable object into one
+/// map entry per name, whose repeat the object carries silently, and
+/// the plain map names no cap over the count of the pairs it decodes.
+/// The collector keeps every pair the object carries, whose repeated
+/// name rejects, and whose count stops at the cap of the proofs of one
+/// entry.
+#[derive(Debug, Default)]
+struct ReadableProofs(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for ReadableProofs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ProofsVisitor;
+
+        impl<'de> Visitor<'de> for ProofsVisitor {
+            type Value = ReadableProofs;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a map of proof names and proofs")
+            }
+
+            fn visit_map<V>(self, mut map: V) -> Result<ReadableProofs, V::Error>
+            where
+                V: MapAccess<'de>,
+            {
+                let mut proofs = Vec::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    // the names carry one occurrence each: the repeated
+                    // name rejects
+                    if proofs.iter().any(|(seen, _)| *seen == name) {
+                        return Err(Error::custom(EntryError::DuplicateProof));
+                    }
+                    // the pairs stop at the cap of the proofs of one
+                    // entry: the count above the cap rejects
+                    if proofs.len() >= MAX_PROOFS_PER_ENTRY {
+                        return Err(Error::custom(EntryError::TooManyProofs(
+                            proofs.len() + 1,
+                            MAX_PROOFS_PER_ENTRY,
+                        )));
+                    }
+                    let proof = map.next_value::<String>()?;
+                    proofs.push((name, proof));
+                }
+                Ok(ReadableProofs(proofs))
+            }
+        }
+        deserializer.deserialize_map(ProofsVisitor)
+    }
+}
+
 /// the map visitor of the readable entry
 struct EntryVisitor;
 
@@ -429,6 +482,8 @@ impl<'de> Visitor<'de> for EntryVisitor {
     where
         V: MapAccess<'de>,
     {
+        // the fields carry one occurrence each: the repeated field of
+        // the readable entry rejects
         let mut version: Option<u64> = None;
         let mut vlad: Option<Vlad> = None;
         let mut vlad_cid: Option<Cid> = None;
@@ -437,34 +492,61 @@ impl<'de> Visitor<'de> for EntryVisitor {
         let mut seqno: Option<u64> = None;
         let mut ops: Option<Vec<Op>> = None;
         let mut locks: Option<Vec<LockBinding>> = None;
-        let mut proofs: Option<BTreeMap<String, String>> = None;
+        let mut proofs: Option<ReadableProofs> = None;
         while let Some(key) = map.next_key()? {
             match key {
                 EntryField::Version => {
+                    if version.is_some() {
+                        return Err(Error::duplicate_field("version"));
+                    }
                     version = Some(map.next_value()?);
                 }
                 EntryField::Vlad => {
+                    if vlad.is_some() {
+                        return Err(Error::duplicate_field("vlad"));
+                    }
                     vlad = Some(map.next_value()?);
                 }
                 EntryField::VladCid => {
+                    if vlad_cid.is_some() {
+                        return Err(Error::duplicate_field("vlad_cid"));
+                    }
                     vlad_cid = Some(map.next_value()?);
                 }
                 EntryField::Prev => {
+                    if prev.is_some() {
+                        return Err(Error::duplicate_field("prev"));
+                    }
                     prev = Some(map.next_value()?);
                 }
                 EntryField::Lipmaa => {
+                    if lipmaa.is_some() {
+                        return Err(Error::duplicate_field("lipmaa"));
+                    }
                     lipmaa = Some(map.next_value()?);
                 }
                 EntryField::Seqno => {
+                    if seqno.is_some() {
+                        return Err(Error::duplicate_field("seqno"));
+                    }
                     seqno = Some(map.next_value()?);
                 }
                 EntryField::Ops => {
+                    if ops.is_some() {
+                        return Err(Error::duplicate_field("ops"));
+                    }
                     ops = Some(map.next_value()?);
                 }
                 EntryField::Locks => {
+                    if locks.is_some() {
+                        return Err(Error::duplicate_field("locks"));
+                    }
                     locks = Some(map.next_value()?);
                 }
                 EntryField::Proofs => {
+                    if proofs.is_some() {
+                        return Err(Error::duplicate_field("proofs"));
+                    }
                     proofs = Some(map.next_value()?);
                 }
             }
@@ -564,23 +646,40 @@ impl<'de> Visitor<'de> for LogVisitor {
         let mut vlad: Option<Vlad> = None;
         let mut foot: Option<Cid> = None;
         let mut head: Option<Cid> = None;
-        let mut records: Vec<(Cid, Entry)> = Vec::new();
+        let mut records: Option<Vec<(Cid, Entry)>> = None;
+        // the fields carry one occurrence each: the repeated field of
+        // the readable log rejects
         while let Some(key) = map.next_key()? {
             match key {
                 LogField::Version => {
+                    if version.is_some() {
+                        return Err(Error::duplicate_field("version"));
+                    }
                     version = Some(map.next_value()?);
                 }
                 LogField::Vlad => {
+                    if vlad.is_some() {
+                        return Err(Error::duplicate_field("vlad"));
+                    }
                     vlad = Some(map.next_value()?);
                 }
                 LogField::Foot => {
+                    if foot.is_some() {
+                        return Err(Error::duplicate_field("foot"));
+                    }
                     foot = Some(map.next_value()?);
                 }
                 LogField::Head => {
+                    if head.is_some() {
+                        return Err(Error::duplicate_field("head"));
+                    }
                     head = Some(map.next_value()?);
                 }
                 LogField::Entries => {
-                    records = map.next_value()?;
+                    if records.is_some() {
+                        return Err(Error::duplicate_field("entries"));
+                    }
+                    records = Some(map.next_value()?);
                 }
             }
         }
@@ -595,6 +694,7 @@ impl<'de> Visitor<'de> for LogVisitor {
         if vlad.is_null() {
             return Err(Error::custom("the log carries the null vlad"));
         }
+        let records = records.unwrap_or_default();
         if records.len() > crate::limits::MAX_ENTRIES_PER_LOG {
             return Err(Error::custom(
                 "the log carries entries above the cap of the entry count",

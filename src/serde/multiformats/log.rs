@@ -63,7 +63,7 @@ pub fn parse(bytes: &[u8]) -> Result<(crate::log::Log, &[u8]), crate::Error> {
     let (version, ptr) = Varuint::<u64>::try_decode_from(ptr)?;
     let version = Version::new(version.to_inner());
     if !version.is_supported() {
-        return Err(LogError::InvalidVersion(version.as_u64() as usize).into());
+        return Err(LogError::InvalidVersion(version.as_u64()).into());
     }
     // decode the vlad, which the log rules hold to a real identifier
     let (vlad, ptr) = Vlad::try_decode_from(ptr)?;

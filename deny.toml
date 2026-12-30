@@ -1,15 +1,38 @@
-# cargo-deny configuration for the advisory, ban, and source gates that
-# .github/workflows/audit.yml runs (`cargo deny check advisories bans
-# sources`).
+# cargo-deny configuration for the advisory, ban, license, and source
+# gates that .github/workflows/audit.yml runs (`cargo deny check
+# advisories bans licenses sources`).
 #
-# Supply-chain policy: no advisory, no yanked crate, and no unknown
-# source is allowed. Keep the ignore list empty and pin a fix before a
-# release.
+# Supply-chain note: the lock is committed, so the advisories the gate
+# reports are the advisories of the versions the release actually builds
+# against. The postcard dev-dependency sets `default-features = false`
+# (only `alloc`), so its `heapless-cas` default-feature chain (the
+# unmaintained atomic-polyfill and the unsound heapless 0.7.17) left the
+# root lock, and heapless 0.9.4 remains only through the
+# elliptic-curve-tools rider. No advisory and no yank is allowed; keep
+# this list empty and pin fixes before release.
 
 [advisories]
 version = 2
 yanked = "deny"
 ignore = []
+
+[licenses]
+version = 2
+# The family is MIT/Apache-2.0; the transitive set stays permissive. The
+# BSD-2-Clause entry covers `arrayref` through the bls12_381_plus and
+# blstrs_plus chains, and the Unlicense entry covers the fn-dsa crates.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+  "CDLA-Permissive-2.0",
+]
 
 [bans]
 # Duplicated transitive versions stay a warning: the dev-dependency

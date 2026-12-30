@@ -341,8 +341,9 @@ struct VerifyIter<'a, F> {
     /// entry, which the runs of the next entry read
     governing: Vec<LockBinding>,
     /// the CID of the log VLAD every entry of the pass identifies, in
-    /// the rule form the entry-address digest mints
-    vlad_cid: Cid,
+    /// the rule form the entry-address digest mints. The null VLAD of
+    /// the log carries no CID, whose absence no entry CID equals
+    vlad_cid: Option<Cid>,
     /// the committed record the appended entry seeds from in addition
     committed_seed: Option<OneTimePairs>,
     /// the position of the appended entry in the pass
@@ -418,9 +419,10 @@ impl<'a, F: ProviderFactory> VerifyIter<'a, F> {
     ) -> Result<ReportedEntry, crate::Error> {
         // the log identity: every entry of the pass identifies the
         // log's own VLAD, so the entry's slot carries the CID the rule
-        // form mints over the VLAD
+        // form mints over the VLAD, and the absence the null VLAD of
+        // the log leaves names no entry identity
         let carried = crate::entry::check_entry_vlad_cid(entry)?;
-        if carried != self.vlad_cid {
+        if Some(carried) != self.vlad_cid {
             return Err(LogError::VerifyFailed {
                 msg: "the entry does not identify the VLAD of the log".to_string(),
                 seqno: Some(entry.seqno().as_u64()),
@@ -1704,15 +1706,17 @@ struct ForkRun {
 /// candidate.
 fn validate_fork_candidate<F: ProviderFactory>(
     entry: &Entry,
-    vlad_cid: &Cid,
+    vlad_cid: Option<&Cid>,
     fork: &ForkState,
     entries: &[(Cid, &Entry)],
     factory: F,
 ) -> Result<ForkRun, crate::Error> {
     // the log identity: the candidate identifies the log's own VLAD, so
-    // the entry's slot carries the CID the rule form mints over the VLAD
+    // the entry's slot carries the CID the rule form mints over the VLAD,
+    // and the absence the null VLAD of the log leaves names no entry
+    // identity
     let carried = crate::entry::check_entry_vlad_cid(entry)?;
-    if carried != *vlad_cid {
+    if Some(&carried) != vlad_cid {
         return Err(LogError::VerifyFailed {
             msg: "the entry does not identify the VLAD of the log".to_string(),
             seqno: Some(entry.seqno().as_u64()),
@@ -1920,7 +1924,7 @@ fn record_contests(log: &Log) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
 /// append's resubmission instead.
 fn map_contested_pairs(log: &Log, entries: &[(Cid, &Entry)]) -> BTreeMap<u64, Vec<(Vec<u8>, u64)>> {
     let mut contested = BTreeMap::new();
-    let vlad_cid = crate::entry::log_vlad_cid_or_null(&log.vlad);
+    let vlad_cid = crate::entry::log_vlad_cid(&log.vlad).ok();
     // the duplicated positions of the seqno-ascending list are
     // adjacent, so one scan groups them
     let mut start = 0;
@@ -1937,9 +1941,13 @@ fn map_contested_pairs(log: &Log, entries: &[(Cid, &Entry)]) -> BTreeMap<u64, Ve
             // state the position's predecessor leaves
             let mut sets: Vec<OneTimePairs> = Vec::new();
             for (_, duplicate) in &entries[start..end] {
-                if let Ok(run) =
-                    validate_fork_candidate(duplicate, &vlad_cid, &fork, entries, PlogProviders)
-                {
+                if let Ok(run) = validate_fork_candidate(
+                    duplicate,
+                    vlad_cid.as_ref(),
+                    &fork,
+                    entries,
+                    PlogProviders,
+                ) {
                     sets.push(run.reported.consumed);
                 }
             }
@@ -2021,7 +2029,7 @@ fn build_pass<'a, F: ProviderFactory>(
         previous_link: Cid::null(),
         state: Kvp::new(),
         governing: Vec::new(),
-        vlad_cid: crate::entry::log_vlad_cid_or_null(&log.vlad),
+        vlad_cid: crate::entry::log_vlad_cid(&log.vlad).ok(),
         committed_seed: committed_seed.cloned(),
         appended,
         record: Arc::new(OneTimePairs::new()),
@@ -2282,7 +2290,7 @@ impl Log {
         }
         // the log plays only its own current entry version
         if entry.version() != Version::CURRENT {
-            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+            return Err(EntryError::InvalidVersion(entry.version().as_u64()).into());
         }
         // the link the entry carries its content address at: a link the
         // map already carries re-appends the same entry, and the anchor
@@ -2302,13 +2310,17 @@ impl Log {
                 // the log identity of the quick check: the entry's slot
                 // carries the CID the rule form mints over the log's own
                 // VLAD, and an entry whose slot carries none rejects
-                // closed at the full path
-                let expected = crate::entry::log_vlad_cid_or_null(&self.vlad);
+                // closed at the full path. The null VLAD of the log
+                // carries no CID, so the quick check of the identity
+                // closes, and the full path rejects the entry
+                let expected = crate::entry::log_vlad_cid(&self.vlad).ok();
                 chain.previous_link == self.head
                     && chain.links.len() == self.entries.len()
                     && chain.previous + 1 == entry.seqno().as_u64()
                     && &chain.previous_link == entry.prev()
-                    && entry.vlad_cid().is_ok_and(|carried| carried == expected)
+                    && expected.is_some_and(|expected| {
+                        entry.vlad_cid().is_ok_and(|carried| carried == expected)
+                    })
                     && committed_seed.contested().next().is_none()
             }
             None => false,
@@ -2385,7 +2397,7 @@ impl Log {
         // the log plays only its own current entry version, which the
         // append checks ahead of the chain rules
         if entry.version() != Version::CURRENT {
-            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+            return Err(EntryError::InvalidVersion(entry.version().as_u64()).into());
         }
         // the lipmaa rules of the chain: the seqno and the previous link
         // are the facts the verified chain carried, and the lipmaa rules
@@ -2511,7 +2523,7 @@ impl Log {
         // the state, the frozen leaves, and the chain fields before the
         // contested position
         let fork = fork_state(self, position, &factory)?;
-        let vlad_cid = crate::entry::log_vlad_cid_or_null(&self.vlad);
+        let vlad_cid = crate::entry::log_vlad_cid(&self.vlad).ok();
         let entries = pass_entries(self);
         // the frozen leaves: the site's committed record, the leaves
         // the replay before the position holds, and the one-time leaves
@@ -2524,7 +2536,7 @@ impl Log {
                 continue;
             }
             if let Ok(run) =
-                validate_fork_candidate(duplicate, &vlad_cid, &fork, &entries, &factory)
+                validate_fork_candidate(duplicate, vlad_cid.as_ref(), &fork, &entries, &factory)
             {
                 frozen.merge(&run.reported.consumed);
             }
@@ -2534,7 +2546,7 @@ impl Log {
         // holds the entry to
         let mut fork = fork;
         fork.seed = Arc::new(frozen);
-        let run = validate_fork_candidate(entry, &vlad_cid, &fork, &entries, &factory)?;
+        let run = validate_fork_candidate(entry, vlad_cid.as_ref(), &fork, &entries, &factory)?;
         if !is_recovery_resubmission(&fork, &run) {
             return Err(LogError::Contested {
                 position,
@@ -2658,7 +2670,7 @@ impl Log {
         // the state, the record, and the chain fields the fork position
         // fixes
         let fork = fork_state(self, first.seqno().as_u64(), &factory)?;
-        let vlad_cid = crate::entry::log_vlad_cid_or_null(&self.vlad);
+        let vlad_cid = crate::entry::log_vlad_cid(&self.vlad).ok();
         let entries = pass_entries(self);
 
         // the structural rules of the chain, which the pass enforces and
@@ -2690,7 +2702,7 @@ impl Log {
             .get(fork.position)
             .filter(|(_, own)| own.seqno().as_u64() == first.seqno().as_u64())
             .and_then(|(_, own)| {
-                validate_fork_candidate(own, &vlad_cid, &fork, &entries, &factory).ok()
+                validate_fork_candidate(own, vlad_cid.as_ref(), &fork, &entries, &factory).ok()
             })
             .map(|run| run.reported.consumed);
 
@@ -2710,9 +2722,13 @@ impl Log {
         // provider, and each with the overlay seed of the fork position
         let mut verified: Vec<(usize, ForkRun)> = Vec::new();
         for (index, candidate) in candidates.iter().enumerate() {
-            if let Ok(run) =
-                validate_fork_candidate(candidate, &vlad_cid, &fork_candidates, &entries, &factory)
-            {
+            if let Ok(run) = validate_fork_candidate(
+                candidate,
+                vlad_cid.as_ref(),
+                &fork_candidates,
+                &entries,
+                &factory,
+            ) {
                 verified.push((index, run));
             }
         }
@@ -2829,7 +2845,7 @@ impl Log {
     ) -> Result<bool, crate::Error> {
         // the log plays only its own current entry version
         if entry.version() != Version::CURRENT {
-            return Err(EntryError::InvalidVersion(entry.version().as_u64() as usize).into());
+            return Err(EntryError::InvalidVersion(entry.version().as_u64()).into());
         }
         // the replace works at each sequence number after the genesis
         // entry, which no competitor trades away
@@ -2854,7 +2870,7 @@ impl Log {
         let seqno = entry.seqno().as_u64();
         let decision = {
             let fork = fork_state(self, seqno, &factory)?;
-            let vlad_cid = crate::entry::log_vlad_cid_or_null(&self.vlad);
+            let vlad_cid = crate::entry::log_vlad_cid(&self.vlad).ok();
             let entries = pass_entries(self);
             // the position names an entry of the log, or nothing takes
             // its place
@@ -2864,7 +2880,8 @@ impl Log {
             };
             // the log's own entry carries the same rules, and its
             // replay failure is the replay failure of the log itself
-            let own = validate_fork_candidate(own_entry, &vlad_cid, &fork, &entries, &factory)?;
+            let own =
+                validate_fork_candidate(own_entry, vlad_cid.as_ref(), &fork, &entries, &factory)?;
             // the competitor's seed: the replay record the position
             // leaves over the site's committed record, and the
             // incumbent's own consumed pairs leave it, for a pair a
@@ -2877,7 +2894,7 @@ impl Log {
             fork_competitor.seed = Arc::new(overlay);
             let competitor = match validate_fork_candidate(
                 entry,
-                &vlad_cid,
+                vlad_cid.as_ref(),
                 &fork_competitor,
                 &entries,
                 &factory,

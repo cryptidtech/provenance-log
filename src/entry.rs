@@ -365,7 +365,9 @@ pub fn canonical_address(canonical: &[u8]) -> Result<Cid, Error> {
 /// default build and the SHA2-512 digest under the `fips` build, in one
 /// CIDv1 whose target codec is the VLAD sigil. The genesis entry mints
 /// its VLAD CID under this rule, and the log compares every entry's
-/// carried slot value against it.
+/// carried slot value against it. The null VLAD names no CID, and the
+/// comparison carries the option form, whose absence no entry CID
+/// equals.
 ///
 /// # Errors
 ///
@@ -381,18 +383,6 @@ pub(crate) fn log_vlad_cid(vlad: &Vlad) -> Result<Cid, Error> {
     {
         vlad.cid(Codec::Blake3).map_err(Error::from)
     }
-}
-
-/// the VLAD CID the log's own VLAD carries, in the closed form of a null
-/// identity
-///
-/// A non-null VLAD always mints its CID under the rule, and a null VLAD
-/// names no CID: the log builds store the null CID in its place, whose
-/// comparison no entry of a validation passes, so a log that carries the
-/// null VLAD rejects closed at its first validation.
-#[must_use]
-pub(crate) fn log_vlad_cid_or_null(vlad: &Vlad) -> Cid {
-    log_vlad_cid(vlad).unwrap_or_else(|_| Cid::null())
 }
 
 /// the digest codec the rule pins
@@ -429,7 +419,7 @@ pub(crate) fn rule_digest_codec() -> Codec {
 pub(crate) fn check_entry_vlad_cid(entry: &Entry) -> Result<Cid, Error> {
     let carried = entry.vlad_cid()?;
     let rule = rule_digest_codec();
-    let carried_codec = CodecInfo::codec(&carried.hash);
+    let carried_codec = CodecInfo::codec(carried.hash());
     if carried_codec != rule {
         return Err(crate::error::LogError::VladCidCodec(carried_codec).into());
     }
@@ -455,11 +445,11 @@ pub(crate) fn check_link(cid: &Cid) -> Result<(), EntryError> {
     if cid.codec() != Codec::Cidv1 {
         return Err(EntryError::InvalidLinkVersion(cid.codec()));
     }
-    if cid.target_codec != Codec::ProvenanceLogEntry {
-        return Err(EntryError::InvalidLinkTargetCodec(cid.target_codec));
+    if cid.target_codec() != Codec::ProvenanceLogEntry {
+        return Err(EntryError::InvalidLinkTargetCodec(cid.target_codec()));
     }
-    if cid.hash.as_ref().len() != ENTRY_ADDRESS_DIGEST_LEN {
-        return Err(EntryError::InvalidLinkDigest(cid.hash.as_ref().len()));
+    if cid.hash().as_ref().len() != ENTRY_ADDRESS_DIGEST_LEN {
+        return Err(EntryError::InvalidLinkDigest(cid.hash().as_ref().len()));
     }
     Ok(())
 }
@@ -900,7 +890,7 @@ impl Builder {
         // resolve the staged body fields
         let version = self.version.unwrap_or(Version::CURRENT);
         if !version.is_supported() {
-            return Err(EntryError::InvalidVersion(version.as_u64() as usize).into());
+            return Err(EntryError::InvalidVersion(version.as_u64()).into());
         }
         let vlad = self.vlad.ok_or(EntryError::MissingVlad)?;
         let seqno = self.seqno.unwrap_or(SeqNo::FIRST);
@@ -1831,8 +1821,8 @@ mod tests {
         // the address targets the provenance-log-entry codec, whose
         // multihash carries the 64-octet digest
         assert_eq!(address.codec(), Codec::Cidv1);
-        assert_eq!(address.target_codec, Codec::ProvenanceLogEntry);
-        assert_eq!(address.hash.as_ref().len(), ENTRY_ADDRESS_DIGEST_LEN);
+        assert_eq!(address.target_codec(), Codec::ProvenanceLogEntry);
+        assert_eq!(address.hash().as_ref().len(), ENTRY_ADDRESS_DIGEST_LEN);
     }
 
     /// every entry link is the null CID or one address-form CID, and

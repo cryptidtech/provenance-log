@@ -31,12 +31,22 @@ historical entries.
   of the genesis ceremony alone, the genesis entry's slot carries the
   full VLAD, and every later entry's slot carries the CID of the log
   VLAD under the entry-address digest rule.
+- Fail-closed slot decode: the VLAD-CID slot decode reads its leading
+  codec — a `Codec::Vlad` lead decodes the VLAD path and reports the
+  VLAD rejection on failure, and every other lead decodes the CID
+  path — so a corrupted genesis slot no longer falls back to the CID
+  path, and the accepted set does not change.
+- Duplicate-proof rejection: the readable decode rejects a repeated
+  proof name with `EntryError::DuplicateProof` and a repeated entry
+  or log field, and the version rejections
+  (`EntryError::InvalidVersion`, `LogError::InvalidVersion`) carry
+  the rejected version as `u64`.
 
 ## Install
 
 ```toml
 [dependencies]
-provenance-log = "6.0"
+provenance-log = "12"
 ```
 
 MSRV: Rust 1.99.
