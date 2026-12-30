@@ -648,6 +648,55 @@ fn pl10_the_entry_decode_requires_the_canonical_reencode() {
 }
 
 // ---------------------------------------------------------------------------
+// PL-20: the vlad-led slot of the entry frame
+// ---------------------------------------------------------------------------
+
+/// the vlad-led slot of the entry frame reports the vlad rejection
+///
+/// The slot of the entry frame branches on the leading codec: the vlad
+/// sigil opens the wire of the genesis vlad, and the version-one lead
+/// opens the wire of the CID the entries above the genesis carry, so
+/// the two leads name disjoint forms and no CID opens with the vlad
+/// sigil. The slot whose lead carries the vlad sigil and whose vlad
+/// wire carries no valid form reports the rejection of the vlad
+/// decode, which the CID fallthrough shadowed: the fallthrough turned
+/// the vlad rejection into the CID rejection of a sigil the CID
+/// version never carries.
+///
+/// # Panics
+///
+/// Panics when the vlad-led slot of the entry frame decodes, or when
+/// the rejection names the CID form.
+#[test]
+fn pl20_the_vlad_led_slot_of_the_entry_frame_reports_the_vlad_rejection() {
+    let site = site_with_one_append();
+    let entry = appended_entry(&site);
+    let wire = entry.encode_canonical();
+    // the slot span: the rule CID the entry carries, between the sigil
+    // and the version frames, ahead of the previous link
+    let carried = entry
+        .vlad_cid()
+        .expect("the appended entry carries the rule CID");
+    let version_width = varint_width(Version::CURRENT.as_u64());
+    let slot_span = (
+        varint_width(u64::from(SIGIL)) + version_width,
+        varint_width(u64::from(SIGIL)) + version_width + carried.encode_into().len(),
+    );
+    // the vlad-led slot: the vlad sigil varuint, and bytes the vlad
+    // wire carries no form of
+    let mut slot = u64::from(Codec::Vlad).encode_into();
+    slot.extend_from_slice(&[0x51, 0x52, 0x53, 0x54]);
+    let spliced = splice(&wire, slot_span, &slot);
+    let Err(error) = <provenance_log::Entry as TryDecodeFrom>::try_decode_from(&spliced) else {
+        panic!("the vlad-led slot of the entry frame decodes");
+    };
+    assert!(
+        matches!(error, Error::Multivlad(_)),
+        "the vlad-led slot names the vlad rejection: {error:?}",
+    );
+}
+
+// ---------------------------------------------------------------------------
 // PL-17: the entry-count cap at the append
 // ---------------------------------------------------------------------------
 
