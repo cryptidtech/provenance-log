@@ -30,9 +30,9 @@ reports the rejection of the VLAD decode, and the null sentinel of
 the slot rejects as `Error::Multivlad`; the null VLAD of a log
 closes the append fast path, and the full walk holds every entry to
 the identity the store keeps; a repeated proof name and a repeated
-readable field reject the decode. The
+readable field reject the decode.
 
-genesis lock mints over the one-time merkle `Lamport²` keys of the
+The genesis lock mints over the one-time merkle `Lamport²` keys of the
 `BLAKE3-512` family at depth one, the recovery path runs the
 threshold lock, and a rotation publishes a fresh `/keys/recovery` key
 and a fresh `/keys/primary` key, whose possession the entry proves.
