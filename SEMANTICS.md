@@ -80,14 +80,31 @@ The slot an entry carries marks its place on the log line:
   rides the build's digest codec, the 64-octet `BLAKE3-512` output in
   the default build and the `SHA2-512` digest under `fips`.
 
+The slot decode reads the leading codec of the slot frame and
+branches on it: a `Codec::Vlad` lead decodes through the VLAD path —
+the full-VLAD form the genesis slot carries — and reports the VLAD
+decode rejection on failure, and every other lead decodes through the
+CID path and reports the CID decode rejection on failure. The
+accepted set does not change, because a CID cannot start with the
+VLAD sigil: the slot decode no longer falls back from the VLAD path
+to the CID path and drops the VLAD rejection it saw, so a corrupted
+genesis slot reports the VLAD rejection.
+
 The resolve recomputes the rule CID of the log VLAD for every later
 entry and rejects a mismatch with the structured
 `LogError::VladCidCodec`, so a later entry whose slot names another
 identifying form, or whose digest codec is not the rule codec, never
-joins. The `/vlad` reference of a run resolves to the rule CID bytes
-the later slot carries, and the readable serde form carries the
-`vlad` field at the genesis entry and the `vlad_cid` field at every
-later entry.
+joins. The verify walk and the fork candidate validation carry the
+expected CID of the log VLAD in the `Option` form of `log_vlad_cid`:
+the null VLAD names no CID and its expectation is `None`, and a
+`None` expectation never equals an entry CID, so the append fast path
+does not run for a null VLAD and the full path rejects the entry. A
+log whose store holds the null VLAD rejects closed at its first
+validation, and no later entry joins it, and the readable log decode
+rejects the null VLAD with `LogError::MissingVlad`. The `/vlad`
+reference of a run resolves to the rule CID bytes the later slot
+carries, and the readable serde form carries the `vlad` field at the
+genesis entry and the `vlad_cid` field at every later entry.
 
 ## Where the log reads the rules
 
