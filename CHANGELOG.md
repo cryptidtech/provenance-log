@@ -45,6 +45,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   suite in registry row order. Like the sntrup rows they carry no proof
   system and fail closed (`CAP_UNSET`). `SCHEME_SUITES` grows from 58 to
   61 rows.
+- **`entry::vlad_cid`.** The public rule CID of a bare VLAD: the slot
+  every entry above the genesis carries and `Entry::vlad_cid` returns,
+  so an embedder that holds a VLAD alone names its log under the same
+  digest rule the verify walk applies.
 
 ### Changed
 
