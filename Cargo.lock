@@ -149,15 +149,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atomic-polyfill"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
-dependencies = [
- "critical-section",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -610,12 +601,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "critical-section"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
-
-[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -889,7 +874,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a0d5e534f103b079a71ef1d66c6e62c89413f1b62709ca11f744429b4afe5b4"
 dependencies = [
  "elliptic-curve",
- "heapless 0.9.4",
+ "heapless",
  "serde",
  "serdect",
 ]
@@ -1194,15 +1179,6 @@ dependencies = [
 
 [[package]]
 name = "hash32"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
-dependencies = [
- "byteorder",
-]
-
-[[package]]
-name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
@@ -1218,25 +1194,11 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "heapless"
-version = "0.7.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f"
-dependencies = [
- "atomic-polyfill",
- "hash32 0.2.1",
- "rustc_version",
- "serde",
- "spin",
- "stable_deref_trait",
-]
-
-[[package]]
-name = "heapless"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
 dependencies = [
- "hash32 0.3.1",
+ "hash32",
  "stable_deref_trait",
 ]
 
@@ -1421,15 +1383,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
-name = "lock_api"
-version = "0.4.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
-dependencies = [
- "scopeguard",
-]
-
-[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1542,9 +1495,9 @@ dependencies = [
 
 [[package]]
 name = "multi-cid"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eb67a4967238f24f0930f46714a836c749436475e478de3ae1b479c6c5e6464"
+checksum = "13969f3820b877794adf69a857a4fa5ffd90d1c8a13af283c30060380f4e757b"
 dependencies = [
  "multi-base",
  "multi-cbor",
@@ -1599,9 +1552,9 @@ dependencies = [
 
 [[package]]
 name = "multi-key"
-version = "6.1.0"
+version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8e54f6cead22086622c3bb88784eb2e2e084af132e463c015acee5f07ea4435"
+checksum = "4d0fbcc77769e8c71e90cf7584ec6da712b97dea89cba20b5f2d7b3e48ece7a2"
 dependencies = [
  "aes-gcm",
  "bcrypt-pbkdf",
@@ -1659,9 +1612,9 @@ dependencies = [
 
 [[package]]
 name = "multi-proof"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37883e97c4322a003009d97d60a1b2b1984a073f6c2ac5154cabb0ab89ff7ee6"
+checksum = "068879b3dfad7594fbe34466e64ac908215cc1492950e9e417ff1cf5019ebfba"
 dependencies = [
  "multi-base",
  "multi-codec",
@@ -1676,9 +1629,9 @@ dependencies = [
 
 [[package]]
 name = "multi-sig"
-version = "5.0.1"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fdc763506505c53502ae81552e6413855d3b57510b3c173957a2166588212d4"
+checksum = "12586d530c6ce2d5f5902297431ba6887539d66f484f85472d607eb2681cac90"
 dependencies = [
  "blake2",
  "blake3",
@@ -1704,9 +1657,9 @@ dependencies = [
 
 [[package]]
 name = "multi-sponge"
-version = "0.8.1"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cc6bcc498223998b8affe91e2628921adde9e82e492d7ba17eac8000d94bd57"
+checksum = "e6825ca82cc48ff55806929e44c272cbb1a483bcaef03f6a1e1d5754dfa333a5"
 dependencies = [
  "blake2",
  "digest",
@@ -1727,9 +1680,9 @@ dependencies = [
 
 [[package]]
 name = "multi-transcript"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01b9364a7391a98bbedf020e1f0fb2339c2d499207f533a3e82a7ad30b5ee7c3"
+checksum = "f81b4fa74f547cce1b812948778dd4a9a763b3d900f78060dc3705b0d9481a5d"
 dependencies = [
  "multi-base",
  "multi-trait",
@@ -1755,9 +1708,9 @@ dependencies = [
 
 [[package]]
 name = "multi-vlad"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "579c41b1bc670eff61d89273f67c324208840c81b2442a0b10d8fba3cd890fbe"
+checksum = "c52b31c96773f3ae3554afd3ab5182ee57d7d4d37c51a49dd0794a7b850d9972"
 dependencies = [
  "multi-base",
  "multi-cid",
@@ -2063,7 +2016,6 @@ dependencies = [
  "cobs",
  "embedded-io 0.4.0",
  "embedded-io 0.6.1",
- "heapless 0.7.17",
  "serde",
 ]
 
@@ -2447,12 +2399,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scopeguard"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
-
-[[package]]
 name = "sec1"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2661,15 +2607,6 @@ dependencies = [
  "subtle",
  "thiserror",
  "zeroize",
-]
-
-[[package]]
-name = "spin"
-version = "0.9.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-dependencies = [
- "lock_api",
 ]
 
 [[package]]
