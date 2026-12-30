@@ -68,9 +68,9 @@ fn the_entry_address_digests_its_canonical_bytes() {
     // provenance-log-entry target codec, and the fixed entry digest
     // length
     assert_eq!(address.codec(), Codec::Cidv1);
-    assert_eq!(address.target_codec, Codec::ProvenanceLogEntry);
+    assert_eq!(address.target_codec(), Codec::ProvenanceLogEntry);
     assert_eq!(
-        address.hash.as_ref().len(),
+        address.hash().as_ref().len(),
         ENTRY_ADDRESS_DIGEST_LEN,
         "the address rides its digest form",
     );

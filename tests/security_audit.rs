@@ -26,6 +26,7 @@ use common::{
     stage_appended_entry, standing_bindings, standing_inputs, zero_entry,
 };
 use multi_cid::Cid;
+use multi_cid::cid::Builder;
 use multi_codec::Codec;
 use multi_key::Multikey;
 use multi_proof::provider::CryptoProvider as _;
@@ -211,10 +212,11 @@ fn empty_log(site: &Site) -> Log {
 /// index of the call
 #[must_use]
 fn filler_link(index: u64) -> Cid {
-    let mut cid = Cid::default();
-    cid.target_codec = Codec::ProvenanceLogEntry;
-    cid.hash = digest_of(&index.to_le_bytes());
-    cid
+    Builder::new(Codec::Cidv1)
+        .with_target_codec(Codec::ProvenanceLogEntry)
+        .with_hash(&digest_of(&index.to_le_bytes()))
+        .try_build()
+        .expect("the filler link is a valid Cidv1 form")
 }
 
 // ---------------------------------------------------------------------------

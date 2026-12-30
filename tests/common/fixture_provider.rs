@@ -246,7 +246,7 @@ impl CryptoProvider for FixtureProvider {
 /// over, and the one-time positions the runs carry are the seed
 /// positions alone, the same accounting the default factory carries
 /// over its seeded runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FixtureProviders {
     keys: Vec<Multikey>,
 }

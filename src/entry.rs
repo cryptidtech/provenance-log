@@ -429,7 +429,7 @@ pub(crate) fn rule_digest_codec() -> Codec {
 pub(crate) fn check_entry_vlad_cid(entry: &Entry) -> Result<Cid, Error> {
     let carried = entry.vlad_cid()?;
     let rule = rule_digest_codec();
-    let carried_codec = CodecInfo::codec(&carried.hash);
+    let carried_codec = CodecInfo::codec(carried.hash());
     if carried_codec != rule {
         return Err(crate::error::LogError::VladCidCodec(carried_codec).into());
     }
@@ -455,11 +455,11 @@ pub(crate) fn check_link(cid: &Cid) -> Result<(), EntryError> {
     if cid.codec() != Codec::Cidv1 {
         return Err(EntryError::InvalidLinkVersion(cid.codec()));
     }
-    if cid.target_codec != Codec::ProvenanceLogEntry {
-        return Err(EntryError::InvalidLinkTargetCodec(cid.target_codec));
+    if cid.target_codec() != Codec::ProvenanceLogEntry {
+        return Err(EntryError::InvalidLinkTargetCodec(cid.target_codec()));
     }
-    if cid.hash.as_ref().len() != ENTRY_ADDRESS_DIGEST_LEN {
-        return Err(EntryError::InvalidLinkDigest(cid.hash.as_ref().len()));
+    if cid.hash().as_ref().len() != ENTRY_ADDRESS_DIGEST_LEN {
+        return Err(EntryError::InvalidLinkDigest(cid.hash().as_ref().len()));
     }
     Ok(())
 }
@@ -1831,8 +1831,8 @@ mod tests {
         // the address targets the provenance-log-entry codec, whose
         // multihash carries the 64-octet digest
         assert_eq!(address.codec(), Codec::Cidv1);
-        assert_eq!(address.target_codec, Codec::ProvenanceLogEntry);
-        assert_eq!(address.hash.as_ref().len(), ENTRY_ADDRESS_DIGEST_LEN);
+        assert_eq!(address.target_codec(), Codec::ProvenanceLogEntry);
+        assert_eq!(address.hash().as_ref().len(), ENTRY_ADDRESS_DIGEST_LEN);
     }
 
     /// every entry link is the null CID or one address-form CID, and
