@@ -1664,12 +1664,10 @@ fn probe_the_genesis_commit_that_carries_bytes_rejects_at_the_verify() {
     // the value names the length the proof carries, whose width the
     // walk of the widths reads off the claim the wire carries
     let claim_width = (1..=8usize)
-        .find_map(|width| {
-            if let Ok((claim, rest)) = Varuint::<usize>::try_decode_from(&wire[at - width..]) {
-                (rest.len() == wire.len() - at && claim.to_inner() == commit.len()).then_some(width)
-            } else {
-                None
-            }
+        .find(|&width| {
+            Varuint::<usize>::try_decode_from(&wire[at - width..]).is_ok_and(|(claim, rest)| {
+                rest.len() == wire.len() - at && claim.to_inner() == commit.len()
+            })
         })
         .expect("the proof value carries its length claim");
     let spliced = splice(
@@ -1767,7 +1765,7 @@ fn probe_the_wrong_codec_cid_rejects_at_the_verify_walk() {
     // digest names the sha3-512 row the rule keeps outside
     let mut hasher =
         multi_hash::Builder::new(Codec::Sha3512).expect("the sha3-512 digest row serves");
-    hasher.update(&[0x5au8; 64]);
+    hasher.update([0x5au8; 64]);
     let digest = hasher.try_build().expect("the sha3-512 digest builds");
     let wrong = Builder::new(Codec::Cidv1)
         .with_target_codec(Codec::Vlad)

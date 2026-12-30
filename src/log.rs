@@ -1706,7 +1706,7 @@ struct ForkRun {
 /// candidate.
 fn validate_fork_candidate<F: ProviderFactory>(
     entry: &Entry,
-    vlad_cid: &Option<Cid>,
+    vlad_cid: Option<&Cid>,
     fork: &ForkState,
     entries: &[(Cid, &Entry)],
     factory: F,
@@ -1716,7 +1716,7 @@ fn validate_fork_candidate<F: ProviderFactory>(
     // and the absence the null VLAD of the log leaves names no entry
     // identity
     let carried = crate::entry::check_entry_vlad_cid(entry)?;
-    if Some(carried) != *vlad_cid {
+    if Some(&carried) != vlad_cid {
         return Err(LogError::VerifyFailed {
             msg: "the entry does not identify the VLAD of the log".to_string(),
             seqno: Some(entry.seqno().as_u64()),
@@ -1941,9 +1941,13 @@ fn map_contested_pairs(log: &Log, entries: &[(Cid, &Entry)]) -> BTreeMap<u64, Ve
             // state the position's predecessor leaves
             let mut sets: Vec<OneTimePairs> = Vec::new();
             for (_, duplicate) in &entries[start..end] {
-                if let Ok(run) =
-                    validate_fork_candidate(duplicate, &vlad_cid, &fork, entries, PlogProviders)
-                {
+                if let Ok(run) = validate_fork_candidate(
+                    duplicate,
+                    vlad_cid.as_ref(),
+                    &fork,
+                    entries,
+                    PlogProviders,
+                ) {
                     sets.push(run.reported.consumed);
                 }
             }
@@ -2532,7 +2536,7 @@ impl Log {
                 continue;
             }
             if let Ok(run) =
-                validate_fork_candidate(duplicate, &vlad_cid, &fork, &entries, &factory)
+                validate_fork_candidate(duplicate, vlad_cid.as_ref(), &fork, &entries, &factory)
             {
                 frozen.merge(&run.reported.consumed);
             }
@@ -2542,7 +2546,7 @@ impl Log {
         // holds the entry to
         let mut fork = fork;
         fork.seed = Arc::new(frozen);
-        let run = validate_fork_candidate(entry, &vlad_cid, &fork, &entries, &factory)?;
+        let run = validate_fork_candidate(entry, vlad_cid.as_ref(), &fork, &entries, &factory)?;
         if !is_recovery_resubmission(&fork, &run) {
             return Err(LogError::Contested {
                 position,
@@ -2698,7 +2702,7 @@ impl Log {
             .get(fork.position)
             .filter(|(_, own)| own.seqno().as_u64() == first.seqno().as_u64())
             .and_then(|(_, own)| {
-                validate_fork_candidate(own, &vlad_cid, &fork, &entries, &factory).ok()
+                validate_fork_candidate(own, vlad_cid.as_ref(), &fork, &entries, &factory).ok()
             })
             .map(|run| run.reported.consumed);
 
@@ -2718,9 +2722,13 @@ impl Log {
         // provider, and each with the overlay seed of the fork position
         let mut verified: Vec<(usize, ForkRun)> = Vec::new();
         for (index, candidate) in candidates.iter().enumerate() {
-            if let Ok(run) =
-                validate_fork_candidate(candidate, &vlad_cid, &fork_candidates, &entries, &factory)
-            {
+            if let Ok(run) = validate_fork_candidate(
+                candidate,
+                vlad_cid.as_ref(),
+                &fork_candidates,
+                &entries,
+                &factory,
+            ) {
                 verified.push((index, run));
             }
         }
@@ -2872,7 +2880,8 @@ impl Log {
             };
             // the log's own entry carries the same rules, and its
             // replay failure is the replay failure of the log itself
-            let own = validate_fork_candidate(own_entry, &vlad_cid, &fork, &entries, &factory)?;
+            let own =
+                validate_fork_candidate(own_entry, vlad_cid.as_ref(), &fork, &entries, &factory)?;
             // the competitor's seed: the replay record the position
             // leaves over the site's committed record, and the
             // incumbent's own consumed pairs leave it, for a pair a
@@ -2885,7 +2894,7 @@ impl Log {
             fork_competitor.seed = Arc::new(overlay);
             let competitor = match validate_fork_candidate(
                 entry,
-                &vlad_cid,
+                vlad_cid.as_ref(),
                 &fork_competitor,
                 &entries,
                 &factory,
