@@ -365,7 +365,9 @@ pub fn canonical_address(canonical: &[u8]) -> Result<Cid, Error> {
 /// default build and the SHA2-512 digest under the `fips` build, in one
 /// CIDv1 whose target codec is the VLAD sigil. The genesis entry mints
 /// its VLAD CID under this rule, and the log compares every entry's
-/// carried slot value against it.
+/// carried slot value against it. The null VLAD names no CID, and the
+/// comparison carries the option form, whose absence no entry CID
+/// equals.
 ///
 /// # Errors
 ///
@@ -381,18 +383,6 @@ pub(crate) fn log_vlad_cid(vlad: &Vlad) -> Result<Cid, Error> {
     {
         vlad.cid(Codec::Blake3).map_err(Error::from)
     }
-}
-
-/// the VLAD CID the log's own VLAD carries, in the closed form of a null
-/// identity
-///
-/// A non-null VLAD always mints its CID under the rule, and a null VLAD
-/// names no CID: the log builds store the null CID in its place, whose
-/// comparison no entry of a validation passes, so a log that carries the
-/// null VLAD rejects closed at its first validation.
-#[must_use]
-pub(crate) fn log_vlad_cid_or_null(vlad: &Vlad) -> Cid {
-    log_vlad_cid(vlad).unwrap_or_else(|_| Cid::null())
 }
 
 /// the digest codec the rule pins
