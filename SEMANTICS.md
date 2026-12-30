@@ -100,8 +100,12 @@ the null VLAD names no CID and its expectation is `None`, and a
 `None` expectation never equals an entry CID, so the append fast path
 does not run for a null VLAD and the full path rejects the entry. A
 log whose store holds the null VLAD rejects closed at its first
-validation, and no later entry joins it, and the readable log decode
-rejects the null VLAD with `LogError::MissingVlad`. The `/vlad`
+validation, and no later entry joins it. The readable log decode
+rejects the null VLAD with a serde error: the readable form of the
+VLAD itself rejects the null sentinel first, and the log's own
+deserialize guards the same rule behind it. `LogError::MissingVlad`
+is the rejection of the log builder, which refuses a missing or a
+null VLAD. The `/vlad`
 reference of a run resolves to the rule CID bytes the later slot
 carries, and the readable serde form carries the `vlad` field at the
 genesis entry and the `vlad_cid` field at every later entry.
