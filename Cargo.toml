@@ -124,6 +124,7 @@ multi-key = { version = "7.0", default-features = false, features = [
     "curve25519",
     "fn-dsa",
     "frodokem",
+    "hqc",
     "lamport",
     "mayo",
     "ml-dsa",
@@ -225,6 +226,11 @@ required-features = ["multiformats"]
 [[test]]
 name = "kvp_operations"
 path = "tests/kvp_operations.rs"
+required-features = ["multiformats"]
+
+[[test]]
+name = "mixed_algorithms"
+path = "tests/mixed_algorithms.rs"
 required-features = ["multiformats"]
 
 [[test]]

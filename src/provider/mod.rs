@@ -229,6 +229,25 @@ pub enum ProviderError {
         purpose: Purpose,
     },
 
+    /// the signature codec pairs with another key algorithm than the
+    /// public key carries
+    ///
+    /// The pairing is a property of the two inputs, not a fault of
+    /// either: a lock that probes several keys in turn — the standing
+    /// entry-authorization lock checks the recovery key before the
+    /// primary — hands a signature of one algorithm to a key of another
+    /// on every probe that is not its own. The signature checks report
+    /// the mismatch as a failed check, so the lock falls through to its
+    /// next key; the variant names the pair for the callers that read
+    /// the pairing directly.
+    #[error("the {signature} signature pairs with no {key} key")]
+    AlgorithmMismatch {
+        /// the signature codec
+        signature: multi_codec::Codec,
+        /// the key codec the signature does not pair with
+        key: multi_codec::Codec,
+    },
+
     /// the handle names no key the provider holds
     #[error("the key handle names no key this provider holds")]
     UnknownHandle,
@@ -449,7 +468,14 @@ impl PlogProvider {
         let ms = signature::decode_multisig(signature)?;
         let public = crate::serde::decode_multikey(public_key)
             .map_err(|_| ProviderError::CodecDecode("public key"))?;
-        let algorithm = signature::pair(&ms, &public)?;
+        // the pairing of the signature algorithm with the key algorithm:
+        // a mismatch is a failed check, not an abort, so a lock that
+        // probes several keys in turn falls through to its next key
+        let algorithm = match signature::pair(&ms, &public) {
+            Ok(algorithm) => algorithm,
+            Err(ProviderError::AlgorithmMismatch { .. }) => return Ok(Check::fail()),
+            Err(error) => return Err(error),
+        };
         if !allowlist::authorize(self.purpose, algorithm) {
             return Err(ProviderError::CodecNotAuthorized {
                 codec: algorithm,
@@ -1223,6 +1249,41 @@ mod tests {
         }
     }
 
+    /// an HQC recipient passes the encapsulation gate in every build, and
+    /// the held HQC key opens the sealed output to the plaintext alone
+    #[test]
+    fn test_hqc_encapsulate_round_trip() {
+        for codec in [
+            multi_codec::Codec::Hqc128Priv,
+            multi_codec::Codec::Hqc192Priv,
+            multi_codec::Codec::Hqc256Priv,
+        ] {
+            let secret = KeyBuilder::new_from_random_bytes(codec, &mut rand_010::rng())
+                .expect("the secret key generates")
+                .try_build()
+                .expect("the secret key builds");
+            let public = KeyViewBuilder::new(&secret)
+                .conv()
+                .build()
+                .expect("the conv view builds")
+                .to_public_key()
+                .expect("the public key derives");
+            let handle = Vec::from(&public);
+            let provider = PlogProvider::new(Purpose::EventAuthorization, vec![secret]);
+            let sealed = provider
+                .encapsulate(b"plaintext", &handle)
+                .expect("the HQC recipient seals");
+            let check = provider
+                .check_decapsulate(&sealed, b"plaintext", &handle)
+                .expect("the decapsulate consult runs");
+            assert!(check.passed(), "{codec}: the sealed output opens");
+            let miss = provider
+                .check_decapsulate(&sealed, b"other", &handle)
+                .expect("the decapsulate consult runs");
+            assert!(!miss.passed(), "{codec}: a foreign plaintext fails");
+        }
+    }
+
     /// a handle the provider does not hold reports UnknownHandle at the
     /// sign and the decapsulate consults
     #[test]
@@ -1337,5 +1398,98 @@ mod tests {
             );
             drop(ledger);
         }
+    }
+
+    /// one stateless signing key beside one merkle-Lamport public key of
+    /// another algorithm, for the pairing tests
+    fn mixed_pair() -> (Multikey, Vec<u8>, Vec<u8>) {
+        let signer = KeyBuilder::new_from_random_bytes(
+            multi_codec::Codec::MlDsa65Priv,
+            &mut rand_010::rng(),
+        )
+        .expect("the ml-dsa builder stages")
+        .try_build()
+        .expect("the ml-dsa key mints");
+        let other = KeyBuilder::new_from_random_bytes_with_depth(
+            multi_codec::Codec::LamportMerkleBlake3512Priv,
+            1,
+            &mut rand_010::rng(),
+        )
+        .expect("the merkle-lamport builder stages")
+        .try_build()
+        .expect("the merkle-lamport key mints");
+        let signer_handle = handle_of(&signer).expect("the signer handle derives");
+        let other_handle = handle_of(&other).expect("the other handle derives");
+        (signer, signer_handle, other_handle)
+    }
+
+    /// a signature checked against a key of another algorithm is a
+    /// failed check, not an abort: the standing lock probes the recovery
+    /// key before the primary, so a primary-signed entry over a
+    /// recovery key of another algorithm must fall through to the
+    /// primary check
+    #[test]
+    fn test_an_algorithm_mismatch_is_a_failed_check_not_an_error() {
+        let (signer, signer_handle, other_handle) = mixed_pair();
+        let provider = PlogProvider::new(Purpose::EventAuthorization, vec![signer]);
+        let signature = provider
+            .sign(&[], b"the challenge", &signer_handle)
+            .expect("the ml-dsa key signs");
+        // the pairing itself names the mismatch
+        let ms = signature::decode_multisig(&signature).expect("the signature decodes");
+        let other_key = crate::serde::decode_multikey(&other_handle).expect("the key decodes");
+        assert!(matches!(
+            signature::pair(&ms, &other_key),
+            Err(ProviderError::AlgorithmMismatch {
+                signature: multi_codec::Codec::MlDsa65Msig,
+                key: multi_codec::Codec::LamportMerkleBlake3512Pub,
+            })
+        ));
+        // the check reports a failed check over the other key...
+        let check = provider
+            .check_detached_signature(&[], &signature, b"the challenge", &other_handle)
+            .expect("the mismatch is a failed check, not an error");
+        assert!(!check.passed(), "the mismatched key never passes");
+        // ...and a passed check over its own key
+        let check = provider
+            .check_detached_signature(&[], &signature, b"the challenge", &signer_handle)
+            .expect("the own key checks");
+        assert!(check.passed());
+        // a wrong message over the own key is a failed check too
+        let check = provider
+            .check_detached_signature(&[], &signature, b"another challenge", &signer_handle)
+            .expect("the own key checks");
+        assert!(!check.passed());
+    }
+
+    /// a malformed signature still errors, and an unregistered codec
+    /// still errors: the failed-check path covers the algorithm pairing
+    /// alone
+    #[test]
+    fn test_a_malformed_signature_still_errors() {
+        let (signer, signer_handle, other_handle) = mixed_pair();
+        let provider = PlogProvider::new(Purpose::EventAuthorization, vec![signer]);
+        // garbage bytes fail the signature decode over either key
+        for handle in [&signer_handle, &other_handle] {
+            let error = provider
+                .check_detached_signature(&[], &[0xaa, 0xbb, 0xcc], b"the challenge", handle)
+                .expect_err("the garbage rejects");
+            assert!(
+                matches!(error, ProviderError::CodecDecode(_)),
+                "the garbage rejects at the decode: {error:?}"
+            );
+        }
+        // a signature whose data attribute is cut short fails the decode
+        let signature = provider
+            .sign(&[], b"the challenge", &signer_handle)
+            .expect("the ml-dsa key signs");
+        let cut = &signature[..signature.len() - 7];
+        let error = provider
+            .check_detached_signature(&[], cut, b"the challenge", &signer_handle)
+            .expect_err("the cut signature rejects");
+        assert!(
+            matches!(error, ProviderError::CodecDecode(_)),
+            "the cut signature rejects at the decode: {error:?}"
+        );
     }
 }

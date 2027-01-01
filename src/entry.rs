@@ -385,6 +385,24 @@ pub(crate) fn log_vlad_cid(vlad: &Vlad) -> Result<Cid, Error> {
     }
 }
 
+/// the CID of one compact VLAD under the entry-address digest rule of
+/// this build
+///
+/// The value is the slot every entry above the genesis carries and
+/// [`Entry::vlad_cid`] returns for either slot form, so an embedder that
+/// holds a VLAD alone names its log through the same rule the verify
+/// walk applies: the 64-octet BLAKE3 digest of the canonical VLAD bytes
+/// under the default build, the SHA2-512 digest under the `fips` build,
+/// in one CIDv1 whose target codec is the VLAD sigil.
+///
+/// # Errors
+///
+/// Reports the multi-vlad rejection of the CID build: the null VLAD
+/// names no CID.
+pub fn vlad_cid(vlad: &Vlad) -> Result<Cid, Error> {
+    log_vlad_cid(vlad)
+}
+
 /// the digest codec the rule pins
 ///
 /// The entry-address digest rule shares its codec with the VLAD CID
@@ -1676,6 +1694,16 @@ mod tests {
             genesis.vlad_cid().expect("the genesis rule CID computes"),
             later.vlad_cid().expect("the later rule CID carries")
         );
+        // the public rule over a bare VLAD names the same CID, and the
+        // null VLAD names none
+        assert_eq!(
+            super::vlad_cid(&test_vlad()).expect("the public rule CID mints"),
+            vlad_cid
+        );
+        assert!(
+            super::vlad_cid(&Vlad::default()).is_err(),
+            "the null VLAD names no CID"
+        );
     }
 
     /// the wire of the current version model rejects an earlier version
@@ -2198,6 +2226,84 @@ mod tests {
         assert!(
             matches!(&why, Error::Proposal(ProposalError::KeysPathDelete { .. })),
             "the key delete rejects: {why:?}"
+        );
+    }
+
+    /// the wire holds the KEM rule of the staged operations at the
+    /// decode: a KEM public key under /kem/ decodes, and a signing key,
+    /// a private key, and a foreign value under /kem/ reject
+    #[test]
+    fn test_wire_holds_the_kem_ingest() {
+        let kem = multi_key::Builder::new(Codec::Mlkem768Priv)
+            .with_key_bytes(&[0x55; 64])
+            .try_build()
+            .expect("the ML-KEM key mints");
+        let kem_public = public_frame_of(&kem);
+        let path = || Key::try_from(String::from("/kem/encryption")).expect("the path builds");
+        // one KEM public key under /kem/ decodes
+        let wire = hand_ops_wire(
+            Version::CURRENT.as_u64(),
+            &[crate::Op::Update(path(), crate::Value::Data(kem_public))],
+            &[],
+            &[],
+        );
+        let (decoded, rest) =
+            Entry::try_decode_from(&wire[..]).expect("the KEM publication decodes");
+        assert_eq!(rest.len(), 0);
+        assert_eq!(decoded.ops().len(), 1);
+        // one private KEM key under /kem/ rejects
+        let wire = hand_ops_wire(
+            Version::CURRENT.as_u64(),
+            &[crate::Op::Update(
+                path(),
+                crate::Value::Data(Vec::from(&kem)),
+            )],
+            &[],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the private KEM key rejects");
+        assert!(
+            matches!(
+                &why,
+                Error::Proposal(ProposalError::KemPathPrivateKey { .. })
+            ),
+            "the private KEM key rejects: {why:?}"
+        );
+        // one signing key under /kem/ rejects
+        let wire = hand_ops_wire(
+            Version::CURRENT.as_u64(),
+            &[crate::Op::Update(
+                path(),
+                crate::Value::Data(public_frame_of(&ml_dsa_key_of(0x66))),
+            )],
+            &[],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the signing key under /kem/ rejects");
+        assert!(
+            matches!(
+                &why,
+                Error::Proposal(ProposalError::KemPathNotKemKey { .. })
+            ),
+            "the signing key under /kem/ rejects: {why:?}"
+        );
+        // one foreign value under /kem/ rejects
+        let wire = hand_ops_wire(
+            Version::CURRENT.as_u64(),
+            &[crate::Op::Update(
+                path(),
+                crate::Value::Str(String::from("a note")),
+            )],
+            &[],
+            &[],
+        );
+        let why = Entry::try_from(&wire[..]).expect_err("the foreign value under /kem/ rejects");
+        assert!(
+            matches!(
+                &why,
+                Error::Proposal(ProposalError::KemPathNotMultikey { .. })
+            ),
+            "the foreign value under /kem/ rejects: {why:?}"
         );
     }
 }

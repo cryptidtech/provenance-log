@@ -5,6 +5,110 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+The next release is 13.0.0.
+
+### Added
+
+- **The `/kem/` KEM key tree.** A log publishes its encryption keys
+  under the reserved `/kem/` prefix: an update under `/kem/` carries one
+  public `Multikey` whose codec sits in the KEM list of the build, the
+  same list the provider's encapsulation gate seals to, so the pure
+  post-quantum KEM rows publish in every build and the X25519 hybrid
+  rows publish outside the `pqc` profile alone. The write rides the
+  bindings that cover its path like any op and owes no possession run.
+  A private key, a signing key, a plain X25519 key, a non-`Multikey`
+  value, or a KEM codec the active profile leaves out rejects at the
+  gate and at the typed ingest of the wire, with the new
+  `ProposalError::KemPathNotMultikey`, `KemPathPrivateKey`, and
+  `KemPathNotKemKey` variants. A delete under `/kem/` passes the rule,
+  so a log retires an encryption key; no possession proof binds the
+  tree, which is why the `/keys/` delete rule does not carry over. The
+  key-return rule reads both trees: a KEM key a past entry replaced or
+  deleted at any `/kem/` path cannot return at any `/keys/` or `/kem/`
+  path (`LogError::KeyReturned`), so a leaked old encryption key is
+  never reinstated. The retired set keys on the key material (codec and
+  key-data attribute), not the full `Multikey` wire, so a retired key
+  republished under another comment is still the same key and rejects;
+  this tightens the `/keys/` rule of 10.0.0 the same way. The `/keys/` rules are unchanged, and the wire
+  version stays at 9: the tree adds no wire form, and no log a 12.0.0
+  verifier accepted carried a `Multikey` under `/kem/`.
+- **Cross-profile readability of `/kem/`.** The KEM list differs per
+  profile, and the ingest runs the rule at the decode, so an entry that
+  publishes an X25519 hybrid key from a classic build does not decode
+  under a `pqc` verifier, the default build: it rejects with
+  `KemPathNotKemKey`. Build every writer and verifier of one log over
+  the same profile, as the `pqc` default already asks.
+- **HQC public keys pass the encapsulation gate.** `KEM_CODECS` carries
+  `Hqc128Pub` 0x124a, `Hqc192Pub` 0x124b, and `Hqc256Pub` 0x124c after
+  the sntrup rows in every build, the `pqc` profile included, since HQC
+  is post-quantum: 20 codecs in the standard build and 16 under `pqc`.
+  `encapsulate` seals to an HQC recipient through the multi-key HQC
+  view, and `is_kem_codec` reports them as KEM codecs. HQC keys are
+  bound to `hqc-kem =0.1.0-rc.3` through multi-key, the FIPS 207 initial
+  public draft: a later hqc-kem release may change the key layout, and
+  stored HQC private keys may need migration once FIPS 207 is final.
+- **Three gate-pending HQC suites.** The scheme-suite registry carries
+  `hqc-128-vg-v1`, `hqc-192-vg-v1`, and `hqc-256-vg-v1` after the sntrup
+  rows, so every `KEM_CODECS` entry still pairs with a registered KEM
+  suite in registry row order. Like the sntrup rows they carry no proof
+  system and fail closed (`CAP_UNSET`). `SCHEME_SUITES` grows from 58 to
+  61 rows.
+- **`entry::vlad_cid`.** The public rule CID of a bare VLAD: the slot
+  every entry above the genesis carries and `Entry::vlad_cid` returns,
+  so an embedder that holds a VLAD alone names its log under the same
+  digest rule the verify walk applies.
+
+### Changed
+
+- **`/kem/` is reserved.** 12.0.0 and every release before it accepted
+  any non-`Multikey` value under `/kem/`, because the prefix carried no
+  rule. A 12.0.0 log that used `/kem/` for plain data (a string, a
+  nil, or bytes that decode to no `Multikey`) no longer decodes: the
+  typed ingest rejects it with `KemPathNotMultikey`. The prefix is
+  reserved from this release on, and the break ships as a minor because
+  12.0.0 released on 2026-12-30 with no known log under the prefix.
+- **The outside-tree rejection.** `ProposalError::MultikeyOutsideKeysPath`
+  now names both reserved trees in its message: a `Multikey` value
+  outside `/keys/` and `/kem/` rejects as before.
+- **One value rule.** The keys rule of the gate and the typed ingest of
+  the wire run one shared value rule over the staged operations, where
+  the ingest mirrored the rule by hand.
+- multi-key builds with its `hqc` feature, which multi-key 6.1.0 added and
+  7.0.0 carries, so the HQC view backs the gate in every build.
+
+### Tests
+
+- An HQC-128/192/256 encapsulate round trip through the provider: the
+  sealed output opens to the plaintext under the held key and fails
+  against a foreign plaintext.
+- `KEM_CODECS` admits the three HQC codecs in every build and follows
+  the gate-pending KEM rows of the registry in order.
+- The `scheme_suite` known-answer pins of the KEM list move to the
+  20-codec list (regenerated with `PLOG_KAT_REGEN=1`), and the KEM
+  counts move to 20 and 16.
+- The `mixed_algorithms` suite: a stateless ML-DSA primary beside a
+  merkle-Lamport recovery, in the `pqc` and the classic builds.
+### Fixed
+
+- **A mixed-algorithm standing set verifies.** The standing
+  entry-authorization lock probes `/keys/recovery` before
+  `/keys/primary`, and the provider aborted the run when the
+  signature's algorithm did not pair with the probed key, so a log
+  whose primary is stateless (ML-DSA, FN-DSA) and whose recovery is
+  merkle-Lamport could never verify a primary-signed entry. The
+  signature checks now report the pairing mismatch as a failed check
+  (the new `ProviderError::AlgorithmMismatch { signature, key }` names
+  the pair for callers of `signature::pair`), so the lock falls through
+  to its next key: a primary-signed update and a recovery-signed
+  rotation both verify over the mixed set, a signature that matches
+  neither key fails every check and rejects the entry, a malformed
+  signature or an unregistered codec still errors as before, and the
+  precedence of the checks is unchanged (a recovery pass still beats a
+  primary pass in fork choice). The `mixed_algorithms` suite pins the
+  behaviour in the `pqc` and the classic builds.
+
 ## [12.0.0] - 2026-12-30
 
 The audit-fix release. provenance-log moves to the new family majors —

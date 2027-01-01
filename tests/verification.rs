@@ -10,8 +10,9 @@
 //! log, the entry links, the wire version patch, the direct run of a
 //! prover-less lock, the SHA3-512 sigil run of the entry context, the
 //! unresolved `signer` reference of a direct prover run, the full-set
-//! rebind of an out-of-set verifier guard, and the run-order tests that
-//! ride the root-first schedule of one target's binding runs.
+//! rebind of an out-of-set verifier guard, the KEM publications of the
+//! `/kem/` tree, and the run-order tests that ride the root-first
+//! schedule of one target's binding runs.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -143,10 +144,11 @@ fn a_foreign_signer_rejects_the_append() {
         None,
     )
     .and_then(|mut context| context.evaluate());
-    // the foreign signature rides a codec the committed key pairs not,
-    // and the provider reports the pairing before any check passes
+    // the foreign signature rides a codec the committed keys pair not:
+    // the pairing mismatch is a failed check, not an abort, so the run
+    // completes with no passing check and the lock admits nothing
     assert!(
-        matches!(&run, Err(EvalError::Provider { .. })),
+        matches!(&run, Ok(EvalOutcome::Verified(None))),
         "the foreign proof passes no check: {run:?}",
     );
 }
@@ -1961,6 +1963,530 @@ fn a_kem_publication_rejects_the_keys_rule_in_every_build() {
     }
 }
 
+/// the KEM rule admits a KEM public key under /kem/: the publication
+/// builds over the standing bindings with no possession signer, the
+/// append replays and verifies it, the committed state carries the key,
+/// and the wire of the entry decodes through the typed ingest
+#[test]
+fn a_kem_publication_under_the_kem_tree_appends_and_verifies() {
+    let mut site = Site::new();
+    for (path, secret) in [
+        ("/kem/mlkem768", Codec::Mlkem768Priv),
+        ("/kem/frodo", Codec::FrodoKem640AesPriv),
+        ("/kem/sntrup", Codec::Sntrup761Priv),
+    ] {
+        let kem = multi_key::Builder::new_from_random_bytes(secret, &mut rand_010::rng())
+            .expect("the key builder stages")
+            .try_build()
+            .expect("the KEM key mints");
+        let kem_public = public_bytes(&kem);
+        let bindings = standing_bindings(&site);
+        let entry = append_site_entry(
+            &mut site,
+            &[data_op(path, &kem_public)],
+            bindings,
+            Vec::new(),
+        );
+        // the publication rides the entry authorization alone: no op run
+        // covers the /kem/ tree in the standing list
+        assert_eq!(
+            entry.proof_names().count(),
+            1,
+            "the entry carries the entry proof alone"
+        );
+        let wire = entry.encode_into();
+        let decoded = Entry::try_from(wire.as_slice()).expect("the KEM publication wire decodes");
+        assert_eq!(decoded, entry, "the wire round-trips the publication");
+        assert_eq!(
+            site.committed
+                .get_value(&path.try_into().expect("the path parses")),
+            Some(&Value::Data(kem_public)),
+            "the committed state carries the KEM key at {path}",
+        );
+    }
+    for item in site.log.verify() {
+        item.expect("the log with the KEM publications verifies");
+    }
+}
+
+/// a delete under /kem/ rides the rule: the log retires an encryption
+/// key, the append replays and verifies the delete, and the committed
+/// state drops the key
+#[test]
+fn a_delete_under_the_kem_tree_appends_and_verifies() {
+    let mut site = Site::new();
+    let kem = multi_key::Builder::new_from_random_bytes(Codec::Mlkem768Priv, &mut rand_010::rng())
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the KEM key mints");
+    let kem_public = public_bytes(&kem);
+    let path: Key = "/kem/encryption".try_into().expect("the path parses");
+    let bindings = standing_bindings(&site);
+    let _published = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &kem_public)],
+        bindings,
+        Vec::new(),
+    );
+    assert_eq!(
+        site.committed.get_value(&path),
+        Some(&Value::Data(kem_public))
+    );
+    let bindings = standing_bindings(&site);
+    let retired = append_site_entry(
+        &mut site,
+        &[delete_op("/kem/encryption")],
+        bindings,
+        Vec::new(),
+    );
+    assert_eq!(
+        retired.proof_names().count(),
+        1,
+        "the delete rides the entry proof alone"
+    );
+    assert_eq!(
+        site.committed.get_value(&path),
+        None,
+        "the committed state drops the key"
+    );
+    for item in site.log.verify() {
+        item.expect("the log with the retired KEM key verifies");
+    }
+}
+
+/// one fresh KEM public key of `codec`, as the /kem/ tree publishes it
+fn kem_public_of(codec: Codec) -> Vec<u8> {
+    let kem = multi_key::Builder::new_from_random_bytes(codec, &mut rand_010::rng())
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the KEM key mints");
+    public_bytes(&kem)
+}
+
+/// the entry whose op republishes `bytes` at `path` under /kem/, over the
+/// standing bindings with no possession signer, staged and not appended
+fn returned_kem_entry(site: &mut Site, bytes: &[u8], path: &str) -> Entry {
+    let bindings = standing_bindings(site);
+    let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+    stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[data_op(path, bytes)],
+        &inputs,
+        &mut site.signer,
+    )
+}
+
+/// the KEM key a later publication replaced rejects its return under
+/// /kem/: the key-return rule holds the retired bytes out of both key
+/// trees, at the path the key retired from and at any other, so a leaked
+/// old encryption key is never reinstated, and a fresh key still appends
+#[test]
+fn a_kem_key_the_rotation_replaced_rejects_its_return_under_the_kem_tree() {
+    let mut site = Site::new();
+    let old_public = kem_public_of(Codec::Mlkem768Priv);
+    let fresh_public = kem_public_of(Codec::Mlkem768Priv);
+    let bindings = standing_bindings(&site);
+    let _published = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &old_public)],
+        bindings,
+        Vec::new(),
+    );
+    let bindings = standing_bindings(&site);
+    let _rotated = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &fresh_public)],
+        bindings,
+        Vec::new(),
+    );
+    let before = site.log.entries.len();
+    for path in ["/kem/encryption", "/kem/backup"] {
+        let returned = returned_kem_entry(&mut site, &old_public, path);
+        let rejected = site.log.try_append(&returned);
+        assert!(
+            matches!(
+                &rejected,
+                Err(Error::Log(LogError::KeyReturned { path: at, .. })) if at == path
+            ),
+            "the replaced KEM key rejects its return at {path}: {rejected:?}",
+        );
+        assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    }
+    // a fresh key at the retired path still appends: the rule holds the
+    // retired bytes out, not the path
+    let bindings = standing_bindings(&site);
+    let _fresh = append_site_entry(
+        &mut site,
+        &[data_op("/kem/backup", &kem_public_of(Codec::Sntrup761Priv))],
+        bindings,
+        Vec::new(),
+    );
+    for item in site.log.verify() {
+        item.expect("the log with the rotated KEM key verifies");
+    }
+}
+
+/// the KEM key the rotation replaced rejects its return under another
+/// comment: the retired set keys on the key material, so the changed
+/// comment, whose wire differs, names the same retired key
+#[test]
+fn a_kem_key_the_rotation_replaced_rejects_its_return_under_another_comment() {
+    let mut site = Site::new();
+    let old_public = kem_public_of(Codec::Mlkem768Priv);
+    let fresh_public = kem_public_of(Codec::Mlkem768Priv);
+    let bindings = standing_bindings(&site);
+    let _published = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &old_public)],
+        bindings,
+        Vec::new(),
+    );
+    let bindings = standing_bindings(&site);
+    let _rotated = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &fresh_public)],
+        bindings,
+        Vec::new(),
+    );
+    let mut renamed =
+        multi_key::Multikey::try_from(old_public.as_slice()).expect("the retired KEM key decodes");
+    renamed.comment = String::from("renamed");
+    let renamed_public = Vec::<u8>::from(&renamed);
+    assert_ne!(renamed_public, old_public, "the comment changes the wire");
+    let before = site.log.entries.len();
+    for path in ["/kem/encryption", "/kem/backup"] {
+        let returned = returned_kem_entry(&mut site, &renamed_public, path);
+        let rejected = site.log.try_append(&returned);
+        assert!(
+            matches!(
+                &rejected,
+                Err(Error::Log(LogError::KeyReturned { path: at, .. })) if at == path
+            ),
+            "the renamed retired KEM key rejects its return at {path}: {rejected:?}",
+        );
+        assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    }
+    for item in site.log.verify() {
+        item.expect("the log with the rotated KEM key verifies");
+    }
+}
+
+/// the KEM key a delete under /kem/ retired rejects its return: the
+/// delete retires the bytes it removes, and the republish of them at the
+/// same path rejects, while the unchanged republish of a standing KEM
+/// key is no return
+#[test]
+fn a_deleted_kem_key_rejects_its_return_under_the_kem_tree() {
+    let mut site = Site::new();
+    let old_public = kem_public_of(Codec::Mlkem768Priv);
+    let bindings = standing_bindings(&site);
+    let _published = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &old_public)],
+        bindings,
+        Vec::new(),
+    );
+    // the unchanged republish of the standing key is no return
+    let bindings = standing_bindings(&site);
+    let _same = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &old_public)],
+        bindings,
+        Vec::new(),
+    );
+    let bindings = standing_bindings(&site);
+    let _deleted = append_site_entry(
+        &mut site,
+        &[delete_op("/kem/encryption")],
+        bindings,
+        Vec::new(),
+    );
+    let before = site.log.entries.len();
+    let returned = returned_kem_entry(&mut site, &old_public, "/kem/encryption");
+    let rejected = site.log.try_append(&returned);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Log(LogError::KeyReturned { path, .. })) if path == "/kem/encryption"
+        ),
+        "the deleted KEM key rejects its return: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    for item in site.log.verify() {
+        item.expect("the log with the deleted KEM key verifies");
+    }
+}
+
+/// a signature lock bound at the branch /kem/ governs the tree like any
+/// folder binding: the KEM publication and the delete under /kem/ each
+/// run the binding, a foreign signer of the run rejects at replay, and
+/// the standing key-publication duty of /keys stays out of the tree
+#[test]
+fn a_signature_lock_bound_at_the_kem_tree_governs_its_updates_and_deletes() {
+    let mut site = Site::new();
+    let secondary = ml_dsa_key_of(43);
+    let secondary_public = public_bytes(&secondary);
+    let kem = multi_key::Builder::new_from_random_bytes(Codec::Mlkem768Priv, &mut rand_010::rng())
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the KEM key mints");
+    let kem_public = public_bytes(&kem);
+    let kem_path = Key::try_from("/kem/").expect("the path parses");
+    let kem_binding =
+        LockBinding::new(kem_path, folder_lock(&secondary_public)).expect("the binding builds");
+    // the install entry binds the signature lock at /kem/ beside the
+    // standing bindings
+    let standing = standing_bindings(&site);
+    let _installed = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[],
+        &custom_inputs(
+            &site.signer,
+            Vec::from([
+                standing[0].clone(),
+                standing[1].clone(),
+                kem_binding.clone(),
+            ]),
+            standing.clone(),
+            Vec::new(),
+            BTreeMap::new(),
+        ),
+        &mut site.signer,
+    );
+    site.signer.add_key(secondary);
+    // the governing list is the canonical order the install landed: the
+    // /kem/ branch sorts ahead of /keys/, so its seat is position one
+    let governing = LockBinding::canonical(Vec::from([
+        standing[0].clone(),
+        standing[1].clone(),
+        kem_binding,
+    ]))
+    .expect("the governing list canonicalizes");
+    let kem_at = governing
+        .iter()
+        .position(|binding| binding.path().as_str() == "/kem/")
+        .expect("the /kem/ binding sits in the list");
+    let kem_run = format!("op/0/lock/{kem_at}");
+    // the KEM publication under /kem/ runs the binding at its seat, and
+    // no run of the standing /keys binding
+    let _published = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[data_op("/kem/encryption", &kem_public)],
+        &seat_inputs(&site.signer, &governing, kem_at, secondary_public.clone()),
+        &mut site.signer,
+    );
+    assert_eq!(
+        last_reported_runs(&site.log),
+        Vec::from([kem_run.clone()]),
+        "the /kem/ binding covers the publication",
+    );
+    // the delete under /kem/ runs the binding the same way
+    let _retired = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[delete_op("/kem/encryption")],
+        &seat_inputs(&site.signer, &governing, kem_at, secondary_public),
+        &mut site.signer,
+    );
+    assert_eq!(
+        last_reported_runs(&site.log),
+        Vec::from([kem_run]),
+        "the /kem/ binding covers the delete",
+    );
+    // a foreign signer of the /kem/ run rejects at replay; the op
+    // publishes a fresh key, because the deleted one is retired and
+    // would reject on the key-return rule before the run
+    let before = site.log.entries.len();
+    let staged = stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[data_op(
+            "/kem/encryption",
+            &kem_public_of(Codec::Mlkem768Priv),
+        )],
+        &seat_inputs(&site.signer, &governing, kem_at, site.signer.public()),
+        &mut site.signer,
+    );
+    let rejected = site.log.try_append(&staged);
+    assert!(
+        matches!(&rejected, Err(Error::Log(LogError::VerifyFailed { .. }))),
+        "the foreign signer of the /kem/ run rejects at replay: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}
+
+/// the build inputs of one entry over one standing governing list, whose
+/// binding at `seat` signs with `signer`
+fn seat_inputs(
+    site_signer: &Signer,
+    governing: &[LockBinding],
+    seat: usize,
+    signer: Vec<u8>,
+) -> BuildInputs {
+    custom_inputs(
+        site_signer,
+        governing.to_vec(),
+        governing.to_vec(),
+        Vec::new(),
+        BTreeMap::from([(seat, signer)]),
+    )
+}
+
+/// the KEM rule follows the KEM list of the active profile: the X25519
+/// hybrid keys append under /kem/ in the builds without the `pqc`
+/// profile, and reject at the entry build under the profile
+#[test]
+fn a_kem_hybrid_publication_under_the_kem_tree_follows_the_profile() {
+    #[cfg(not(feature = "pqc"))]
+    {
+        let mut site = Site::new();
+        let hybrid = multi_key::Builder::new_from_random_bytes(
+            Codec::X25519Mlkem768Priv,
+            &mut rand_010::rng(),
+        )
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the hybrid key mints");
+        let hybrid_public = public_bytes(&hybrid);
+        let bindings = standing_bindings(&site);
+        let _entry = append_site_entry(
+            &mut site,
+            &[data_op("/kem/hybrid", &hybrid_public)],
+            bindings,
+            Vec::new(),
+        );
+        for item in site.log.verify() {
+            item.expect("the log with the hybrid publication verifies");
+        }
+    }
+    #[cfg(feature = "pqc")]
+    {
+        let site = Site::new();
+        let hybrid = multi_key::Builder::new(Codec::X25519Mlkem768Pub)
+            .with_key_bytes(&[0x21u8; 32])
+            .try_build()
+            .expect("the hybrid multikey builds");
+        let hybrid_public = Vec::<u8>::from(&hybrid);
+        let bindings = standing_bindings(&site);
+        let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+        let before = site.log.entries.len();
+        let built = try_build_over(&site, &[data_op("/kem/hybrid", &hybrid_public)], &inputs);
+        assert!(
+            matches!(
+                &built,
+                Err(Error::Proposal(ProposalError::KemPathNotKemKey { path, codec }))
+                    if path == "/kem/hybrid" && *codec == Codec::X25519Mlkem768Pub
+            ),
+            "the hybrid publication rejects under the pqc profile: {built:?}",
+        );
+        assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    }
+}
+
+/// the KEM rule holds the /kem/ tree to public KEM keys: a signing key,
+/// a private KEM key, and a plain X25519 key under /kem/ reject at the
+/// entry build in every build, and a KEM key outside both trees rejects
+/// as before
+#[test]
+fn a_foreign_key_under_the_kem_tree_rejects_the_keys_rule() {
+    let site = Site::new();
+    let kem = multi_key::Builder::new_from_random_bytes(Codec::Mlkem768Priv, &mut rand_010::rng())
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the KEM key mints");
+    let x25519 = multi_key::Builder::new(Codec::X25519Pub)
+        .with_key_bytes(&[0x21u8; 32])
+        .try_build()
+        .expect("the X25519 multikey builds");
+    let bindings = standing_bindings(&site);
+    let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+    let before = site.log.entries.len();
+    // one public signing key under /kem/ rejects
+    let built = try_build_over(
+        &site,
+        &[data_op("/kem/signing", &public_bytes(&ml_dsa_key_of(0x31)))],
+        &inputs,
+    );
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::KemPathNotKemKey { path, codec }))
+                if path == "/kem/signing" && *codec == Codec::MlDsa65Pub
+        ),
+        "the signing key under /kem/ rejects: {built:?}",
+    );
+    // one private KEM key under /kem/ rejects
+    let built = try_build_over(
+        &site,
+        &[data_op("/kem/private", &Vec::<u8>::from(&kem))],
+        &inputs,
+    );
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::KemPathPrivateKey { path }))
+                if path == "/kem/private"
+        ),
+        "the private KEM key under /kem/ rejects: {built:?}",
+    );
+    // one plain X25519 key under /kem/ rejects: no KEM list carries it
+    let built = try_build_over(
+        &site,
+        &[data_op("/kem/x25519", &Vec::<u8>::from(&x25519))],
+        &inputs,
+    );
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::KemPathNotKemKey { path, codec }))
+                if path == "/kem/x25519" && *codec == Codec::X25519Pub
+        ),
+        "the X25519 key under /kem/ rejects: {built:?}",
+    );
+    // one KEM public key outside both trees rejects
+    let built = try_build_over(
+        &site,
+        &[data_op("/notes/kem", &public_bytes(&kem))],
+        &inputs,
+    );
+    assert!(
+        matches!(
+            &built,
+            Err(Error::Proposal(ProposalError::MultikeyOutsideKeysPath { path }))
+                if path == "/notes/kem"
+        ),
+        "the KEM key outside the trees rejects: {built:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+}
+
+/// runs the entry build of one op list over one site, and reports the
+/// build result without committing it
+fn try_build_over(site: &Site, ops: &[Op], inputs: &BuildInputs) -> Result<Entry, Error> {
+    let seqno = next_seqno(&site.log);
+    let (prev, lipmaa) = links_of(&site.log, seqno);
+    let mut proposed = site.committed.clone();
+    for op in ops {
+        proposed.apply_op(op).expect("the op applies");
+    }
+    let provider = site.signer.provider(Purpose::EventAuthorization);
+    entry::Builder::new()
+        .with_vlad(&site.vlad)
+        .with_prev(&prev)
+        .with_lipmaa(&lipmaa)
+        .with_seqno(&seqno)
+        .with_ops(ops)
+        .try_build(&site.committed, &proposed, &provider, inputs)
+}
+
 /// the keys rule binds publications alone: a delete under /keys/
 /// rejects at the entry build in every build, and a delete outside the
 /// prefix builds as before
@@ -2773,6 +3299,67 @@ fn pl13_the_key_the_rotation_replaced_rejects_the_return_at_another_path() {
         rejected.is_err(),
         "the rotated-away key rejects its return at another path: {rejected:?}"
     );
+}
+
+/// the key the rotation replaced rejects its return under another comment
+///
+/// The retired set keys on the key material, the codec and the key-data
+/// attribute, so the rotated-away primary republished with a changed
+/// comment, whose wire differs, is the same retired key and rejects at
+/// its path and at another `/keys/` path, while a fresh key appends
+#[test]
+fn pl13_the_key_the_rotation_replaced_rejects_the_return_under_another_comment() {
+    let mut site = Site::new();
+    let old_key = site.signer.key_of(0).clone();
+    let old_public = public_bytes(&old_key);
+    let fresh = ml_dsa_key_of(54);
+    let fresh_public = public_bytes(&fresh);
+    site.signer.add_key(fresh.clone());
+    let bindings = standing_bindings(&site);
+    let _rotation = append_site_entry(
+        &mut site,
+        &[data_op("/keys/primary", &fresh_public.clone())],
+        bindings,
+        Vec::from([Some(fresh_public)]),
+    );
+    // the same key under another comment: a different wire, one key
+    let mut renamed = old_key;
+    renamed.comment = String::from("renamed");
+    let renamed_public = public_bytes(&renamed);
+    assert_ne!(renamed_public, old_public, "the comment changes the wire");
+    let before = site.log.entries.len();
+    for path in ["/keys/primary", "/keys/roster"] {
+        let mut return_signer = Signer::with_keys(vec![fresh.clone(), renamed.clone()]);
+        let return_entry = returned_key_entry(&site, &mut return_signer, &renamed_public, path);
+        let rejected = site.log.try_append(&return_entry);
+        assert!(
+            matches!(
+                &rejected,
+                Err(Error::Log(LogError::KeyReturned { path: at, .. })) if at == path
+            ),
+            "the renamed retired key rejects its return at {path}: {rejected:?}"
+        );
+        assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    }
+    // a genuinely different key still appends at the other path, under
+    // the rotated primary's authorization
+    let other = ml_dsa_key_of(55);
+    let other_public = public_bytes(&other);
+    let mut signer = Signer::with_keys(vec![fresh, other]);
+    let bindings = standing_bindings(&site);
+    let mut inputs = standing_inputs(&signer, bindings.clone(), bindings);
+    inputs.op_signers = Vec::from([Some(other_public.clone())]);
+    let _other = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[data_op("/keys/roster", &other_public)],
+        &inputs,
+        &mut signer,
+    );
+    for item in site.log.verify() {
+        item.expect("the log with the fresh roster key verifies");
+    }
 }
 
 /// the unchanged republish of one rotation is no return

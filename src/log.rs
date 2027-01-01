@@ -1286,12 +1286,14 @@ fn primary_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<
 
 /// the key-return rule of the key management
 ///
-/// A key publication a former entry replaces at a `/keys/` path retires
-/// its bytes, and a key publication a former entry deletes retires its
-/// bytes: every later entry of the walk carries the retired bytes out
-/// of the tree, and an op of one whose bytes were put back at one
-/// `/keys/` path of the tree, at the path the key retired from or at
-/// any other, rejects on [`LogError::KeyReturned`]. A key that returns
+/// A key publication a former entry replaces at a `/keys/` or `/kem/`
+/// path retires its bytes, and a key publication a former entry deletes
+/// retires its bytes: every later entry of the walk carries the retired
+/// bytes out of both trees, and an op of one whose bytes were put back
+/// at one `/keys/` or `/kem/` path, at the path the key retired from or
+/// at any other, rejects on [`LogError::KeyReturned`]. A retired KEM key
+/// is held out the same way: a leaked old encryption key must not be
+/// reinstated. A key that returns
 /// at a fresh publication reruns the key management decision the
 /// retired key would still have to answer for, whose proofs the walk
 /// cannot re-open, so the walk holds the retired bytes out of the tree
@@ -1304,10 +1306,11 @@ fn primary_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<
 /// its path retires nothing and returns nothing, which keeps the
 /// rotation entries whose ops re-publish a standing key alongside the
 /// fresh one, and a publication at a path the committed state carries
-/// no value at retires nothing. A delete op under the tree would
-/// retire the bytes it removes: the gate rejects a delete at a
-/// `/keys/` path before the walk, so the branch is the walk's own
-/// defense, and no appended entry reads it.
+/// no value at retires nothing. A delete op under a tree retires the
+/// bytes it removes: the gate rejects a delete at a `/keys/` path
+/// before the walk, so there the branch is the walk's own defense,
+/// while a delete under `/kem/` passes the gate and retires the KEM
+/// key it removes.
 ///
 /// The rule reads the committed state alone, whose key values no run
 /// writes, and it opens no run: the check is leaf-safe, and the newly
@@ -1318,10 +1321,18 @@ fn primary_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<
 /// the walk and not the log, and the genesis entries seed the set
 /// clean, because a genesis state carries no key value.
 ///
+/// The sets hold the key material of a publication, not its full wire:
+/// the codec and the key-data attribute of the decoded `Multikey`, with
+/// the free-form comment and every other attribute stripped, so a
+/// retired key republished under another comment is the same key and
+/// rejects. A value the gate admitted that decodes to no `Multikey`
+/// keys on its raw bytes.
+///
 /// # Errors
 ///
 /// Reports [`LogError::KeyReturned`] when an op of the entry puts
-/// bytes back under `/keys/` that a former entry of the walk retired.
+/// bytes back under `/keys/` or `/kem/` that a former entry of the
+/// walk retired.
 fn key_return_rule(
     entry: &Entry,
     committed: &Kvp,
@@ -1339,26 +1350,47 @@ fn key_return_rule(
     let mut fresh: BTreeSet<Vec<u8>> = BTreeSet::new();
     for op in entry.ops() {
         match op {
-            Op::Update(path, Value::Data(bytes)) if crate::proposal::under_keys_path(path) => {
-                if retired.contains(bytes) || fresh.contains(bytes) {
+            Op::Update(path, Value::Data(bytes)) if crate::proposal::under_key_tree(path) => {
+                let material = key_material(bytes);
+                if retired.contains(&material) || fresh.contains(&material) {
                     return Err(returned(path).into());
                 }
                 match committed.get_value(path) {
-                    Some(Value::Data(past)) if past != bytes => {
-                        fresh.insert(past.clone());
+                    Some(Value::Data(past)) if key_material(past) != material => {
+                        fresh.insert(key_material(past));
                     }
                     _ => {}
                 }
             }
-            Op::Delete(path) if crate::proposal::under_keys_path(path) => {
+            Op::Delete(path) if crate::proposal::under_key_tree(path) => {
                 if let Some(Value::Data(past)) = committed.get_value(path) {
-                    fresh.insert(past.clone());
+                    fresh.insert(key_material(past));
                 }
             }
             _ => {}
         }
     }
     Ok(fresh)
+}
+
+/// the key material one published key value names: the codec and the
+/// key-data attribute of the decoded `Multikey`, with the comment and
+/// every other attribute stripped
+///
+/// The key-return rule keys its retired set on this form, so two wires
+/// of one key that differ in their comment alone name one retired key.
+/// A value that decodes to no `Multikey`, or one that carries no
+/// key-data attribute, keys on its raw bytes.
+fn key_material(bytes: &[u8]) -> Vec<u8> {
+    let Ok(key) = crate::serde::decode_multikey(bytes) else {
+        return bytes.to_vec();
+    };
+    let Some(data) = key.attributes.get(&multi_key::AttrId::KeyData) else {
+        return bytes.to_vec();
+    };
+    let mut material = key.codec().code().to_be_bytes().to_vec();
+    material.extend_from_slice(data);
+    material
 }
 
 /// the data bytes of one key value of the committed state, if it reads

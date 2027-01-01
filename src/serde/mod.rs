@@ -13,8 +13,6 @@
 
 pub mod multiformats;
 
-use multi_util::CodecInfo as _;
-
 #[cfg(feature = "serde")]
 mod de;
 
@@ -140,81 +138,19 @@ pub(crate) fn decode_proof_multisig(bytes: &[u8]) -> Result<multi_sig::Multisig,
 /// The typed ingest of [the keys rule](crate::proposal::check_keys_rule)
 /// holds the op value rules at the decode, where the entry carries the
 /// staged operations alone: an update whose value decodes as a
-/// `Multikey` puts the key under the `/keys/` prefix, an update under
-/// the prefix carries one public `Multikey` value whose codec names a
-/// signing key, and a delete under the prefix rejects. The rule stays
-/// governing-free: the governance of the publication rides the keys
-/// rule of the build and the verify, which the decode does not repeat.
-/// The prefix, codec name, and frame checks mirror the rule byte for
-/// byte, so the ingest and the rule stay one rule.
+/// `Multikey` puts the key under the `/keys/` or the `/kem/` prefix, an
+/// update under `/keys/` carries one public `Multikey` value whose codec
+/// names a signing key, an update under `/kem/` carries one public
+/// `Multikey` value whose codec sits in the KEM list of the build, and a
+/// delete under `/keys/` rejects. The rule stays governing-free: the
+/// governance of the publication rides the keys rule of the build and
+/// the verify, which the decode does not repeat. The ingest runs the one
+/// value rule the gate runs, so the ingest and the rule stay one rule.
 ///
 /// # Errors
 ///
-/// Reports the delete rejection, the non-multikey rejection, the
-/// private-key rejection, the non-signing-key rejection, and the
-/// outside-prefix rejection: the [`ProposalError`] variants
-/// [`KeysPathDelete`](crate::error::ProposalError::KeysPathDelete),
-/// [`KeysPathNotMultikey`](crate::error::ProposalError::KeysPathNotMultikey),
-/// [`KeysPathPrivateKey`](crate::error::ProposalError::KeysPathPrivateKey),
-/// [`KeysPathNotSigningKey`](crate::error::ProposalError::KeysPathNotSigningKey),
-/// and
-/// [`MultikeyOutsideKeysPath`](crate::error::ProposalError::MultikeyOutsideKeysPath).
+/// Reports the rejections of
+/// [`check_key_values`](crate::proposal::check_key_values).
 pub(crate) fn check_keys_ingest(ops: &[crate::Op]) -> Result<(), crate::Error> {
-    for op in ops {
-        let (path, value) = match op {
-            crate::Op::Update(path, value) => (path, value),
-            // a delete under /keys/ rejects on the rule: the key store
-            // carries publications alone
-            crate::Op::Delete(path) => {
-                if path.as_str().starts_with("/keys/") {
-                    return Err(crate::error::ProposalError::KeysPathDelete {
-                        path: path.to_string(),
-                    }
-                    .into());
-                }
-                continue;
-            }
-        };
-        let crate::Value::Data(blob) = value else {
-            if path.as_str().starts_with("/keys/") {
-                return Err(crate::error::ProposalError::KeysPathNotMultikey {
-                    path: path.to_string(),
-                }
-                .into());
-            }
-            continue;
-        };
-        let Ok(key) = decode_multikey(blob.as_slice()) else {
-            if path.as_str().starts_with("/keys/") {
-                return Err(crate::error::ProposalError::KeysPathNotMultikey {
-                    path: path.to_string(),
-                }
-                .into());
-            }
-            continue;
-        };
-        if path.as_str().starts_with("/keys/") {
-            if key.codec().as_str().contains("priv") {
-                return Err(crate::error::ProposalError::KeysPathPrivateKey {
-                    path: path.to_string(),
-                }
-                .into());
-            }
-            if crate::provider::signing_codec_for_public_key(key.codec()).is_none() {
-                return Err(crate::error::ProposalError::KeysPathNotSigningKey {
-                    path: path.to_string(),
-                    codec: key.codec(),
-                }
-                .into());
-            }
-        } else {
-            // any multikey value, private or public, sits under /keys/,
-            // where the keys rule governs it
-            return Err(crate::error::ProposalError::MultikeyOutsideKeysPath {
-                path: path.to_string(),
-            }
-            .into());
-        }
-    }
-    Ok(())
+    crate::proposal::check_key_values(ops)
 }
