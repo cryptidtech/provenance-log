@@ -1321,6 +1321,13 @@ fn primary_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<
 /// the walk and not the log, and the genesis entries seed the set
 /// clean, because a genesis state carries no key value.
 ///
+/// The sets hold the key material of a publication, not its full wire:
+/// the codec and the key-data attribute of the decoded `Multikey`, with
+/// the free-form comment and every other attribute stripped, so a
+/// retired key republished under another comment is the same key and
+/// rejects. A value the gate admitted that decodes to no `Multikey`
+/// keys on its raw bytes.
+///
 /// # Errors
 ///
 /// Reports [`LogError::KeyReturned`] when an op of the entry puts
@@ -1344,25 +1351,46 @@ fn key_return_rule(
     for op in entry.ops() {
         match op {
             Op::Update(path, Value::Data(bytes)) if crate::proposal::under_key_tree(path) => {
-                if retired.contains(bytes) || fresh.contains(bytes) {
+                let material = key_material(bytes);
+                if retired.contains(&material) || fresh.contains(&material) {
                     return Err(returned(path).into());
                 }
                 match committed.get_value(path) {
-                    Some(Value::Data(past)) if past != bytes => {
-                        fresh.insert(past.clone());
+                    Some(Value::Data(past)) if key_material(past) != material => {
+                        fresh.insert(key_material(past));
                     }
                     _ => {}
                 }
             }
             Op::Delete(path) if crate::proposal::under_key_tree(path) => {
                 if let Some(Value::Data(past)) = committed.get_value(path) {
-                    fresh.insert(past.clone());
+                    fresh.insert(key_material(past));
                 }
             }
             _ => {}
         }
     }
     Ok(fresh)
+}
+
+/// the key material one published key value names: the codec and the
+/// key-data attribute of the decoded `Multikey`, with the comment and
+/// every other attribute stripped
+///
+/// The key-return rule keys its retired set on this form, so two wires
+/// of one key that differ in their comment alone name one retired key.
+/// A value that decodes to no `Multikey`, or one that carries no
+/// key-data attribute, keys on its raw bytes.
+fn key_material(bytes: &[u8]) -> Vec<u8> {
+    let Ok(key) = crate::serde::decode_multikey(bytes) else {
+        return bytes.to_vec();
+    };
+    let Some(data) = key.attributes.get(&multi_key::AttrId::KeyData) else {
+        return bytes.to_vec();
+    };
+    let mut material = key.codec().code().to_be_bytes().to_vec();
+    material.extend_from_slice(data);
+    material
 }
 
 /// the data bytes of one key value of the committed state, if it reads

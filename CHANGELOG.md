@@ -28,7 +28,10 @@ The next release is 13.0.0.
   key-return rule reads both trees: a KEM key a past entry replaced or
   deleted at any `/kem/` path cannot return at any `/keys/` or `/kem/`
   path (`LogError::KeyReturned`), so a leaked old encryption key is
-  never reinstated. The `/keys/` rules are unchanged, and the wire
+  never reinstated. The retired set keys on the key material (codec and
+  key-data attribute), not the full `Multikey` wire, so a retired key
+  republished under another comment is still the same key and rejects;
+  this tightens the `/keys/` rule of 10.0.0 the same way. The `/keys/` rules are unchanged, and the wire
   version stays at 9: the tree adds no wire form, and no log a 12.0.0
   verifier accepted carried a `Multikey` under `/kem/`.
 - **Cross-profile readability of `/kem/`.** The KEM list differs per
@@ -42,7 +45,10 @@ The next release is 13.0.0.
   the sntrup rows in every build, the `pqc` profile included, since HQC
   is post-quantum: 20 codecs in the standard build and 16 under `pqc`.
   `encapsulate` seals to an HQC recipient through the multi-key HQC
-  view, and `is_kem_codec` reports them as KEM codecs.
+  view, and `is_kem_codec` reports them as KEM codecs. HQC keys are
+  bound to `hqc-kem =0.1.0-rc.3` through multi-key, the FIPS 207 initial
+  public draft: a later hqc-kem release may change the key layout, and
+  stored HQC private keys may need migration once FIPS 207 is final.
 - **Three gate-pending HQC suites.** The scheme-suite registry carries
   `hqc-128-vg-v1`, `hqc-192-vg-v1`, and `hqc-256-vg-v1` after the sntrup
   rows, so every `KEM_CODECS` entry still pairs with a registered KEM

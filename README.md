@@ -109,15 +109,16 @@ and a key value anywhere else rejects:
   `/keys/recovery` are the anchors the rotation rules read.
 - `/kem/`: the encryption keys. A publication under `/kem/` carries one
   public key whose codec sits in the KEM list of the build, the list the
-  provider's encapsulation gate seals to: ML-KEM, FrodoKEM, and sntrup in
-  every build, and the X25519 hybrids outside the `pqc` profile. The
+  provider's encapsulation gate seals to: ML-KEM, FrodoKEM, sntrup, and
+  HQC in every build, and the X25519 hybrids outside the `pqc` profile. The
   write rides the bindings that cover its path like any op and owes no
   possession proof, so an embedder keeps its encryption key in the log
   beside its signing keys, and a site that wants its own gate on the
   tree binds a signature lock at `/kem/`. A delete under `/kem/` is
   allowed and retires an encryption key, and a KEM key a past entry
   replaced or deleted cannot return at any path of either tree, like a
-  rotated-away signing key. A private key, a signing key,
+  rotated-away signing key; the rule compares key material, so a changed
+  comment does not make a retired key new. A private key, a signing key,
   a plain X25519 key, a non-`Multikey` value, or a KEM codec the active
   profile leaves out rejects, at the gate and at the decode of the wire.
 

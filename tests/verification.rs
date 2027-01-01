@@ -2128,6 +2128,51 @@ fn a_kem_key_the_rotation_replaced_rejects_its_return_under_the_kem_tree() {
     }
 }
 
+/// the KEM key the rotation replaced rejects its return under another
+/// comment: the retired set keys on the key material, so the changed
+/// comment, whose wire differs, names the same retired key
+#[test]
+fn a_kem_key_the_rotation_replaced_rejects_its_return_under_another_comment() {
+    let mut site = Site::new();
+    let old_public = kem_public_of(Codec::Mlkem768Priv);
+    let fresh_public = kem_public_of(Codec::Mlkem768Priv);
+    let bindings = standing_bindings(&site);
+    let _published = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &old_public)],
+        bindings,
+        Vec::new(),
+    );
+    let bindings = standing_bindings(&site);
+    let _rotated = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &fresh_public)],
+        bindings,
+        Vec::new(),
+    );
+    let mut renamed =
+        multi_key::Multikey::try_from(old_public.as_slice()).expect("the retired KEM key decodes");
+    renamed.comment = String::from("renamed");
+    let renamed_public = Vec::<u8>::from(&renamed);
+    assert_ne!(renamed_public, old_public, "the comment changes the wire");
+    let before = site.log.entries.len();
+    for path in ["/kem/encryption", "/kem/backup"] {
+        let returned = returned_kem_entry(&mut site, &renamed_public, path);
+        let rejected = site.log.try_append(&returned);
+        assert!(
+            matches!(
+                &rejected,
+                Err(Error::Log(LogError::KeyReturned { path: at, .. })) if at == path
+            ),
+            "the renamed retired KEM key rejects its return at {path}: {rejected:?}",
+        );
+        assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    }
+    for item in site.log.verify() {
+        item.expect("the log with the rotated KEM key verifies");
+    }
+}
+
 /// the KEM key a delete under /kem/ retired rejects its return: the
 /// delete retires the bytes it removes, and the republish of them at the
 /// same path rejects, while the unchanged republish of a standing KEM
@@ -3254,6 +3299,67 @@ fn pl13_the_key_the_rotation_replaced_rejects_the_return_at_another_path() {
         rejected.is_err(),
         "the rotated-away key rejects its return at another path: {rejected:?}"
     );
+}
+
+/// the key the rotation replaced rejects its return under another comment
+///
+/// The retired set keys on the key material, the codec and the key-data
+/// attribute, so the rotated-away primary republished with a changed
+/// comment, whose wire differs, is the same retired key and rejects at
+/// its path and at another `/keys/` path, while a fresh key appends
+#[test]
+fn pl13_the_key_the_rotation_replaced_rejects_the_return_under_another_comment() {
+    let mut site = Site::new();
+    let old_key = site.signer.key_of(0).clone();
+    let old_public = public_bytes(&old_key);
+    let fresh = ml_dsa_key_of(54);
+    let fresh_public = public_bytes(&fresh);
+    site.signer.add_key(fresh.clone());
+    let bindings = standing_bindings(&site);
+    let _rotation = append_site_entry(
+        &mut site,
+        &[data_op("/keys/primary", &fresh_public.clone())],
+        bindings,
+        Vec::from([Some(fresh_public)]),
+    );
+    // the same key under another comment: a different wire, one key
+    let mut renamed = old_key;
+    renamed.comment = String::from("renamed");
+    let renamed_public = public_bytes(&renamed);
+    assert_ne!(renamed_public, old_public, "the comment changes the wire");
+    let before = site.log.entries.len();
+    for path in ["/keys/primary", "/keys/roster"] {
+        let mut return_signer = Signer::with_keys(vec![fresh.clone(), renamed.clone()]);
+        let return_entry = returned_key_entry(&site, &mut return_signer, &renamed_public, path);
+        let rejected = site.log.try_append(&return_entry);
+        assert!(
+            matches!(
+                &rejected,
+                Err(Error::Log(LogError::KeyReturned { path: at, .. })) if at == path
+            ),
+            "the renamed retired key rejects its return at {path}: {rejected:?}"
+        );
+        assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    }
+    // a genuinely different key still appends at the other path, under
+    // the rotated primary's authorization
+    let other = ml_dsa_key_of(55);
+    let other_public = public_bytes(&other);
+    let mut signer = Signer::with_keys(vec![fresh, other]);
+    let bindings = standing_bindings(&site);
+    let mut inputs = standing_inputs(&signer, bindings.clone(), bindings);
+    inputs.op_signers = Vec::from([Some(other_public.clone())]);
+    let _other = append_entry_over(
+        &mut site.log,
+        &site.vlad,
+        &mut site.committed,
+        &[data_op("/keys/roster", &other_public)],
+        &inputs,
+        &mut signer,
+    );
+    for item in site.log.verify() {
+        item.expect("the log with the fresh roster key verifies");
+    }
 }
 
 /// the unchanged republish of one rotation is no return
