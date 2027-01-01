@@ -1286,12 +1286,14 @@ fn primary_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<
 
 /// the key-return rule of the key management
 ///
-/// A key publication a former entry replaces at a `/keys/` path retires
-/// its bytes, and a key publication a former entry deletes retires its
-/// bytes: every later entry of the walk carries the retired bytes out
-/// of the tree, and an op of one whose bytes were put back at one
-/// `/keys/` path of the tree, at the path the key retired from or at
-/// any other, rejects on [`LogError::KeyReturned`]. A key that returns
+/// A key publication a former entry replaces at a `/keys/` or `/kem/`
+/// path retires its bytes, and a key publication a former entry deletes
+/// retires its bytes: every later entry of the walk carries the retired
+/// bytes out of both trees, and an op of one whose bytes were put back
+/// at one `/keys/` or `/kem/` path, at the path the key retired from or
+/// at any other, rejects on [`LogError::KeyReturned`]. A retired KEM key
+/// is held out the same way: a leaked old encryption key must not be
+/// reinstated. A key that returns
 /// at a fresh publication reruns the key management decision the
 /// retired key would still have to answer for, whose proofs the walk
 /// cannot re-open, so the walk holds the retired bytes out of the tree
@@ -1304,10 +1306,11 @@ fn primary_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<
 /// its path retires nothing and returns nothing, which keeps the
 /// rotation entries whose ops re-publish a standing key alongside the
 /// fresh one, and a publication at a path the committed state carries
-/// no value at retires nothing. A delete op under the tree would
-/// retire the bytes it removes: the gate rejects a delete at a
-/// `/keys/` path before the walk, so the branch is the walk's own
-/// defense, and no appended entry reads it.
+/// no value at retires nothing. A delete op under a tree retires the
+/// bytes it removes: the gate rejects a delete at a `/keys/` path
+/// before the walk, so there the branch is the walk's own defense,
+/// while a delete under `/kem/` passes the gate and retires the KEM
+/// key it removes.
 ///
 /// The rule reads the committed state alone, whose key values no run
 /// writes, and it opens no run: the check is leaf-safe, and the newly
@@ -1321,7 +1324,8 @@ fn primary_rotation_rule(committed: &Kvp, pass: &Pass, entry: &Entry) -> Result<
 /// # Errors
 ///
 /// Reports [`LogError::KeyReturned`] when an op of the entry puts
-/// bytes back under `/keys/` that a former entry of the walk retired.
+/// bytes back under `/keys/` or `/kem/` that a former entry of the
+/// walk retired.
 fn key_return_rule(
     entry: &Entry,
     committed: &Kvp,
@@ -1339,7 +1343,7 @@ fn key_return_rule(
     let mut fresh: BTreeSet<Vec<u8>> = BTreeSet::new();
     for op in entry.ops() {
         match op {
-            Op::Update(path, Value::Data(bytes)) if crate::proposal::under_keys_path(path) => {
+            Op::Update(path, Value::Data(bytes)) if crate::proposal::under_key_tree(path) => {
                 if retired.contains(bytes) || fresh.contains(bytes) {
                     return Err(returned(path).into());
                 }
@@ -1350,7 +1354,7 @@ fn key_return_rule(
                     _ => {}
                 }
             }
-            Op::Delete(path) if crate::proposal::under_keys_path(path) => {
+            Op::Delete(path) if crate::proposal::under_key_tree(path) => {
                 if let Some(Value::Data(past)) = committed.get_value(path) {
                     fresh.insert(past.clone());
                 }

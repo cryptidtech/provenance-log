@@ -7,6 +7,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+The next release is 13.0.0.
+
 ### Added
 
 - **The `/kem/` KEM key tree.** A log publishes its encryption keys
@@ -23,10 +25,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `KemPathNotKemKey` variants. A delete under `/kem/` passes the rule,
   so a log retires an encryption key; no possession proof binds the
   tree, which is why the `/keys/` delete rule does not carry over. The
-  `/keys/` rules are unchanged, the key-return rule keeps reading the
-  `/keys/` tree alone, and the wire version stays at 9: the tree adds
-  no wire form, and no log a 12.0.0 verifier accepted carried a
-  `Multikey` under `/kem/`.
+  key-return rule reads both trees: a KEM key a past entry replaced or
+  deleted at any `/kem/` path cannot return at any `/keys/` or `/kem/`
+  path (`LogError::KeyReturned`), so a leaked old encryption key is
+  never reinstated. The `/keys/` rules are unchanged, and the wire
+  version stays at 9: the tree adds no wire form, and no log a 12.0.0
+  verifier accepted carried a `Multikey` under `/kem/`.
 - **Cross-profile readability of `/kem/`.** The KEM list differs per
   profile, and the ingest runs the rule at the decode, so an entry that
   publishes an X25519 hybrid key from a classic build does not decode

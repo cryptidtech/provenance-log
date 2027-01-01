@@ -213,14 +213,16 @@ fn key_tree(path: &Key) -> Option<KeyTree> {
     }
 }
 
-/// whether one name path sits under the `/keys/` tree of the signing keys
+/// whether one name path sits under a reserved key tree, `/keys/` or
+/// `/kem/`
 ///
-/// The key-return rule of the log reads the signing-key tree alone: a
-/// retired signing key cannot return at any `/keys/*` path, while the
-/// `/kem/` tree carries no one-time material the rule guards.
+/// The key-return rule of the log reads both trees: a key a past entry
+/// replaced or deleted at any tree path, signing or KEM, cannot return
+/// at any tree path, so a leaked old encryption key is never
+/// reinstated any more than a rotated-away signing key is.
 #[must_use]
-pub(crate) fn under_keys_path(path: &Key) -> bool {
-    key_tree(path) == Some(KeyTree::Keys)
+pub(crate) fn under_key_tree(path: &Key) -> bool {
+    key_tree(path).is_some()
 }
 
 /// whether one key codec carries private key material

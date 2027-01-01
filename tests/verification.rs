@@ -2054,6 +2054,126 @@ fn a_delete_under_the_kem_tree_appends_and_verifies() {
     }
 }
 
+/// one fresh KEM public key of `codec`, as the /kem/ tree publishes it
+fn kem_public_of(codec: Codec) -> Vec<u8> {
+    let kem = multi_key::Builder::new_from_random_bytes(codec, &mut rand_010::rng())
+        .expect("the key builder stages")
+        .try_build()
+        .expect("the KEM key mints");
+    public_bytes(&kem)
+}
+
+/// the entry whose op republishes `bytes` at `path` under /kem/, over the
+/// standing bindings with no possession signer, staged and not appended
+fn returned_kem_entry(site: &mut Site, bytes: &[u8], path: &str) -> Entry {
+    let bindings = standing_bindings(site);
+    let inputs = standing_inputs(&site.signer, bindings.clone(), bindings);
+    stage_appended_entry(
+        &site.log,
+        &site.vlad,
+        &site.committed,
+        &[data_op(path, bytes)],
+        &inputs,
+        &mut site.signer,
+    )
+}
+
+/// the KEM key a later publication replaced rejects its return under
+/// /kem/: the key-return rule holds the retired bytes out of both key
+/// trees, at the path the key retired from and at any other, so a leaked
+/// old encryption key is never reinstated, and a fresh key still appends
+#[test]
+fn a_kem_key_the_rotation_replaced_rejects_its_return_under_the_kem_tree() {
+    let mut site = Site::new();
+    let old_public = kem_public_of(Codec::Mlkem768Priv);
+    let fresh_public = kem_public_of(Codec::Mlkem768Priv);
+    let bindings = standing_bindings(&site);
+    let _published = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &old_public)],
+        bindings,
+        Vec::new(),
+    );
+    let bindings = standing_bindings(&site);
+    let _rotated = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &fresh_public)],
+        bindings,
+        Vec::new(),
+    );
+    let before = site.log.entries.len();
+    for path in ["/kem/encryption", "/kem/backup"] {
+        let returned = returned_kem_entry(&mut site, &old_public, path);
+        let rejected = site.log.try_append(&returned);
+        assert!(
+            matches!(
+                &rejected,
+                Err(Error::Log(LogError::KeyReturned { path: at, .. })) if at == path
+            ),
+            "the replaced KEM key rejects its return at {path}: {rejected:?}",
+        );
+        assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    }
+    // a fresh key at the retired path still appends: the rule holds the
+    // retired bytes out, not the path
+    let bindings = standing_bindings(&site);
+    let _fresh = append_site_entry(
+        &mut site,
+        &[data_op("/kem/backup", &kem_public_of(Codec::Sntrup761Priv))],
+        bindings,
+        Vec::new(),
+    );
+    for item in site.log.verify() {
+        item.expect("the log with the rotated KEM key verifies");
+    }
+}
+
+/// the KEM key a delete under /kem/ retired rejects its return: the
+/// delete retires the bytes it removes, and the republish of them at the
+/// same path rejects, while the unchanged republish of a standing KEM
+/// key is no return
+#[test]
+fn a_deleted_kem_key_rejects_its_return_under_the_kem_tree() {
+    let mut site = Site::new();
+    let old_public = kem_public_of(Codec::Mlkem768Priv);
+    let bindings = standing_bindings(&site);
+    let _published = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &old_public)],
+        bindings,
+        Vec::new(),
+    );
+    // the unchanged republish of the standing key is no return
+    let bindings = standing_bindings(&site);
+    let _same = append_site_entry(
+        &mut site,
+        &[data_op("/kem/encryption", &old_public)],
+        bindings,
+        Vec::new(),
+    );
+    let bindings = standing_bindings(&site);
+    let _deleted = append_site_entry(
+        &mut site,
+        &[delete_op("/kem/encryption")],
+        bindings,
+        Vec::new(),
+    );
+    let before = site.log.entries.len();
+    let returned = returned_kem_entry(&mut site, &old_public, "/kem/encryption");
+    let rejected = site.log.try_append(&returned);
+    assert!(
+        matches!(
+            &rejected,
+            Err(Error::Log(LogError::KeyReturned { path, .. })) if path == "/kem/encryption"
+        ),
+        "the deleted KEM key rejects its return: {rejected:?}",
+    );
+    assert_eq!(site.log.entries.len(), before, "the log stayed unchanged");
+    for item in site.log.verify() {
+        item.expect("the log with the deleted KEM key verifies");
+    }
+}
+
 /// a signature lock bound at the branch /kem/ governs the tree like any
 /// folder binding: the KEM publication and the delete under /kem/ each
 /// run the binding, a foreign signer of the run rejects at replay, and
@@ -2135,13 +2255,18 @@ fn a_signature_lock_bound_at_the_kem_tree_governs_its_updates_and_deletes() {
         Vec::from([kem_run]),
         "the /kem/ binding covers the delete",
     );
-    // a foreign signer of the /kem/ run rejects at replay
+    // a foreign signer of the /kem/ run rejects at replay; the op
+    // publishes a fresh key, because the deleted one is retired and
+    // would reject on the key-return rule before the run
     let before = site.log.entries.len();
     let staged = stage_appended_entry(
         &site.log,
         &site.vlad,
         &site.committed,
-        &[data_op("/kem/encryption", &kem_public)],
+        &[data_op(
+            "/kem/encryption",
+            &kem_public_of(Codec::Mlkem768Priv),
+        )],
         &seat_inputs(&site.signer, &governing, kem_at, site.signer.public()),
         &mut site.signer,
     );

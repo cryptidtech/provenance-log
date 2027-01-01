@@ -115,7 +115,9 @@ and a key value anywhere else rejects:
   possession proof, so an embedder keeps its encryption key in the log
   beside its signing keys, and a site that wants its own gate on the
   tree binds a signature lock at `/kem/`. A delete under `/kem/` is
-  allowed and retires an encryption key. A private key, a signing key,
+  allowed and retires an encryption key, and a KEM key a past entry
+  replaced or deleted cannot return at any path of either tree, like a
+  rotated-away signing key. A private key, a signing key,
   a plain X25519 key, a non-`Multikey` value, or a KEM codec the active
   profile leaves out rejects, at the gate and at the decode of the wire.
 
